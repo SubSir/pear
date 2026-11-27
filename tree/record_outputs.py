@@ -23,15 +23,17 @@ def record(url, out, max_tokens, temperatures, logprobs=True):
             for i, prompt in enumerate(PROMPTS):
                 body = json.dumps({
                     "model": model, "max_tokens": max_tokens, "temperature": temperature, "top_p": 0.95,
-                    "seed": 1000 + i, **({"logprobs": True, "top_logprobs": 0} if logprobs else {}),
+                    "seed": 1000 + i, **({"logprobs": True, "top_logprobs": 0} if logprobs else {"return_token_ids": True}),
                     "messages": [{"role": "user", "content": prompt}],
                 }).encode()
                 req = urllib.request.Request(f"{url}/v1/chat/completions", body, {"Content-Type": "application/json"})
                 ch = json.load(urllib.request.urlopen(req, timeout=3600))["choices"][0]
                 toks = [t["token"] for t in (ch.get("logprobs") or {}).get("content") or []]
-                text = (ch["message"].get("reasoning_content") or "") + (ch["message"].get("content") or "")
-                f.write(json.dumps({"T": temperature, "prompt": i, "tokens": toks, "text": text}) + "\n")
-                print(f"T={temperature} prompt {i}: {len(toks)} tokens", flush=True)
+                ids = ch.get("token_ids") or []  # (return_token_ids: the ids, compared with the reference's tokens' text)
+                msg = ch["message"]
+                text = (msg.get("reasoning_content") or msg.get("reasoning") or "") + (msg.get("content") or "")
+                f.write(json.dumps({"T": temperature, "prompt": i, "tokens": toks, "ids": ids, "text": text}) + "\n")
+                print(f"T={temperature} prompt {i}: {len(toks) or len(ids)} tokens", flush=True)
 
 
 def compare(a, b):
@@ -39,7 +41,9 @@ def compare(a, b):
     rb = [json.loads(x) for x in open(b)]
     same = 0
     for x, y in zip(ra, rb):
-        if not (x["tokens"] and y["tokens"]):  # (a run without logprobs: its text only)
+        if x.get("ids") and y.get("ids"):  # (runs without logprobs: their token ids)
+            x, y = dict(x, tokens=x["ids"]), dict(y, tokens=y["ids"])
+        elif not (x["tokens"] and y["tokens"]):  # (one without logprobs against one with: the text only)
             x, y = dict(x, tokens=list(x["text"])), dict(y, tokens=list(y["text"]))
         n = next((k for k, (p, q) in enumerate(zip(x["tokens"], y["tokens"])) if p != q), None)
         if n is None and len(x["tokens"]) == len(y["tokens"]) and x["text"] == y["text"]:
