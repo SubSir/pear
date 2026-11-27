@@ -139,14 +139,15 @@ constexpr int SMEM_BYTES = NSTAGE * STAGE_BYTES + B_REGION + STG_BYTES;
 // sampler and the draft also use as scratch, never while a GEMV's B is in flight), each one K chunk of a stage's B:
 // CHUNK_B codes, then an NVFP4 chunk's scales (SFB_CHUNK, the second half's 32-row tcgen05.cp reaching 512 bytes past
 // its start), bulk-copied by the B issuer from the operand published in global memory
-constexpr int NB = B_NT == 8 ? 16 : 8;  // (a power of 2: a position's slot and phase by its bits)
+constexpr int NB = B_NT <= 8 ? 16 : B_NT <= 32 ? 8 : 4;  // (a power of 2: a position's slot and phase by its bits)
 constexpr int BR_SLOT = (CHUNK_B + SFB_HALF + 512 + 127) / 128 * 128;
 static_assert(NB * BR_SLOT <= B_REGION && (NB & (NB - 1)) == 0, "the B ring in the B region");
 // a validated operand's first stages (its head, NB_HEAD at most) are stored by its prologue, from the words its
 // validation loaded (no second trip through L2 and the TMA queue before the first MMAs), into the head buffer of the
 // instruction's parity (2 of NB_HEAD slots past the ring, reused once xempty says its MMAs are done); the B issuer
 // streams the rest through the ring
-constexpr uint32_t NB_HEAD = 8;
+constexpr uint32_t NB_HEAD = (B_REGION - NB * BR_SLOT) / (2 * BR_SLOT) < 8 ? (B_REGION - NB * BR_SLOT) / (2 * BR_SLOT) : 8;
+static_assert(NB_HEAD >= 1, "a head stage at least");
 constexpr int BH_OFF = NB * BR_SLOT;  // the head buffers: [2][NB_HEAD][BR_SLOT] past the ring
 static_assert(BH_OFF + 2 * NB_HEAD * BR_SLOT <= B_REGION, "the head buffers in the B region");
 // TMEM (every column past the accumulators is written by the MMA issuer's tcgen05.cp only, so a later instruction's
@@ -349,7 +350,8 @@ struct Smem {
   float* ba;    // [2][NT] the GDN core's b / a of this SM's item (in_proj_qkv's prologue, OpDesc::xn), in stg
   uint32_t tmem;
 };
-constexpr int RED_FLOATS = (NPRO / 32) * 2 * NT + 2 * (NPRO / 32);  // [warp][2 NT] (b / a sums), [2][warp] (norms)
+// [warp][2 SB] (b / a sums of 8 rows at a time), [2][warp] (norms)
+constexpr int RED_FLOATS = (NPRO / 32) * 2 * SB + 2 * (NPRO / 32);
 
 // weight bytes per row / 128-byte stages
 __device__ __forceinline__ uint32_t stages_per_mtile(const OpDesc& d) {
@@ -1508,7 +1510,7 @@ __device__ __forceinline__ SrcAcc src_acc(const OpDesc& s, uint32_t epoch) {
 
 // the prologue reductions' smem: the norms' two alternating areas, then the b / a sums [NT][2][warps]
 constexpr int RED_NORM = 0, RED_BA = 2 * (NPRO / 32);
-static_assert(RED_BA + NT * 2 * (NPRO / 32) <= RED_FLOATS, "prologue reductions");
+static_assert(RED_BA + SB * 2 * (NPRO / 32) <= RED_FLOATS, "prologue reductions");
 
 // the B address of byte b of token row t in the chunk at slot l
 __device__ __forceinline__ uint8_t* b_addr(uint8_t* xb, uint32_t l, uint32_t b, uint32_t t) {
@@ -2153,19 +2155,23 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
   const uint8_t* xn = reinterpret_cast<const uint8_t*>(xn_base) + (epoch & 1) * SHARED_XN_STRIDE + (uint32_t)pt * 8u;
   const uint32_t bws = smem_u32(bw) + (uint32_t)pt * 8u, reds = smem_u32(red);
 #pragma unroll 1
-  for (uint32_t t0 = 0; t0 < T; t0 += RB) {
+  for (uint32_t g0 = 0; g0 < T; g0 += SB) {  // (8-row groups: the reductions' rows)
+  if (g0 > 0) named_sync(BAR_PRO, NPRO);  // (the previous group's sums read)
+  const uint32_t TG = min((uint32_t)SB, T - g0);
+#pragma unroll 1
+  for (uint32_t t0 = 0; t0 < TG; t0 += RB) {
     uint2 ov[RB][NG5];
 #pragma unroll
     for (int r = 0; r < RB; r++)
 #pragma unroll
       for (int i = 0; i < NG5; i++) {
         ov[r][i] = make_uint2(0u, 0u);
-        if (t0 + r < T) ov[r][i] = ld_relaxed_v2(xn + (size_t)(t0 + r) * K * 2 + i * NPRO * 8);
+        if (t0 + r < TG) ov[r][i] = ld_relaxed_v2(xn + (size_t)(g0 + t0 + r) * K * 2 + i * NPRO * 8);
       }
 #pragma unroll
     for (int r = 0; r < RB; r++) {
-      const uint32_t t = t0 + r;
-      if (t >= T) break;
+      const uint32_t t = t0 + r;  // (the group's row: row g0 + t)
+      if (t >= TG) break;
       uint32_t stale_bits = 0;
 #pragma unroll
       for (int i = 0; i < NG5; i++) stale_bits |= sent_bits(ov[r][i].x) | sent_bits(ov[r][i].y);
@@ -2175,7 +2181,7 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
 #pragma unroll
           for (int i = 0; i < NG5; i++)
             if (((sent_bits(ov[r][i].x) | sent_bits(ov[r][i].y)) & 0x80008000u) != 0)
-              ov[r][i] = ld_relaxed_v2(xn + (size_t)t * K * 2 + i * NPRO * 8);
+              ov[r][i] = ld_relaxed_v2(xn + (size_t)(g0 + t) * K * 2 + i * NPRO * 8);
           __nanosleep(XN_POLL_NS);
           stale_bits = 0;
 #pragma unroll
@@ -2198,7 +2204,7 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
     }
   }
   named_sync(BAR_PRO, NPRO);
-  if (!is_dry && pt < (int)(2 * T)) {  // (b / a of row pt / 2): bf16, as in_proj_ba's output
+  if (!is_dry && pt < (int)(2 * TG)) {  // (b / a of row g0 + pt / 2): bf16, as in_proj_ba's output
     float s = 0.f;
 #pragma unroll
     for (int w = 0; w < NPRO / 32; w++) s += red[RED_BA + pt * (NPRO / 32) + w];
@@ -2207,10 +2213,11 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
     if (uses_factors) {
       shared_b_wait_tag(factors_slot, ftag);
       float fv;
-      asm volatile("ld.shared.f32 %0, [%1];" : "=f"(fv) : "r"(fac + (uint32_t)(pt / 2) * 4));
+      asm volatile("ld.shared.f32 %0, [%1];" : "=f"(fv) : "r"(fac + (g0 + (uint32_t)(pt / 2)) * 4));
       s = __fmul_rn(s, fv);
     }
-    ba[(pt & 1) * B_NT + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][B_NT])
+    ba[(pt & 1) * B_NT + g0 + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][B_NT])
+  }
   }
   // sm.ba complete before any prologue thread leaves: the GDN core, next on these warps, reads it (gdn_t.cuh
   // GT_BA_SMEM: warp 1) with no barrier of its own before; its writers (pt < 2 T) may wait for the epilogue's factors
