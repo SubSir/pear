@@ -65,6 +65,8 @@ def main():
     ap.add_argument("--T", type=int, default=8)
     ap.add_argument("--steps", type=int, default=0, help="only time this many steady steps (CUDA events)")
     ap.add_argument("--tree", action="store_true", help="--steps: tree steps (TREES[T][0], its path committed)")
+    ap.add_argument("--save", help="save every scenario's logits / states / windows (a reference build)")
+    ap.add_argument("--compare", help="compare them bit-exact with a --save of another build")
     args = ap.parse_args()
     T = args.T
     C0 = min(T, 8)  # the prefix's committed tokens (a path has <= 8 nodes: TREE_FRAME)
@@ -131,9 +133,11 @@ def main():
         states = [gdn[i][0].clone() for i in GDN_PRE_ATT]
         # the last launch's record copy (parity 0): its window entries 0..2, bf16 [3][conv channels] at byte 256
         windows = [gdn[i][1][0, 256 : 256 + 3 * 10240 * 2].clone() for i in GDN_PRE_ATT]
+        dump.append([t.cpu() for t in out + states + windows] + [gdn[i][1].clone().cpu() for i in GDN_PRE_ATT])
         return out, states, windows
 
     rand_tok_fixed = rand_tok(T)
+    dump = []
     if args.steps:  # steady steps: each replays the previous one's accepted path (tree) or C0 tokens (chain)
         parent, path = TREES[T][0] if args.tree else (None, list(range(C0)))
         tb = tree_buf(parent, dev) if parent else None
@@ -181,6 +185,13 @@ def main():
         diff = max((a - b).abs().max().item() for a, b in zip(sc, st))
         print(f"tree {parent} path {path}: states identical {s_same} (max diff {diff:.2e}), windows identical {w_same}")
         ok &= all(s_same) and all(w_same)
+    if args.save:
+        torch.save(dump, args.save)
+    if args.compare:
+        ref = torch.load(args.compare)
+        same = [all(torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(x, y)) for x, y in zip(dump, ref)]
+        print(f"vs {args.compare}: scenarios identical {sum(same)}/{len(ref)} {same}")
+        ok &= len(dump) == len(ref) and all(same)
     print("PASS" if ok else "FAIL")
 
 

@@ -449,7 +449,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   // the conv weights; the record's entries 0 .. NE - 1 of the channels (the window and up to NE - 3 replayed inputs:
   // all a block of TT tokens can need, before its committed count is known), its length, the replayed tokens' b / a
   constexpr int NE = DIR ? 3 : (TREE ? TREE_FRAME : TT ? TT : NM) + 3;  // (TREE: a path has <= TREE_FRAME nodes)
-  uint2 wqp = make_uint2(0, 0), wvp = make_uint2(0, 0);  // (bf16 pairs: unpacked where used)
+  uint2 wqp = make_uint2(0, 0), wvp = make_uint2(0, 0), wvd = make_uint2(0, 0);  // (bf16 pairs: unpacked where used)
   float eq[NE], ev[NE];
 #pragma unroll
   for (int e = 0; e < NE; e++) eq[e] = ev[e] = 0.f;
@@ -458,6 +458,8 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   if (it.has_work) {
     wqp = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + ch);
     if (has_v) wvp = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + chv);
+    if (TREE && pt < 5 * GT_MAXR && pt % GT_MAXR < it.R)  // (the tree conv's v pair rows: row pt % 44)
+      wvd = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + GT_VOFF + it.hv * GT_V + it.v0 + pt % GT_MAXR);
     if (!is_first) {  // (the committed count: constant during the launch, the same for every layer: L1)
 #pragma unroll
       for (int e = 0; e < NE; e++) {
@@ -852,63 +854,94 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     float sq[NM];
     const int slot0 = is_q ? NM : 0;
     if constexpr (TREE) {
-      // node t's conv over its 3 nearest ancestors' inputs (ms->cidx: entry c of [window, inputs]): the raw inputs
-      // staged in this thread's column of V / VV (bf16: exact), every node's taps loaded from there, then the outputs
-      // stored over the raw inputs; no barrier (own column)
+      // node t's conv over its 3 nearest ancestors' inputs (ms->cidx: entry e of [window, inputs]), each tap one shared
+      // load at an offset from a per-node table (no branch, no select per tap): q / k by the channel's thread over its
+      // own column, v by (node, row) pairs spread over the threads (16 nodes of a row on one thread were the conv's
+      // critical path, warps 0-1 also running their q channels)
       const int c = pt & (GT_Q_THREADS - 1);
+      uint8_t* rsb = stg + GTT_RS_OFF;
+      // the raw inputs: q / k in this thread's column of V (their outputs stored over them), v in RS (GTT_CRV); the
+      // windows in RS; the record
 #pragma unroll
       for (int t = 0; t < NM; t++) {
         if (t < T) {
           V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(xq[t]));
-          if (has_v) VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(xv[t]));
+          if (has_v)
+            reinterpret_cast<uint16_t*>(rsb + GTT_CRV)[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(xv[t]));
           if (wq_rec) so[(size_t)(3 + t) * GT_CONV + ch] = __float2bfloat16(xq[t]);
           if (wv_rec) so[(size_t)(3 + t) * GT_CONV + chv] = __float2bfloat16(xv[t]);
         }
       }
-      // tap entry e: the window's entry e (e < 3: staged in RS, free until the rows' MMAs) or node e - 3's raw input
-      // (this thread's V / VV column). Every tap loaded (one shared load at a selected address: no branch, which kept
-      // the loads apart) before any output is stored over the raw inputs
-      uint16_t* WQ = reinterpret_cast<uint16_t*>(RS);  // [3][256] the q / k channels' window, then [3][44] the v's
-      uint16_t* WV = WQ + 3 * GT_NT;
-      WQ[pt] = __bfloat16_as_ushort(__float2bfloat16(w0)), WQ[GT_NT + pt] = __bfloat16_as_ushort(__float2bfloat16(w1));
-      WQ[2 * GT_NT + pt] = __bfloat16_as_ushort(__float2bfloat16(w2));
-      if (has_v) {
-        WV[pt] = __bfloat16_as_ushort(__float2bfloat16(u0)), WV[GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(u1));
-        WV[2 * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(u2));
+      {
+        uint16_t* wqr = reinterpret_cast<uint16_t*>(rsb + (is_q ? GTT_CW_Q : 0)) + c;
+        wqr[0] = __bfloat16_as_ushort(__float2bfloat16(w0)), wqr[GT_K] = __bfloat16_as_ushort(__float2bfloat16(w1));
+        wqr[2 * GT_K] = __bfloat16_as_ushort(__float2bfloat16(w2));
+        if (has_v) {
+          uint16_t* wvr = reinterpret_cast<uint16_t*>(rsb + GTT_CW_V) + pt;
+          wvr[0] = __bfloat16_as_ushort(__float2bfloat16(u0)), wvr[GT_MAXR] = __bfloat16_as_ushort(__float2bfloat16(u1));
+          wvr[2 * GT_MAXR] = __bfloat16_as_ushort(__float2bfloat16(u2));
+        }
       }
-      const uint32_t wq_a = smem_u32(WQ + pt), wv_a = smem_u32(WV + pt), vv_a = smem_u32(VV + pt);
-      auto lds16 = [](uint32_t a) {
-        uint16_t v;
-        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(a) : "memory");
-        return gt_bfu(v);
-      };
-      auto tap_q = [&](uint32_t e) {
-        return lds16(e < 3 ? wq_a + e * (GT_NT * 2) : smem_u32(V + gt_v(slot0 + e - 3, c)));
-      };
-      auto tap_v = [&](uint32_t e) { return lds16(e < 3 ? wv_a + e * (GT_MAXR * 2) : vv_a + (e - 3) * (GT_MAXR * 2)); };
-      uint32_t ce[NM];
-      float tp[NM][3];
+      // node pt's taps as byte offsets from stg (every node: past T the window's, never stored): tap e of the k
+      // channel of column 0 (a thread adds its own column, XOR the slot's swizzle, and GTT_CW_Q for a q channel), its
+      // swizzle, the v row 0's
+      if (pt < GTT_N) {
+        const uint32_t ce = pt < T ? *reinterpret_cast<const uint32_t*>(ms->cidx[pt]) : 0u;
+        uint32_t ka[3], sw[3], va[3];
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+          const uint32_t e = (ce >> (8 * j)) & 0xff, n = e - 3;
+          ka[j] = e < 3 ? GTT_RS_OFF + e * GT_K * 2 : GTT_V_OFF + n * GT_K * 2;
+          sw[j] = e < 3 ? 0u : (n & 7) << 4;
+          va[j] = GTT_RS_OFF + (e < 3 ? GTT_CW_V + e * GT_MAXR * 2 : GTT_CRV + n * GT_MAXR * 2);
+        }
+        uint4* tab = reinterpret_cast<uint4*>(rsb + GTT_CTAB) + 3 * pt;
+        tab[0] = make_uint4(ka[0], ka[1], ka[2], 0u), tab[1] = make_uint4(sw[0], sw[1], sw[2], 0u);
+        tab[2] = make_uint4(va[0], va[1], va[2], 0u);
+      }
+      named_sync(bar, GT_NT);  // (the v pairs read other threads' rows; the table)
+      const uint4* tab = reinterpret_cast<const uint4*>(rsb + GTT_CTAB);
+      auto tap = [&](uint32_t off) { return gt_bfu(*reinterpret_cast<const uint16_t*>(stg + off)); };
+      // q / k: every node's conv into registers (all taps loaded before the first output is stored over them)
+      const uint32_t tqc = (is_q ? GTT_CW_Q : 0u) + 2u * c;
+      float y[NM];
 #pragma unroll
       for (int t = 0; t < NM; t++) {
-        ce[t] = t < T ? *reinterpret_cast<const uint32_t*>(ms->cidx[t]) : 0u;
-        tp[t][0] = tap_q(ce[t] & 0xff), tp[t][1] = tap_q((ce[t] >> 8) & 0xff), tp[t][2] = tap_q((ce[t] >> 16) & 0xff);
+        const uint4 ka = tab[3 * t], sw = tab[3 * t + 1];
+        y[t] = gt_conv(tap(ka.x + (tqc ^ sw.x)), tap(ka.y + (tqc ^ sw.y)), tap(ka.z + (tqc ^ sw.z)), xq[t], wq);
       }
 #pragma unroll
       for (int t = 0; t < NM; t++) {
         sq[t] = 0.f;
         if (t < T) {
-          const float y = gt_conv(tp[t][0], tp[t][1], tp[t][2], xq[t], wq);
-          V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(y));
-          sq[t] = y * y;
+          V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(y[t]));
+          sq[t] = y[t] * y[t];
         }
       }
-      if (has_v) {
+      // v: the (node, row) pairs over 5 threads a row (thread p: row p % 44, nodes p / 44 + 5 i), into VV
+      constexpr int VLANES = 5;
+      if (pt < VLANES * GT_MAXR) {
+        const int vr = pt % GT_MAXR, k0 = pt / GT_MAXR;
+        const float wd[4] = {bf16lo(wvd.x), bf16hi(wvd.x), bf16lo(wvd.y), bf16hi(wvd.y)};
+        const uint16_t* rv = reinterpret_cast<const uint16_t*>(rsb + GTT_CRV);
+        constexpr int NV = (NM + VLANES - 1) / VLANES;
+        float yv[NV];
 #pragma unroll
-        for (int t = 0; t < NM; t++)
-          tp[t][0] = tap_v(ce[t] & 0xff), tp[t][1] = tap_v((ce[t] >> 8) & 0xff), tp[t][2] = tap_v((ce[t] >> 16) & 0xff);
+        for (int i = 0; i < NV; i++) {
+          const int t = k0 + VLANES * i;
+          yv[i] = 0.f;
+          if (t < NM) {
+            const uint4 va = tab[3 * t + 2];
+            yv[i] = gt_conv(tap(va.x + 2 * vr), tap(va.y + 2 * vr), tap(va.z + 2 * vr), gt_bfu(rv[t * GT_MAXR + vr]), wd);
+          }
+        }
+        if (vr < it.R) {
 #pragma unroll
-        for (int t = 0; t < NM; t++)
-          if (t < T) VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(gt_conv(tp[t][0], tp[t][1], tp[t][2], xv[t], wv)));
+          for (int i = 0; i < NV; i++) {
+            const int t = k0 + VLANES * i;
+            if (t < NM && t < T) VV[t * GT_MAXR + vr] = __bfloat16_as_ushort(__float2bfloat16(yv[i]));
+          }
+        }
       }
       gt_warp_sums_n(sq, T, (is_q ? ms->red_q : ms->red_k)[wp & 3], lane);
     } else {
