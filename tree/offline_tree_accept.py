@@ -21,6 +21,7 @@ import math
 import torch
 from dflash.model import (
     DFlash2DraftModel,
+    _sampling_probs,
     _output_head,
     _raw_input_embeddings,
     _draft_value,
@@ -103,6 +104,54 @@ def pop_index_of_true_path(lp0, lpt, cand, truth, max_nodes, greedy_chain=False)
     return out
 
 
+WIDTHS = (1, 2, 4, 8, 16)
+
+
+def rrs_accept(prow, cand_d, lq, y, mc):
+    """Sampled trees, lossless by recursive rejection sampling without replacement (children: Gumbel-top-w of the
+    selector's q; reject c: p <- norm(max(p - q, 0)), c out of q). For each width w in WIDTHS, the probability that
+    the target's token y (a sample of p) is emitted by accepting a child, over p(y): the step's continue probability
+    on a trajectory sampled from p. q lives on the 16 candidates, so only they and the mass outside move."""
+    K = cand_d.shape[0]
+    hit = (cand_d == y).nonzero()
+    py = float(prow[y])
+    if hit.numel() == 0 or py <= 0:
+        return [0.0] * len(WIDTHS)
+    iy = int(hit[0])
+    q = lq.float().exp().to(prow.device)
+    order = torch.argsort(lq.to(prow.device)[None] - torch.log(-torch.log(torch.rand(mc, K, device=prow.device))),
+                          dim=-1, descending=True)
+    pc = prow[cand_d.to(prow.device)].float()[None].expand(mc, K).clone()
+    out = (1.0 - pc.sum(-1)).clamp_min(0.0)
+    z = torch.ones(mc, device=prow.device)
+    qrem = q[None].expand(mc, K).clone()
+    reach = torch.ones(mc, device=prow.device)
+    contrib = torch.zeros(mc, device=prow.device)
+    cum = []
+    for i in range(max(WIDTHS)):
+        c = order[:, i : i + 1]
+        qn = qrem / qrem.sum(-1, keepdim=True)
+        pn = pc / z.clamp_min(1e-12)[:, None]
+        acc = (pn.gather(1, c) / qn.gather(1, c)).clamp(max=1.0)[:, 0]
+        contrib += reach * acc * (c[:, 0] == iy)
+        cum.append(float(contrib.mean()))
+        reach *= 1.0 - acc
+        pc = (pn - qn).clamp_min(0.0)
+        out = out / z.clamp_min(1e-12)
+        z = pc.sum(-1) + out
+        qrem.scatter_(1, c, 0.0)
+    return [min(1.0, cum[w - 1] / py) for w in WIDTHS]
+
+
+def budget(shape):
+    """Verify tokens of a tree with shape[d] children per node at depth d: the root and every node."""
+    n, width = 1, 1
+    for w in shape:
+        width *= w
+        n += width
+    return n
+
+
 def walk(accept_at, start, end):
     """Tokens per verify step following the accept table from start to end."""
     s, steps, toks = start, 0, 0
@@ -128,6 +177,11 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--shapes", nargs="+", default=["1,1,1,1,1,1,1", "2,1,1,1,1,1,1", "4,1,1,1,1,1,1", "2,2,1,1,1,1,1",
+                    "2,2,2,1,1,1,1", "4,2,1,1,1,1,1", "8,1,1,1,1,1,1", "4,2,2,1,1,1,1", "4,4,1,1,1,1,1",
+                    "16,1,1,1,1,1,1"], help="sampled trees (T > 0): children per node at each depth")
+    ap.add_argument("--mc", type=int, default=256, help="sampled children sets per node")
+    ap.add_argument("--walks", type=int, default=16, help="random walks per prompt for the sampled trees")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     dev = "cuda"
@@ -148,6 +202,8 @@ def main():
     per_b = {b: [] for b in a.budgets}
     per_b["chain_greedy8"] = []
     real_chain = []
+    shapes = [tuple(int(x) for x in sh.split(",")) for sh in a.shapes] if a.temperature > 0 else []
+    per_shape = {sh: [] for sh in shapes}
     for i in range(a.n):
         text = tok.apply_chat_template([{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}], tokenize=False,
                                        add_generation_prompt=True)
@@ -159,7 +215,10 @@ def main():
         real_chain.append(sum(res.acceptance_lengths) / len(res.acceptance_lengths))
         out = target(ids[None, :-1], output_hidden_states=True)  # hidden of tokens 0..L-2
         feats = extract_context_feature(out.hidden_states, draft.target_layer_ids)[0]
+        # the target's sampling distribution after each position (row j: of token j + 1)
+        prows = _sampling_probs(out.logits[0].float(), a.temperature, a.top_p) if shapes else None
         del out
+        rrs = {}
         L = ids.shape[0]
         D = draft.block_size - 1
         tables = {b: {} for b in per_b}
@@ -178,15 +237,48 @@ def main():
             while m < D and g[m] < math.inf:
                 m += 1
             tables["chain_greedy8"][s] = m
+            if shapes:  # per depth on the trajectory path: continue probabilities by width
+                rows = []
+                for d in range(D):
+                    if truth[d] < 0:
+                        break
+                    if d == 0:
+                        lq = lp0
+                    else:
+                        prev = (cand[d - 1] == truth[d - 1]).nonzero()
+                        if prev.numel() == 0:
+                            break
+                        lq = lpt[d - 1][int(prev[0])]
+                    acc = rrs_accept(prows[s + d], cand[d], lq, truth[d], a.mc)
+                    rows.append(acc)
+                    if acc[-1] == 0.0:
+                        break
+                rrs[s] = rows
+        for sh in shapes:
+            tot_tok = tot_steps = 0
+            for _ in range(a.walks):
+                s, end = n_in, L - 1
+                while s < end:
+                    rows, m = rrs.get(s, []), 0
+                    while m < len(rows) and m < len(sh) and torch.rand(()) < rows[m][WIDTHS.index(sh[m])]:
+                        m += 1
+                    tot_tok += m + 1
+                    tot_steps += 1
+                    s += m + 1
+            per_shape[sh].append((tot_tok / tot_steps, tot_steps / a.walks))
         row = {}
         for b in per_b:
             tps, steps = walk(tables[b], n_in, L - 1)
             per_b[b].append((tps, steps))
             row[str(b)] = round(tps, 3)
+        srow = {f"{budget(sh)}:{','.join(map(str, sh))}": round(per_shape[sh][-1][0], 3) for sh in shapes}
         print(json.dumps({"prompt": i, "gen_tokens": L - n_in, "real_chain_accept": round(real_chain[-1], 3),
-                          "tokens_per_step": row}), flush=True)
+                          "tokens_per_step": row, "sampled_trees": srow}), flush=True)
     summary = {str(b): round(sum(t * s for t, s in v) / max(sum(s for _, s in v), 1), 3) for b, v in per_b.items()}
     summary["real_chain_reference"] = round(sum(real_chain) / len(real_chain), 3)
+    for sh, v in per_shape.items():
+        summary[f"sampled B{budget(sh)} {','.join(map(str, sh))}"] = round(
+            sum(t * n for t, n in v) / max(sum(n for _, n in v), 1), 3)
     print("SUMMARY", json.dumps({"temperature": a.temperature, "top_p": a.top_p, "tokens_per_step": summary}),
           flush=True)
     if a.out:
