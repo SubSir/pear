@@ -832,7 +832,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       }
     }
   }
-  if constexpr (TREE && REP) named_sync(bar, GT_NT);  // (the tree's taps, ancestors: no state_rows barrier before)
+  if constexpr (TREE) named_sync(bar, GT_NT);  // (the tree's taps, ancestors; RS free: past every warp's replay)
   // the conv over [window, inputs]: raw q / k (V: keys at slots t, queries at 8 + t) and v (VV) of the T tokens, the
   // q / k sums of squares per warp; this block's record: [window, inputs] of the q / k channels by one of the 9 items
   // of the key head, of v by its owner (copy parity: no reader in this step); direct: the window after the token only
@@ -853,8 +853,8 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     const int slot0 = is_q ? NM : 0;
     if constexpr (TREE) {
       // node t's conv over its 3 nearest ancestors' inputs (ms->cidx: entry c of [window, inputs]): the raw inputs
-      // staged in this thread's column of V / VV (bf16: exact), then the nodes last to first, node t's output over its
-      // own slot after every descendant read it (an ancestor's index is lower: still raw); no barrier (own column)
+      // staged in this thread's column of V / VV (bf16: exact), every node's taps loaded from there, then the outputs
+      // stored over the raw inputs; no barrier (own column)
       const int c = pt & (GT_Q_THREADS - 1);
 #pragma unroll
       for (int t = 0; t < NM; t++) {
@@ -865,24 +865,50 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           if (wv_rec) so[(size_t)(3 + t) * GT_CONV + chv] = __float2bfloat16(xv[t]);
         }
       }
-      // tap entry e: the window's (e < 3) or node e - 3's raw input from this thread's V / VV column
-      auto tap_q = [&](uint32_t e) { return e < 3 ? (e == 0 ? w0 : e == 1 ? w1 : w2) : gt_bfu(V[gt_v(slot0 + e - 3, c)]); };
-      auto tap_v = [&](uint32_t e) { return e < 3 ? (e == 0 ? u0 : e == 1 ? u1 : u2) : gt_bfu(VV[(e - 3) * GT_MAXR + pt]); };
+      // tap entry e: the window's entry e (e < 3: staged in RS, free until the rows' MMAs) or node e - 3's raw input
+      // (this thread's V / VV column). Every tap loaded (one shared load at a selected address: no branch, which kept
+      // the loads apart) before any output is stored over the raw inputs
+      uint16_t* WQ = reinterpret_cast<uint16_t*>(RS);  // [3][256] the q / k channels' window, then [3][44] the v's
+      uint16_t* WV = WQ + 3 * GT_NT;
+      WQ[pt] = __bfloat16_as_ushort(__float2bfloat16(w0)), WQ[GT_NT + pt] = __bfloat16_as_ushort(__float2bfloat16(w1));
+      WQ[2 * GT_NT + pt] = __bfloat16_as_ushort(__float2bfloat16(w2));
+      if (has_v) {
+        WV[pt] = __bfloat16_as_ushort(__float2bfloat16(u0)), WV[GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(u1));
+        WV[2 * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(u2));
+      }
+      const uint32_t wq_a = smem_u32(WQ + pt), wv_a = smem_u32(WV + pt), vv_a = smem_u32(VV + pt);
+      auto lds16 = [](uint32_t a) {
+        uint16_t v;
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(a) : "memory");
+        return gt_bfu(v);
+      };
+      auto tap_q = [&](uint32_t e) {
+        return lds16(e < 3 ? wq_a + e * (GT_NT * 2) : smem_u32(V + gt_v(slot0 + e - 3, c)));
+      };
+      auto tap_v = [&](uint32_t e) { return lds16(e < 3 ? wv_a + e * (GT_MAXR * 2) : vv_a + (e - 3) * (GT_MAXR * 2)); };
+      uint32_t ce[NM];
+      float tp[NM][3];
 #pragma unroll
-      for (int t = NM - 1; t >= 0; t--) {
+      for (int t = 0; t < NM; t++) {
+        ce[t] = t < T ? *reinterpret_cast<const uint32_t*>(ms->cidx[t]) : 0u;
+        tp[t][0] = tap_q(ce[t] & 0xff), tp[t][1] = tap_q((ce[t] >> 8) & 0xff), tp[t][2] = tap_q((ce[t] >> 16) & 0xff);
+      }
+#pragma unroll
+      for (int t = 0; t < NM; t++) {
         sq[t] = 0.f;
         if (t < T) {
-          const uint32_t e = *reinterpret_cast<const uint32_t*>(ms->cidx[t]);
-          const uint32_t e0 = e & 0xff, e1 = (e >> 8) & 0xff, e2 = (e >> 16) & 0xff;
-          const float s0 = tap_q(e0), s1 = tap_q(e1), s2 = tap_q(e2);
-          const float y = gt_conv(s0, s1, s2, xq[t], wq);
+          const float y = gt_conv(tp[t][0], tp[t][1], tp[t][2], xq[t], wq);
           V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(y));
           sq[t] = y * y;
-          if (has_v) {
-            const float r0 = tap_v(e0), r1 = tap_v(e1), r2 = tap_v(e2);
-            VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(gt_conv(r0, r1, r2, xv[t], wv)));
-          }
         }
+      }
+      if (has_v) {
+#pragma unroll
+        for (int t = 0; t < NM; t++)
+          tp[t][0] = tap_v(ce[t] & 0xff), tp[t][1] = tap_v((ce[t] >> 8) & 0xff), tp[t][2] = tap_v((ce[t] >> 16) & 0xff);
+#pragma unroll
+        for (int t = 0; t < NM; t++)
+          if (t < T) VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(gt_conv(tp[t][0], tp[t][1], tp[t][2], xv[t], wv)));
       }
       gt_warp_sums_n(sq, T, (is_q ? ms->red_q : ms->red_k)[wp & 3], lane);
     } else {
@@ -1263,7 +1289,8 @@ __device__ __forceinline__ void gdn_t_replay_any(uint32_t item, const GdnTDesc& 
   if (T == 1 && gt_word(GS_DIRECT) && gt_word(GS_C_HOST) == 1) return;  // (a direct step: nothing to replay)
   GtCarry cy;
   const GtDep dep{nullptr, 0, 0, nullptr, nullptr, 0, nullptr};
-  if ((GT_INSTANCES & GT_INST_T8) && T == 8)
+  // (the replay reads the previous block, not this one's T: a tree step's, T > 8, takes the T = 8 instance)
+  if ((GT_INSTANCES & GT_INST_T8) && (T == 8 || T > GT_MAXT))
     gdn_t_core<8, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
   else if ((GT_INSTANCES & GT_INST_T4) && T == 4)
     gdn_t_core<4, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
