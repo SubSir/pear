@@ -2076,7 +2076,7 @@ __device__ __forceinline__ void pro_norm_rows(const Instr& in, const OpDesc& d, 
 }
 
 // in_proj_qkv's b / a of this SM's item (head hv) from the producer's partials (shared_xn's bit 0; [2][40][96][NT]
-// fp32, sentinel ~0u): threads pt < 160 one 16-byte word each (4 token rows of b or a of a tile, re-polled) into scr
+// fp32, sentinel ~0u): a 16-byte word per thread and round (4 token rows of b or a of a tile, re-polled) into scr
 // [2][NT][40] (in_proj_ba's region, free with the partials); pro_ba_pub's 2 T output threads sum the 40 tiles in order
 __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float* ba, int pt, uint32_t hv, uint32_t T,
                                             uint32_t epoch, bool is_dry, uint32_t factors_slot, uint32_t ftag,
@@ -2084,8 +2084,11 @@ __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float*
   constexpr uint32_t BA_PART_POLL_NS = 64;  // the backoff between two polls of a partial still at its sentinel
   const bool uses_factors = !is_dry && ftag != 0u;
   constexpr uint32_t MT = K_NORM / 128;
-  const uint32_t sel = (uint32_t)pt / (2 * MT), r = (uint32_t)pt % (2 * MT), mt = r >> 1, half = r & 1u;
-  if (pt < (int)(4 * MT) && (half == 0 || T > 4)) {
+  constexpr uint32_t NG = NT / 4;  // (4-row groups of a tile's partials)
+#pragma unroll 1
+  for (uint32_t j = pt; j < 2 * MT * NG; j += NPRO) {  // (word j: b / a sel, tile mt, rows 4 half ..)
+    const uint32_t sel = j / (MT * NG), r = j % (MT * NG), mt = r / NG, half = r % NG;
+    if (4 * half >= T) continue;
     const uint32_t* const p = reinterpret_cast<const uint32_t*>(xn_base) +
                               (((size_t)(epoch & 1) * MT + mt) * BA_OUT + (sel ? GDN_HV + hv : hv)) * NT + 4 * half;
     uint4 w = ld_relaxed_v4(p);
