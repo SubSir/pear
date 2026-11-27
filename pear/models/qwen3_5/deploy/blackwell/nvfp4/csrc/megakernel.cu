@@ -1135,6 +1135,412 @@ __device__ __forceinline__ void shared_b_tail(const Smem& sm, uint32_t mt, int q
   if (e.kind == KIND_FP8) shared_b_tail_kind<KIND_FP8>(sm, mt, q, lane, epoch, T, ob);
   else shared_b_tail_kind<KIND_NVFP4>(sm, mt, q, lane, epoch, T, ob);
 }
+// ---- T > SB (NSB == 2): every row in one pass (one accumulator read, one reduction per row, the residual's L2 rows in
+// flight before the accumulator wait), out of line: the T <= SB code keeps its registers ----
+// 16 consecutive accumulator columns of this thread's TMEM lane
+__device__ __forceinline__ void tc_ld_x16(uint32_t taddr, float (&v)[16]) {
+  uint32_t r[16];
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, "
+               "%15}, [%16];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), "=r"(r[8]),
+                 "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15])
+               : "r"(taddr)
+               : "memory");
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+#pragma unroll
+  for (int i = 0; i < 16; i++) v[i] = __uint_as_float(r[i]);
+}
+// rs_sum8 over 16 rows: lane l ends with the sum for row (l >> 1) & 15 (per row the same butterfly levels xor 16, 8, 4,
+// 2, 1 as rs_sum8: bit-identical sums)
+__device__ __forceinline__ float rs_sum16(const float (&v)[16], int lane) {
+  const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4, b1 = lane & 2;
+  float u[8], w[4], y[2];
+#pragma unroll
+  for (int i = 0; i < 8; i++) u[i] = (b4 ? v[i + 8] : v[i]) + __shfl_xor_sync(0xffffffffu, b4 ? v[i] : v[i + 8], 16);
+#pragma unroll
+  for (int i = 0; i < 4; i++) w[i] = (b3 ? u[i + 4] : u[i]) + __shfl_xor_sync(0xffffffffu, b3 ? u[i] : u[i + 4], 8);
+#pragma unroll
+  for (int i = 0; i < 2; i++) y[i] = (b2 ? w[i + 2] : w[i]) + __shfl_xor_sync(0xffffffffu, b2 ? w[i] : w[i + 2], 4);
+  const float z = (b1 ? y[1] : y[0]) + __shfl_xor_sync(0xffffffffu, b1 ? y[0] : y[1], 2);
+  return z + __shfl_xor_sync(0xffffffffu, z, 1);
+}
+// rs_max8 over 16 rows: the maximum over each 16-lane half, lane l ending with row l & 15's
+__device__ __forceinline__ float rs_max16(const float (&v)[16], int lane) {
+  const bool b3 = lane & 8, b2 = lane & 4, b1 = lane & 2, b0 = lane & 1;
+  float u[8], w[4], y[2];
+#pragma unroll
+  for (int i = 0; i < 8; i++) u[i] = fmaxf(b3 ? v[i + 8] : v[i], __shfl_xor_sync(0xffffffffu, b3 ? v[i] : v[i + 8], 8));
+#pragma unroll
+  for (int i = 0; i < 4; i++) w[i] = fmaxf(b2 ? u[i + 4] : u[i], __shfl_xor_sync(0xffffffffu, b2 ? u[i] : u[i + 4], 4));
+#pragma unroll
+  for (int i = 0; i < 2; i++) y[i] = fmaxf(b1 ? w[i + 2] : w[i], __shfl_xor_sync(0xffffffffu, b1 ? w[i] : w[i + 2], 2));
+  return fmaxf(b0 ? y[1] : y[0], __shfl_xor_sync(0xffffffffu, b0 ? y[0] : y[1], 1));
+}
+// shared_b_ba_part of 16 rows: bf16(v) [16][32] of each warp's channels at its exchange buffer's start; W's rows loaded
+// once for both 8-row halves
+__device__ __forceinline__ void shared_b_ba_part16(const SharedBExt& e, uint32_t xchg, uint32_t mt, int q, int lane, uint32_t par) {
+  constexpr uint32_t K = K_NORM;
+  const int g = lane >> 2, j = lane & 3;
+  float* const pr = reinterpret_cast<float*>(e.xn) + ((size_t)par * e.mtiles + mt) * BA_OUT * NT;
+  auto fix = [](float x) { return __float_as_uint(x) == ~0u ? __uint_as_float(0x7fffffffu) : x; };
+  const bool has_second_tile = q + 4 < (int)(BA_OUT / 16);
+  uint4 a0[2][4], a1[2][4];
+#pragma unroll
+  for (int u = 0; u < 2; u++) {
+    const int m = q + 4 * u;
+    const uint4* const w0 = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(e.baw) +
+                                                           (size_t)(16 * m + g) * K + mt * 128 + 8 * j);
+#pragma unroll
+    for (int kq = 0; kq < 4; kq++) {
+      a0[u][kq] = u == 0 || has_second_tile ? __ldg(w0 + 4 * kq) : make_uint4(0u, 0u, 0u, 0u);
+      a1[u][kq] = u == 0 || has_second_tile ? __ldg(w0 + K + 4 * kq) : make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+#pragma unroll
+  for (int sb = 0; sb < 2; sb++) {
+    uint4 bf[4];
+#pragma unroll
+    for (int kq = 0; kq < 4; kq++) bf[kq] = lds_u4(xchg + kq * XCHG_WARP + (sb * SB + g) * 64 + j * 16);
+#pragma unroll
+    for (int u = 0; u < 2; u++) {
+      if (u == 1 && !has_second_tile) break;
+      const int m = q + 4 * u;
+      float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int kq = 0; kq < 4; kq++) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a0[u][kq].x), "r"(a1[u][kq].x), "r"(a0[u][kq].y), "r"(a1[u][kq].y), "r"(bf[kq].x), "r"(bf[kq].y));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a0[u][kq].z), "r"(a1[u][kq].z), "r"(a0[u][kq].w), "r"(a1[u][kq].w), "r"(bf[kq].z), "r"(bf[kq].w));
+      }
+      *reinterpret_cast<float2*>(pr + (16 * m + g) * NT + sb * SB + 2 * j) = make_float2(fix(d[0]), fix(d[1]));
+      *reinterpret_cast<float2*>(pr + (16 * m + g + 8) * NT + sb * SB + 2 * j) = make_float2(fix(d[2]), fix(d[3]));
+    }
+  }
+}
+// the residual source of this thread's channel c (shared_b_tail_kind's rsrc)
+__device__ __forceinline__ const uint8_t* shared_b_rsrc(const SharedBExt& e, uint32_t c, uint32_t par) {
+  const uint32_t bpv = e.res_bf16 ? 2u : 4u;
+  return (e.rin ? reinterpret_cast<const uint8_t*>(e.rin) + (size_t)par * NT * K_NORM * bpv
+                : reinterpret_cast<const uint8_t*>(e.res_in)) + (size_t)c * bpv;
+}
+// rows SB .. T - 1 of the residual from L2 (as stored: bf16 bits << 16, or fp32 bits)
+__device__ __forceinline__ void shared_b_res_hi(const uint8_t* rsrc, bool rb16, uint32_t T, uint32_t (&rb)[SB]) {
+#pragma unroll
+  for (int t = 0; t < SB; t++) {
+    rb[t] = 0u;
+    if (SB + t < (int)T) {
+      const uint8_t* const p = rsrc + (size_t)(SB + t) * K_NORM * (rb16 ? 2u : 4u);
+      if (rb16) {
+        const uint32_t w = ld_relaxed(reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p) & ~(uintptr_t)3));
+        rb[t] = ((reinterpret_cast<uintptr_t>(p) & 2) ? (w >> 16) : (w & 0xffffu)) << 16;
+      } else {
+        rb[t] = ld_relaxed(reinterpret_cast<const uint32_t*>(p));
+      }
+    }
+  }
+}
+// shared_b_tail_kind, T > SB rows in one pass (rbh: rows SB.., loaded by the caller)
+template <int KIND>
+__device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int q, int lane, uint32_t epoch, uint32_t T,
+                                                const uint32_t (&ob)[NT], const uint32_t (&rbh)[SB]) {
+  const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
+  constexpr uint32_t K = K_NORM;
+  const uint32_t c = mt * 128 + q * 32 + lane;
+  const uint32_t par = epoch & 1u;
+  const uint32_t wsm = smem_u32(sm.xchg) + q * XCHG_WARP;
+  const bool RB16 = e.res_bf16 != 0, XN = e.xn != 0;
+  const int XS = e.xs ? (e.x_bf16 ? 2 : 1) : 0;
+  cp_async_wait_all();  // (this lane's residual copies)
+  __syncwarp();
+  const uint32_t bpv = RB16 ? 2u : 4u;
+  const uint8_t* const rsrc = shared_b_rsrc(e, c, par);
+  uint32_t rb[NT];
+  auto read_lo = [&]() {  // rows < SB, staged
+#pragma unroll
+    for (int t = 0; t < SB; t++) {
+      if (RB16) {
+        uint32_t h;
+        asm volatile("ld.shared.u16 %0, [%1];" : "=r"(h) : "r"(wsm + t * 128 + lane * 2));
+        rb[t] = h << 16;
+      } else {
+        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(rb[t]) : "r"(wsm + t * 128 + lane * 4));
+      }
+    }
+  };
+  read_lo();
+#pragma unroll
+  for (int t = 0; t < SB; t++) rb[SB + t] = rbh[t];
+  // (validated copies: the values still at the sentinel re-polled)
+  for (;;) {
+    bool lo = false, hi = false;
+#pragma unroll
+    for (int t = 0; t < SB; t++) {
+      lo |= t < (int)T && (RB16 ? (rb[t] >> 16) == 0xffffu : rb[t] == ~0u);
+      hi |= SB + t < (int)T && (RB16 ? (rb[SB + t] >> 16) == 0xffffu : rb[SB + t] == ~0u);
+    }
+    if (__builtin_expect(!e.rin || !(lo || hi), 1)) break;
+    if (lo) {
+      xs_repoll(wsm, rsrc, K * bpv, T, RB16, lane);
+      read_lo();
+    }
+    if (hi) {
+      uint32_t r2[SB];
+      shared_b_res_hi(rsrc, RB16, T, r2);
+#pragma unroll
+      for (int t = 0; t < SB; t++) rb[SB + t] = r2[t];
+    }
+  }
+  __syncwarp();  // (the staged residual rows read before the B words take the buffer)
+  uint8_t* const bp = reinterpret_cast<uint8_t*>(e.b) + (size_t)par * e.b_stride;
+  const uint32_t ct = smem_u32(shared_b_sm(sm)) + SHARED_B_CT_OFF + q * NT * 4;
+  uint32_t w1b;
+  asm volatile("ld.shared.u16 %0, [%1];" : "=r"(w1b) : "r"(smem_u32(shared_b_sm(sm)) + SHARED_B_NW_OFF + q * 64 + lane * 2));
+  const float w1 = __uint_as_float(w1b << 16) + 1.0f;
+  const uint32_t red = smem_u32(shared_b_sm(sm)) + SHARED_B_SSQ_OFF;
+  const uint32_t kc = mt >> 1, h = mt & 1u;
+  float x[NT], v[NT];
+#pragma unroll
+  for (int t = 0; t < NT; t++) {
+    x[t] = t < (int)T ? __fadd_rn(__uint_as_float(ob[t] << 16), __uint_as_float(rb[t])) : 0.f;
+    float ctt;
+    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(ctt) : "r"(ct + t * 4));
+    v[t] = __fmul_rn(__fmul_rn(x[t], w1), ctt);
+  }
+  if (KIND == KIND_FP8) {  // (staged [2 groups][NT rows][16 B])
+    const float inv_s = div_full(1.0f, e.gs);
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const uint32_t cb = f32x2_to_e4m3x2(__fmul_rn(v[t], inv_s), 0.f) & 0xffu;
+        sts_u8(wsm + (lane >> 4) * (NT * 16) + t * 16 + (lane & 15), cb == 0xffu ? 0x7fu : cb);
+      }
+    }
+  } else {  // (staged [NT rows][16 B]; the block scales stored by their lanes: lane l of a half holds row l & 15's)
+    const float gs = e.gs, rgs = rcp_approx_ftz(gs), r6 = rcp_approx_ftz(6.0f);
+    const uint32_t blk = h * 8 + 2 * q + (lane >> 4);
+    float vb[NT], ab[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      vb[t] = bf16_round(v[t]);
+      ab[t] = fabsf(vb[t]);
+    }
+    const int tr = lane & 15;
+    const float am = rs_max16(ab, lane);
+    const __nv_fp8_e4m3 qs(gs * (am * r6));
+    const float sfq = float(qs);
+    const float om = sfq != 0.f ? rcp_approx_ftz(sfq * rgs) : 0.f;
+    if (tr < (int)T) {
+      const uint32_t sv = *reinterpret_cast<const uint8_t*>(&qs);
+      bp[(size_t)(K / 256) * CHUNK_B + sfb_pos(kc, blk, tr)] = (uint8_t)(sv == 0xffu ? 0x7fu : sv);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const float vo = __fmul_rn(vb[t], __shfl_sync(0xffffffffu, om, (lane & 16) | t));
+        const float vn = __shfl_xor_sync(0xffffffffu, vo, 1);
+        if (!(lane & 1)) {
+          uint32_t cb = f32x2_to_e2m1x2(vo, vn) & 0xffu;
+          cb ^= cb & ~((cb & 0x77u) + 0x77u) & 0x88u;  // (-0 as +0: the nibble 0x8 is the sentinel)
+          sts_u8(wsm + t * 16 + (lane >> 1), cb);
+        }
+      }
+    }
+  }
+  if (XN && !e.baw) {  // bf16(v): in_proj_ba's input
+    uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)par * NT * K + c;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const uint16_t hv = __bfloat16_as_ushort(__float2bfloat16(v[t]));
+        xn[t * K] = hv == 0xffffu ? (uint16_t)0x7fffu : hv;
+      }
+    }
+  }
+  // x for the next finisher's residual (validated copies) and the aux layers' draft rows
+  if (XS == 2) {
+    uint16_t* const xs = reinterpret_cast<uint16_t*>(e.xs) + (size_t)par * NT * K + c;
+    uint16_t* const ax = e.aux ? reinterpret_cast<uint16_t*>(e.aux) + c : nullptr;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const uint16_t hv = __bfloat16_as_ushort(__float2bfloat16(x[t]));
+        if (ax) ax[t * K] = hv;
+        xs[t * K] = hv == 0xffffu ? (uint16_t)0x7fffu : hv;
+      }
+    }
+  } else if (XS == 1) {
+    uint32_t* const xs = reinterpret_cast<uint32_t*>(e.xs) + (size_t)par * NT * K + c;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const uint32_t b = __float_as_uint(x[t]);
+        xs[t * K] = b == ~0u ? 0x7fffffffu : b;
+      }
+    }
+  }
+  {  // the tile's sums of squares (rs_sum16 per warp, the 4 warps in order) into its slot
+    float sq[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) sq[t] = __fmul_rn(x[t], x[t]);
+    const float sw = rs_sum16(sq, lane);
+    if (!(lane & 1)) sts_f32(red + (q * NT + ((lane >> 1) & 15)) * 4, sw);
+  }
+  // the staged B words to the consumer's B
+  __syncwarp();
+  if (KIND == KIND_FP8) {
+    for (uint32_t l = lane; l < 2 * T; l += 32) {
+      const uint32_t g = l / T, t = l % T;
+      *reinterpret_cast<uint4*>(bp + (size_t)mt * CHUNK_B + (2 * q + g) * B_GS + t * 16) = lds_u4(wsm + g * (NT * 16) + t * 16);
+    }
+  } else {
+    if (lane < (int)T)
+      *reinterpret_cast<uint4*>(bp + (size_t)kc * CHUNK_B + (4 * h + q) * B_GS + lane * 16) = lds_u4(wsm + lane * 16);
+  }
+  if (XN && e.baw) {  // in_proj_ba's partials: bf16(v) [16][32] over the buffer (its B words copied out), then the MMAs
+    __syncwarp();
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+      sts_u16(wsm + t * 64 + lane * 2, t < (int)T ? __bfloat16_as_ushort(__float2bfloat16(v[t])) : 0u);
+    named_sync(BAR_EPI, 128);
+    shared_b_ba_part16(e, smem_u32(sm.xchg), mt, q, lane, par);
+  }
+  named_sync(BAR_EPI, 128);
+  if (XS == 2 && e.aux && q == 0 && lane == 0) {  // (the 4 warps' aux rows, before the barrier: warp 6's release)
+    const uint32_t ca = smem_u32(shared_b_sm(sm)) + SHARED_B_DRAFT_ROWS_OFF;
+    uint32_t n;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(n) : "r"(ca) : "memory");
+    asm volatile("st.release.cta.shared.u32 [%0], %1;" ::"r"(ca), "r"(n + 1) : "memory");
+  }
+  if (q == 0 && 4 * lane < (int)T) {  // (lane l: rows 4 l .. 4 l + 3)
+    const float4 r0 = lds_f4(red + (0 * NT + 4 * lane) * 4), r1 = lds_f4(red + (1 * NT + 4 * lane) * 4);
+    const float4 r2 = lds_f4(red + (2 * NT + 4 * lane) * 4), r3 = lds_f4(red + (3 * NT + 4 * lane) * 4);
+    auto tile = [](float a, float b, float c2, float d2) {
+      const uint32_t u = __float_as_uint(((a + b) + c2) + d2);
+      return u == ~0u ? 0x7fffffffu : u;
+    };
+    const uint4 w = make_uint4(tile(r0.x, r1.x, r2.x, r3.x), tile(r0.y, r1.y, r2.y, r3.y), tile(r0.z, r1.z, r2.z, r3.z),
+                               tile(r0.w, r1.w, r2.w, r3.w));
+    st_relaxed_v4(reinterpret_cast<uint32_t*>(e.ssq) + ((size_t)par * e.mtiles + mt) * NT + 4 * lane, w);
+  }
+}
+constexpr int FIN_PC16 = 2;  // (FIN, T > SB) the later parts whose words (FIN_W each: all NT rows) are in flight at once
+// epilogue_fin's segments at T > SB (the instruction's preamble done by the caller)
+__device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& seg, int q, int lane,
+                                            uint32_t epoch, uint32_t T, bool builds_b, bool stores_outputs) {
+  static_assert(NSB == 2, "two sub-blocks");
+  const uint32_t spm = stages_per_mtile(d);
+  const int row = q * 32 + lane;
+  const uint32_t rs = d.mtiles * 128;
+  const uint32_t tag32 = ((epoch & 1u) << 8) | (d.fin - 1u);
+  const float alpha = d.alpha;
+  uint32_t st = in.r0;
+  while (st < in.r1) {
+    const uint32_t mt = st / spm, seg_end = min(in.r1, (mt + 1) * spm);
+    const uint32_t idx = mt * 128 + row, off = st - mt * spm;
+    const uint32_t npt = reinterpret_cast<const uint8_t*>(d.p[1])[mt];
+    uint32_t* const ws = reinterpret_cast<uint32_t*>(d.fslots) + ((size_t)mt * FIN_MAXP * FIN_W * 128 + row) * 4;
+    uint32_t p = 1;
+    if (off != 0) {
+      const uint8_t* const fp = reinterpret_cast<const uint8_t*>(d.fparts) + mt * FIN_MAXP;
+      while (p + 1 < npt && fp[p + 1] <= off) p++;
+    }
+    const bool has_row = idx < d.n_out;
+    const bool is_finisher = has_row && off == 0 && builds_b;
+    uint32_t rbh[SB];  // (a finisher: the residual's rows SB.. from L2, in flight during the accumulator wait)
+#pragma unroll
+    for (int t = 0; t < SB; t++) rbh[t] = 0u;
+    if (is_finisher) {
+      const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
+      shared_b_res_hi(shared_b_rsrc(e, mt * 128 + q * 32 + lane, epoch & 1u), e.res_bf16 != 0, T, rbh);
+    }
+    mbar_wait(&sm.dfull[seg.slot], seg.phase);
+    tc_fence_after();
+    float y[NT];
+    tc_ld_x16(sm.tmem + seg.slot * B_NT, y);
+    tc_fence_before();
+    __syncwarp();
+    if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
+    uint32_t ob[NT];
+    if (has_row) {
+#pragma unroll
+      for (int t = 0; t < NT; t++) y[t] = __fmul_rn(y[t], alpha);
+      if (off != 0) {  // a later part: its words [part][sub-block][k] (rows 8 sb + 3 k ..)
+#pragma unroll
+        for (int sb = 0; sb < NSB; sb++)
+#pragma unroll
+          for (int k = 0; k < (int)FIN_WSB; k++)
+            st_relaxed_v4(ws + ((p * FIN_W + sb * FIN_WSB + k) * 128) * 4,
+                          make_uint4(__float_as_uint(y[sb * SB + 3 * k]), __float_as_uint(y[sb * SB + 3 * k + 1]),
+                                     3 * k + 2 < SB ? __float_as_uint(y[sb * SB + (3 * k + 2) % SB]) : 0u, tag32));
+      } else {  // the first part: the later parts' words, the last parts first, summed after its own in that order
+#pragma unroll 1
+        for (int p0 = (int)npt - 1; p0 >= 1; p0 -= FIN_PC16) {
+          uint4 w[FIN_PC16][FIN_W];
+#pragma unroll
+          for (int j = 0; j < FIN_PC16; j++)
+#pragma unroll
+            for (int k = 0; k < (int)FIN_W; k++)
+              w[j][k] = p0 - j >= 1 ? ld_relaxed_v4(ws + (((p0 - j) * FIN_W + k) * 128) * 4) : make_uint4(0, 0, 0, tag32);
+          bool all_tagged = true;
+#pragma unroll
+          for (int j = 0; j < FIN_PC16; j++)
+#pragma unroll
+            for (int k = 0; k < (int)FIN_W; k++) all_tagged &= w[j][k].w == tag32;
+#pragma unroll 1
+          while (!all_tagged) {  // the words not yet stored re-loaded, in rounds
+            all_tagged = true;
+#pragma unroll
+            for (int j = 0; j < FIN_PC16; j++)
+#pragma unroll
+              for (int k = 0; k < (int)FIN_W; k++)
+                if (w[j][k].w != tag32) {
+                  w[j][k] = ld_relaxed_v4(ws + (((p0 - j) * FIN_W + k) * 128) * 4);
+                  all_tagged = false;
+                }
+          }
+#pragma unroll
+          for (int j = 0; j < FIN_PC16; j++)
+#pragma unroll
+            for (int sb = 0; sb < NSB; sb++)
+#pragma unroll
+              for (int k = 0; k < (int)FIN_WSB; k++) {
+                if (p0 - j >= 1) {
+                  const uint4 wv = w[j][sb * FIN_WSB + k];
+                  y[sb * SB + 3 * k] += __uint_as_float(wv.x);
+                  y[sb * SB + 3 * k + 1] += __uint_as_float(wv.y);
+                  if (3 * k + 2 < SB) y[sb * SB + (3 * k + 2) % SB] += __uint_as_float(wv.z);
+                }
+              }
+        }
+#pragma unroll
+        for (int t = 0; t < NT; t++) ob[t] = __bfloat16_as_ushort(__float2bfloat16(y[t]));
+        if (stores_outputs) {
+          __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(cnt_out(d, epoch));
+          uint32_t* const tag_words = reinterpret_cast<uint32_t*>(d.p[3]);
+#pragma unroll
+          for (int t = 0; t < NT; t++) {
+            if (t < (int)T) {
+              out[t * rs + idx] = __ushort_as_bfloat16((unsigned short)ob[t]);
+              if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, ob[t] | ((epoch + 1) << 16));
+            }
+          }
+        }
+      }
+    }
+    if (is_finisher) {  // (the last segment of its instruction)
+      seg.next(2);
+      const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
+      if (e.kind == KIND_FP8) shared_b_tail16<KIND_FP8>(sm, mt, q, lane, epoch, T, ob, rbh);
+      else shared_b_tail16<KIND_NVFP4>(sm, mt, q, lane, epoch, T, ob, rbh);
+      return;
+    }
+    st = seg_end;
+    seg.next(2);
+  }
+}
 // FIN (shared B, ACC_CNT ops without the atomics): a tile's later parts store their partial sums (fp32, alpha applied);
 // its first part, the last segment of its instruction, sums them after its own in one order (deterministic, other bits
 // than the atomics'), then the tile's outputs: bf16 (SharedBExt::outs, or no shared B), the consumer's B (shared B)
@@ -1176,6 +1582,10 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
         cp_async_16(shared_b_sm(sm) + SHARED_B_NW_OFF + q * 64 + lane * 16,
                     reinterpret_cast<const uint8_t*>(e.nw) + (ml * 128 + q * 32) * 2 + lane * 16);
     }
+  }
+  if (NSB == 2 && T > SB) {  // (every row in one pass, out of line)
+    epilogue_fin16(in, d, sm, seg, q, lane, epoch, T, builds_b, stores_outputs);
+    return;
   }
   uint32_t st = in.r0;
   while (st < in.r1) {
@@ -1354,12 +1764,170 @@ __device__ __forceinline__ void shared_b_wait_tag(uint32_t addr, uint32_t tag) {
 __device__ __forceinline__ void shared_b_set_tag(uint32_t addr, uint32_t tag) {
   asm volatile("st.release.cta.shared.u32 [%0], %1;" ::"r"(addr), "r"(tag) : "memory");
 }
+// EPI_SILU of a tile's 16 rows in one call (silu_quant_tile at N = 16): the gate half the even rows, the up half the odd
+// ones; xchg: the whole exchange [64][16] floats (a barrier first: the previous call's or tail's readers)
+__device__ __forceinline__ void silu_quant_tile16(const OpDesc& d, uint32_t mt, int ept, int lane, const float (&v)[16],
+                                                  float* xchg, uint32_t T) {
+  constexpr int N = 16, NH = N / 2;
+  const bool is_up = ept >= 64;
+  const int o = ept & 63;
+  named_sync(BAR_EPI, 128);
+#pragma unroll
+  for (int k = 0; k < NH; k++) xchg[o * N + 2 * k + (is_up ? 0 : 1)] = is_up ? v[2 * k] : v[2 * k + 1];
+  named_sync(BAR_EPI, 128);
+  const float gs = d.act_gs, alpha = d.alpha;
+  uint8_t* act = reinterpret_cast<uint8_t*>(d.p[0]);
+  const uint32_t oo = mt * 64 + o;
+  const uint32_t c = oo / 256, b = (oo % 256) / 2;
+  uint8_t* codes = act + c * CHUNK_B + (b / 16) * B_GS + (b % 16);
+  uint8_t* scales = act + (d.n_out / 256) * CHUNK_B + sfb_pos(c, (oo % 256) / 16, 0);
+  float x[NH], amax[NH];
+#pragma unroll
+  for (int k = 0; k < NH; k++) {  // row t = 2 k + is_up
+    const float own_sum = is_up ? v[2 * k + 1] : v[2 * k], other_sum = xchg[o * N + 2 * k + (is_up ? 1 : 0)];
+    const float g = bf16_round(alpha * (is_up ? other_sum : own_sum)),
+                u = bf16_round(alpha * (is_up ? own_sum : other_sum));
+    x[k] = bf16_round(silu_f32(g) * u);
+    amax[k] = fabsf(x[k]);
+  }
+#pragma unroll
+  for (int s = 1; s < 16; s <<= 1)
+#pragma unroll
+    for (int k = 0; k < NH; k++) amax[k] = fmaxf(amax[k], __shfl_xor_sync(0xffffffffu, amax[k], s));
+#pragma unroll
+  for (int k = 0; k < NH; k++) {
+    const int t = 2 * k + (is_up ? 1 : 0);
+    const __nv_fp8_e4m3 sf(gs * (amax[k] * rcp_approx_ftz(6.0f)));
+    const float sfq = float(sf);
+    const float osc = sfq != 0.f ? rcp_approx_ftz(sfq * rcp_approx_ftz(gs)) : 0.f;
+    const float xn = __shfl_xor_sync(0xffffffffu, x[k], 1);
+    uint32_t w = (lane & 1) ? 0u : f32x2_to_e2m1x2(x[k] * osc, xn * osc) << (8 * ((lane >> 1) & 3));
+    w |= __shfl_xor_sync(0xffffffffu, w, 2);
+    w |= __shfl_xor_sync(0xffffffffu, w, 4);
+    if (t < (int)T) {
+      if ((lane & 7) == 0) *reinterpret_cast<uint32_t*>(codes + t * 16) = w;
+      if ((lane & 15) == 0) scales[t * 16] = *reinterpret_cast<const uint8_t*>(&sf);
+    }
+  }
+}
+// epilogue_gemv at T > SB (NSB == 2): per segment one 16-column accumulator read and every row's outputs at once (the
+// ACC_CNT atomics in one round trip, a split EPI_SILU tile's 16 partial sums in one load), out of line
+__device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& seg, int warp,
+                                             int lane, uint32_t epoch, uint32_t T, uint32_t ii) {
+  static_assert(NSB == 2 && NT == 16, "16 rows");
+  const uint32_t spm = stages_per_mtile(d);
+  const int q = warp & 3, ept = (warp - W_EPI0) * 32 + lane;
+  const int row = q * 32 + lane;
+  const uint32_t rs = d.mtiles * 128;
+  uint8_t* acc = acc_copy(d, epoch);
+  const uint32_t pfs = smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES + q * NT * 4;
+  const bool has_factors = d.shared_b_ext && shared_b_erstd(d.shared_b_ext);
+  if (__builtin_expect(has_factors, 0) && !(in.aux & AUX_TWIN)) {
+    const uint32_t tag = shared_b_tag(ii, epoch);
+    shared_b_wait_tag(shared_b_ready_slot(sm, ii), tag);
+    shared_b_factors(d.shared_b_ext, lane, epoch, T, pfs);
+    if (q == 0 && lane == 0) shared_b_set_tag(shared_b_factors_slot(sm, ii), tag);
+  }
+  const bool is_silu = d.epi == EPI_SILU;
+  uint32_t st = in.r0;
+  while (st < in.r1) {
+    const uint32_t mt = st / spm, seg_end = min(in.r1, (mt + 1) * spm);
+    const bool prefix = is_silu && st == mt * spm && seg_end < (mt + 1) * spm, suffix = is_silu && st > mt * spm;
+    float* parts = reinterpret_cast<float*>(d.p[1]) + (size_t)mt * NT * 128 + row;
+    float part[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) part[t] = 0.f;
+    if (prefix) {
+      if (ept == 0) wait_counter(reinterpret_cast<const uint32_t*>(d.p[2]) + mt, epoch + 1);
+      named_sync(BAR_EPI, 128);
+#pragma unroll
+      for (int t = 0; t < NT; t++)
+        if (t < (int)T) part[t] = __ldcg(parts + t * 128);
+    }
+    mbar_wait(&sm.dfull[seg.slot], seg.phase);
+    tc_fence_after();
+    const uint32_t idx = mt * 128 + row;
+    float v[NT];
+    tc_ld_x16(sm.tmem + seg.slot * B_NT, v);
+    tc_fence_before();
+    __syncwarp();
+    if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
+    if (__builtin_expect(has_factors, 0)) {
+#pragma unroll
+      for (int t = 0; t < NT; t++) {
+        float fv;
+        asm volatile("ld.shared.f32 %0, [%1];" : "=f"(fv) : "r"(pfs + t * 4));
+        v[t] = __fmul_rn(v[t], fv);
+      }
+    }
+    if (is_silu) {
+      if (suffix) {
+#pragma unroll
+        for (int t = 0; t < NT; t++)
+          if (t < (int)T) __stcg(parts + t * 128, v[t]);
+        named_sync(BAR_EPI, 128);
+        if (ept == 0) red_release_add(reinterpret_cast<uint32_t*>(d.p[2]) + mt, 1);
+      } else {
+#pragma unroll
+        for (int t = 0; t < NT; t++) v[t] += part[t];
+        silu_quant_tile16(d, mt, ept, lane, v, sm.xchg, T);
+      }
+    } else if (idx >= d.n_out) {  // rows past the matrix (TMA zero fill)
+    } else if (d.epi == EPI_LOGITS) {
+#pragma unroll
+      for (int t = 0; t < NT; t++)
+        if (t < (int)T)
+          reinterpret_cast<__nv_bfloat16*>(d.x_out)[(size_t)t * d.n_out + idx] = __float2bfloat16(d.alpha * v[t]);
+    } else if (d.acc_fmt == ACC_F32 && d.p[3]) {  // Q_LL
+      const bool is_first_part = st == mt * spm;
+      const uint32_t hi = ((epoch + 1) << 1) | ((is_first_part && seg_end < (mt + 1) * spm) ? 1u : 0u);
+      uint64_t* w = reinterpret_cast<uint64_t*>(d.p[3]) + (is_first_part ? 0u : NT * rs) + idx;
+#pragma unroll
+      for (int t = 0; t < NT; t++)
+        if (t < (int)T) st_relaxed_b64(w + t * rs, ((uint64_t)hi << 32) | __float_as_uint(v[t]));
+    } else if (d.acc_fmt == ACC_F32) {
+#pragma unroll
+      for (int t = 0; t < NT; t++)
+        if (t < (int)T) red_add_f32_global(reinterpret_cast<float*>(acc) + t * rs + idx, v[t]);
+    } else {  // ACC_CNT: every row's add issued before any result is used (one round trip)
+      const uint32_t npt = reinterpret_cast<const uint8_t*>(d.p[1])[mt];
+      const float alpha = d.alpha;
+      __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(cnt_out(d, epoch));
+      uint32_t* const tag_words = reinterpret_cast<uint32_t*>(d.p[3]);
+      auto inc_of = [&](float x) {
+        return (unsigned long long)__float2ll_rn(x * alpha * CNT_SCALE) * (1ull << CNT_BITS) + 1ull;
+      };
+      unsigned long long tot[NT];
+#pragma unroll
+      for (int t = 0; t < NT; t++) {
+        tot[t] = 0ull;
+        atom_add_u64_global(reinterpret_cast<unsigned long long*>(acc) + t * rs + idx, inc_of(v[t]), t < (int)T, tot[t]);
+      }
+#pragma unroll
+      for (int t = 0; t < NT; t++) tot[t] = t < (int)T ? tot[t] + inc_of(v[t]) : 0ull;
+#pragma unroll
+      for (int t = 0; t < NT; t++) {
+        if (t < (int)T && (uint32_t)(tot[t] & ((1u << CNT_BITS) - 1)) == npt) {
+          const __nv_bfloat16 o = __float2bfloat16(__ll2float_rn((long long)tot[t] >> CNT_BITS) * CNT_INV);
+          out[t * rs + idx] = o;
+          if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
+        }
+      }
+    }
+    st = seg_end;
+    seg.next(2);
+  }
+}
 // Warps 0..3, TMEM lane quadrant q = warp % 4: per M-tile segment, accumulator row 32q + lane (column t: token row t)
 // added into the op's output, rows t < T only
 __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& seg, int warp, int lane,
                               uint32_t epoch, uint32_t T, uint32_t ii) {
   if (d.fin) {  // (FIN: a loop of its own, its registers not added to the other formats')
     epilogue_fin(in, d, sm, seg, warp, lane, epoch, T);
+    return;
+  }
+  if (NSB == 2 && T > SB) {  // (16 rows in one pass, out of line)
+    epilogue_gemv16(in, d, sm, seg, warp, lane, epoch, T, ii);
     return;
   }
   const uint32_t spm = stages_per_mtile(d);
@@ -1434,24 +2002,6 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
         }
       }
     };
-    if (NSB > 1 && T > SB && !is_silu && idx < d.n_out && d.epi != EPI_LOGITS && d.acc_fmt == ACC_CNT) {
-      // (T > SB: every sub-block's accumulator read, then one round trip of all T rows' atomics)
-      float v[NT];
-#pragma unroll
-      for (int sb = 0; sb < NSB; sb++) tc_ld_x8(sm.tmem + seg.slot * B_NT + sb * SB, *reinterpret_cast<float(*)[SB]>(v + sb * SB));
-      tc_fence_before();
-      __syncwarp();
-      if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
-      if (__builtin_expect(has_factors, 0)) {
-#pragma unroll
-        for (int t = 0; t < NT; t++) {
-          float fv;
-          asm volatile("ld.shared.f32 %0, [%1];" : "=f"(fv) : "r"(pfs + t * 4));
-          v[t] = __fmul_rn(v[t], fv);
-        }
-      }
-      cnt_rows(v, 0u);
-    } else
 #pragma unroll 1
     for (uint32_t t0 = 0; t0 < T; t0 += SB) {  // (8-row sub-blocks, rows t0 + t)
       float v[SB];
