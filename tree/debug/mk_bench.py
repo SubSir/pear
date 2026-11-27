@@ -150,10 +150,15 @@ def main():
         torch.cuda.synchronize()
         return e0.elapsed_time(e1) * 1e3, step.logits[: a.T].clone()
 
-    logits, times = [], []
+    # every launch's logits as a 64-bit hash of their bits (the first 4 kept whole)
+    mix = torch.randint(
+        1, 2**62, (a.T * VOCAB,), dtype=torch.int64, device=dev, generator=torch.Generator(device=dev).manual_seed(2)
+    )
+    logits, times, hashes = [], [], []
     for k in range(a.iters):
         us, lg = launch(k)
         times.append(us)
+        hashes.append(int((lg.view(torch.int16).reshape(-1).to(torch.int64) * mix).sum()))
         if k < 4:
             logits.append(lg)
     t3 = time.time()
@@ -164,12 +169,14 @@ def main():
         f"{steady[len(steady) // 2]:.1f} us (min {steady[0]:.1f}), logits finite: {finite}"
     )
     if a.save:
-        torch.save({"logits": [lg.cpu() for lg in logits], "T": a.T}, a.save)
+        torch.save({"logits": [lg.cpu() for lg in logits], "hashes": hashes, "T": a.T}, a.save)
         print("saved", a.save)
     if a.compare:
         ref = torch.load(a.compare)
         eq = [torch.equal(lg.cpu().view(torch.int16), r.view(torch.int16)) for lg, r in zip(logits, ref["logits"])]
-        print(f"identical: {sum(eq)}/{len(eq)}")
+        n = min(len(hashes), len(ref.get("hashes", [])))
+        same = sum(h == r for h, r in zip(hashes[:n], ref.get("hashes", [])[:n], strict=True))
+        print(f"identical: {sum(eq)}/{len(eq)}, launches {same}/{n}")
 
 
 if __name__ == "__main__":
