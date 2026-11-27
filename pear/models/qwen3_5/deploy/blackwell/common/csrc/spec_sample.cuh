@@ -714,7 +714,7 @@ __device__ void ss_row(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, in
     const uint32_t has_chunk_mask = lp_lt(lane, a.chunks);
     const int c = min(lane, a.chunks - 1);
     const uint4 p = __ldcg(reinterpret_cast<const uint4*>(&a.part[r * a.chunks + c]));
-    const float2 d = __ldcg(&a.dpart[min(r, K - 1) * a.chunks + c]);
+    const float2 d = a.draft ? __ldcg(&a.dpart[min(r, K - 1) * a.chunks + c]) : make_float2(-INFINITY, 0.f);
     float m = lp_pick(has_chunk_mask, __uint_as_float(p.x), -INFINITY), s = __uint_as_float(p.y & has_chunk_mask);
     float dm = lp_pick(has_chunk_mask, d.x, -INFINITY), ds = __uint_as_float(__float_as_uint(d.y) & has_chunk_mask);
     const float mc = m;
@@ -756,9 +756,10 @@ __device__ void ss_phase_a(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a
   if (is_top_p_masked)
     for (int w = tid; w < SS_HIST_WORDS / 4; w += NTH) reinterpret_cast<uint4*>(sh.hist)[w] = make_uint4(0u, 0u, 0u, 0u);
   if (chunk == 0 && tid == 0 && !is_dry_run) {
-    const int64_t dtok = ss_draft_token(a, row), t = max(dtok, (int64_t)0);
-    a.facts[row] = SsFact{dtok, a.positions[a.logits_indices[row]], ss_target(a, row, t), ss_draft(a, min(row, K - 1), t),
-                          {0.f, 0.f}};
+    // (a tree's rows, no draft logits: no draft token, no test; tree_sample.cuh)
+    const int64_t dtok = a.draft ? ss_draft_token(a, row) : -1, t = max(dtok, (int64_t)0);
+    a.facts[row] = SsFact{dtok, a.positions[a.logits_indices[row]], ss_target(a, row, t),
+                          a.draft ? ss_draft(a, min(row, K - 1), t) : 0.f, {0.f, 0.f}};
   }
   g.sync();  // (sh.bar initialized)
   mbar_wait(&sh.bar, 0);
@@ -882,7 +883,11 @@ struct SsDesc {
   uint64_t logits, part, hist, rhist, done, dpart, amax, state, rec;
   uint64_t sampled, num_sampled, num_rejected;
   uint32_t V, chunks, nt, slices;  // chunks: per row at most (LP_MAX_CHUNKS); slices: the SMs
-  uint32_t pad[36];
+  // a tree step's (tree_sample.cuh): the ring's accepted nodes [RING][TREE_MAX], the scratch of p at the nodes'
+  // candidates and of the rows' argmax keys, A's items (its instructions)
+  uint64_t path, pc, gmax;
+  uint32_t a_items;
+  uint32_t pad[29];
 };
 static_assert(sizeof(SsDesc) == 256, "SsDesc layout");
 // a phase's SsArgs from the descriptor and the step's record words (T: the step's rows)
