@@ -1180,6 +1180,41 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       uint32_t cw[NM / 4];
 #pragma unroll
       for (int k = 0; k < NM / 4; k++) cw[k] = 0u;
+      if constexpr (TREE) {
+        // one polled word per thread (thread pt < 2 T: item r1's (pt < 32) or r2's part of token pt % 32, into red_p:
+        // the replay's sums, dead) with its rows' z words in the same loop, then every token's codes: one round trip
+        // after the later of the two (8 tokens at a time on every thread were two)
+        float* px = &ms->red_p[0][0];  // [2][GTT_N]
+        const int pk = pt >> 5, ptk = pt & 31;
+        const uint64_t* pw = ssx + (pk ? r2 : r1) * GT_SSX_T + (ptk < T ? ptk : 0);
+        uint64_t w = ptk < T ? ld_relaxed_b64(pw) : (uint64_t)tok << 32;
+        for (;;) {
+          bool all_current = (uint32_t)(w >> 32) == tok;
+          if (!all_current) w = ld_relaxed_b64(pw);
+#pragma unroll
+          for (int t = 0; t < NM; t++)
+            if (t < T && (REP || zw) && (zr[t] >> 16) != tok16)
+              all_current = false, zr[t] = ld_relaxed(zw + (size_t)t * zrs + chz);
+          if (all_current) break;
+        }
+        if (ptk < T) px[pk * GTT_N + ptk] = __uint_as_float((uint32_t)w);
+        named_sync(bar2, GT_PAIR_THREADS);
+#pragma unroll
+        for (int t = 0; t < NM; t++) {
+          if (t < T) {
+            // the head's sum of squares in the order rb 0, 1, 2 on every item (one rstd per token)
+            const float own_sum = ms->gn[0][t] + ms->gn[1][t];
+            const float v1 = px[t], v2 = px[GTT_N + t];
+            const float p0 = it.rb == 0 ? own_sum : v1, p1 = it.rb == 0 ? v1 : it.rb == 1 ? own_sum : v2,
+                        p2 = it.rb == 2 ? own_sum : v2;
+            const float rstd = rsqrt_tri(((p0 + p1) + p2) / GNORM_N + eps);
+            const float zz = (REP || zw) ? bf16lo(zr[t]) : z_[t];
+            const float y = bf16_round(((x_[t] * rstd) * wn) * (zz * sigmoid_triton(zz)));
+            const float q = fminf(fmaxf(y * inv_s, -E4M3_MAX), E4M3_MAX);
+            cw[t >> 2] |= (f32x2_to_e4m3x2(q, 0.f) & 0xffu) << (8 * (t & 3));
+          }
+        }
+      } else {
       // (8 tokens at a time: a tree step's 16 polled pairs of words would not fit the registers)
 #pragma unroll
       for (int h0 = 0; h0 < NM; h0 += GT_MAXT) {
@@ -1222,6 +1257,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
             }
           }
         }
+      }
       }
       if (has_row) {
 #pragma unroll
