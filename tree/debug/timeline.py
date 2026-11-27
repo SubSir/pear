@@ -67,7 +67,8 @@ def main():
                          "sm_draft": self.tensors["sm_draft"].tolist(), "nsm": self.num_sms},
                         open(f"/tmp/pear_tl_sched_{os.getpid()}.pkl", "wb"))
         self._tl_k += 1
-        if self._tl_k % self._tl_every == 0:  # the previous launch's stamps (this one has not run yet)
+        if self._tl_k > 1 and (self._tl_k % self._tl_every == 0 or self._tl_prev_T != 8):  # the previous launch's
+            # stamps (this one has not run yet); every launch of another T (T = 1 after a prefill)
             torch.save({"tl": self._tl.cpu(), "T": self._tl_prev_T, "launch": self._tl_k - 1},
                        f"/tmp/pear_tl_{os.getpid()}_{self._tl_k - 1}.pt")
         self._tl_prev_T = n_tok
