@@ -923,11 +923,11 @@ class Schedule:
 
     def shared_b_twin(self, twin: int, cons: int) -> None:
         """Give in_proj_qkv's twin on the same B (in_proj_z) the shared_b_ext of consumer cons, its producer's
-        SharedBExt."""
+        SharedBExt, and cons's published B (the B issuer streams the twin's chunks of it)."""
         # the twin's epilogue applies the same rstd_t / c_t
-        self.set_field(
-            twin, OpDescField.SHARED_B_EXT_ADDR, DESC.unpack(self.descs[cons])[OpDescField.SHARED_B_EXT_ADDR]
-        )
+        cons_desc = DESC.unpack(self.descs[cons])
+        for field in (OpDescField.SHARED_B_EXT_ADDR, OpDescField.IN0, OpDescField.ACT_STRIDE):
+            self.set_field(twin, field, cons_desc[field])
 
     def attach_draft(self, lists: list[list[bytes]], wait_ctrs: set[int]) -> None:
         """The draft's proposal after the step's instructions on every SM: its per-SM instruction lists (its op codes
@@ -937,6 +937,13 @@ class Schedule:
 
     def finalize(self) -> dict:
         """The schedule's device tensors: its instructions marked, then the draft's lists after them."""
+        # streamed B (megakernel.cu's B issuer): every GEMV's B published in global memory
+        for desc in self.acc:
+            fields = DESC.unpack(self.descs[desc])
+            assert fields[OpDescField.IN0] and (
+                fields[OpDescField.PRO] in (Pro.NORM_IN, Pro.ACT)
+                or (fields[OpDescField.PRO] == Pro.COPY_B and fields[OpDescField.ACT_STRIDE])
+            ), "streamed B: a GEMV's B published in global memory (PRO_ACT, OP_PUB's PRO_NORM_IN, a shared-B twin)"
         self.mark_warm()
         self.mark_park()
         self.mark_perm()
