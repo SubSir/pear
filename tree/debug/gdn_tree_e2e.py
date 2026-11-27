@@ -63,7 +63,10 @@ TREES = {  # (parents, an accepted root path), BFS order, depth <= 7
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--T", type=int, default=8)
-    T = ap.parse_args().T
+    ap.add_argument("--steps", type=int, default=0, help="only time this many steady steps (CUDA events)")
+    ap.add_argument("--tree", action="store_true", help="--steps: tree steps (TREES[T][0], its path committed)")
+    args = ap.parse_args()
+    T = args.T
     C0 = min(T, 8)  # the prefix's committed tokens (a path has <= 8 nodes: TREE_FRAME)
     BlackwellNvfp4Extension.load()
     dev = torch.device("cuda", 0)
@@ -131,6 +134,29 @@ def main():
         return out, states, windows
 
     rand_tok_fixed = rand_tok(T)
+    if args.steps:  # steady steps: each replays the previous one's accepted path (tree) or C0 tokens (chain)
+        parent, path = TREES[T][0] if args.tree else (None, list(range(C0)))
+        tb = tree_buf(parent, dev) if parent else None
+        path_t = torch.tensor(path + [0] * (16 - len(path)), dtype=torch.int32, device=dev)
+        committed = torch.tensor([len(path)], dtype=torch.int32, device=dev)
+        times = []
+        for k in range(args.steps):
+            extra.clear()
+            if parent:
+                extra[S.SR_TREE] = T
+                set64(S.SR_TREE_PTR, tb.data_ptr())
+                if k:
+                    set64(S.SR_GDNT + S.GS_PATH_PTR, path_t.data_ptr())
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record()
+            step.launch(token_ptr=rand_tok_fixed.data_ptr(), pos=B.POS, mpos=[B.POS] * 3, n_tok=T, gdnt_first=k == 0,
+                        gdnt_parity=k & 1, committed_ptr=committed.data_ptr())
+            e1.record()
+            torch.cuda.synchronize()
+            times.append(e0.elapsed_time(e1) * 1e3)
+        st = sorted(times[2:])
+        print(f"{'tree' if parent else 'chain'} T={T}: step median {st[len(st) // 2]:.1f} us (min {st[0]:.1f})")
+        return
     ok = True
 
     # 1. the chain-shaped tree: the whole step bit-identical to the chain step
