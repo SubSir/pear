@@ -49,6 +49,16 @@ PROMPTS = [
 ]
 
 
+def prompt_messages(prompt_set, i):
+    """The chat messages of prompt i of the set."""
+    if prompt_set == "robot":
+        from robot_prompts import episodes
+
+        eps = episodes()
+        return eps[i % len(eps)]
+    return [{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}]
+
+
 @torch.inference_mode()
 def lattice(draft, target, feats, ids, s, temperature):
     """The selector lattice at committed position s: depth-0 log-probs [K] from the anchor, transitions [D-1, K, K]
@@ -299,6 +309,8 @@ def main():
     ap.add_argument("--draft", required=True)
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--offset", type=int, default=0, help="first prompt index (split a run over processes)")
+    ap.add_argument("--prompt-set", choices=["robot", "generic"], default="robot",
+                    help="robot: the repo's environment prompts (tree/robot_prompts.py); generic: PROMPTS")
     ap.add_argument("--max-new", type=int, default=1024)
     ap.add_argument("--budgets", type=int, nargs="+", default=[8, 16, 32, 64, 128])
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -346,7 +358,7 @@ def main():
     per_sbs = {b: [] for b in sbs_budgets}
     rng = np.random.default_rng(a.seed)
     for i in range(a.n):
-        text = tok.apply_chat_template([{"role": "user", "content": PROMPTS[(a.offset + i) % len(PROMPTS)]}], tokenize=False,
+        text = tok.apply_chat_template(prompt_messages(a.prompt_set, a.offset + i), tokenize=False,
                                        add_generation_prompt=True)
         inp = tok(text, return_tensors="pt").input_ids.to(dev)
         n_in = inp.shape[1]

@@ -1,6 +1,6 @@
 """Accept length of an sglang DFLASH server (chain or tree verify) on the offline tool's prompts.
 
-Sends the prompts one at a time to /generate (chat template applied here) and reads meta_info: accept length =
+Sends the robot prompts (tree/robot_prompts.py) one at a time to /generate (chat template applied here) and reads meta_info: accept length =
 completion_tokens / spec_verify_ct (tokens per verify step, the bonus token included).
 
   python tree/bench_sglang_accept.py --url http://127.0.0.1:30000 --tokenizer <target dir> --temperature 1.0
@@ -12,7 +12,8 @@ import sys
 import urllib.request
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from offline_tree_accept import PROMPTS  # noqa: E402  (the same 8 prompts as the offline estimate)
+from robot_prompts import episodes  # noqa: E402  (the same prompts as the offline estimate)
+
 
 
 def main():
@@ -32,8 +33,8 @@ def main():
     toks = steps = 0
     rows = []
     for i in range(a.n):
-        text = tok.apply_chat_template([{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}], tokenize=False,
-                                       add_generation_prompt=True)
+        msgs = episodes()[i % len(episodes())]
+        text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         body = json.dumps({"text": text, "sampling_params": {"max_new_tokens": a.max_new, "temperature": a.temperature,
                                                              "top_p": a.top_p, "ignore_eos": False}}).encode()
         req = urllib.request.Request(f"{a.url}/generate", body, {"Content-Type": "application/json"})
