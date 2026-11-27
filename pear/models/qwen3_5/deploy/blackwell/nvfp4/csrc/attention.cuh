@@ -620,18 +620,29 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
     if (n > 0) {
       // the query rows: bf16, q_norm, M-RoPE (warp w: rows w, w + 8, ...), over their slot's first 512 bytes (the
       // warp's loads precede its stores: the norm's shuffles order them); dry: row w only (stale), no store
+      // (two rows rq, rq + NW at a time: their norms' shuffle chains interleave)
 #pragma unroll 1
-      for (int rq = wp; rq < (is_dry_run ? wp + 1 : R); rq += NW) {
+      for (int rq = wp; rq < (is_dry_run ? wp + 1 : R); rq += 2 * NW) {
+        const bool has2 = !is_dry_run && rq + NW < R;
+        const int rq2 = has2 ? rq + NW : rq;
         uint8_t* slot = qsl + ((rq & 3) * qst + (rq >> 2)) * ATT_QSLOT;
+        uint8_t* slot2 = qsl + ((rq2 & 3) * qst + (rq2 >> 2)) * ATT_QSLOT;
         const float4 a0 = reinterpret_cast<const float4*>(slot)[lane * 2], a1 = reinterpret_cast<const float4*>(slot)[lane * 2 + 1];
+        const float4 b0 = reinterpret_cast<const float4*>(slot2)[lane * 2], b1 = reinterpret_cast<const float4*>(slot2)[lane * 2 + 1];
         const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-        float x[8];
+        const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+        float x[8], x2[8];
 #pragma unroll
-        for (int i = 0; i < 8; i++) x[i] = bf16_round(qkv_alpha * av[i]);
-        uint32_t o[4];
+        for (int i = 0; i < 8; i++) {
+          x[i] = bf16_round(qkv_alpha * av[i]);
+          x2[i] = bf16_round(qkv_alpha * bv[i]);
+        }
+        uint32_t o[4], o2[4];
         qk_norm_rope(x, rt + (rq / ATT_G) * 64, nw, 0, eps, lane, o);
+        qk_norm_rope(x2, rt + (rq2 / ATT_G) * 64, nw, 0, eps, lane, o2);
         __syncwarp();
         if (!is_dry_run) reinterpret_cast<uint4*>(slot)[lane] = make_uint4(o[0], o[1], o[2], o[3]);
+        if (has2) reinterpret_cast<uint4*>(slot2)[lane] = make_uint4(o2[0], o2[1], o2[2], o2[3]);
       }
     }
     if (!is_dry_run) {
