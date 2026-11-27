@@ -49,8 +49,9 @@ def main():
             print(f"prompt {i}: identical")
             continue
         n = next(k for k, (p, q) in enumerate(zip(x["ids"], y["ids"])) if p != q)
-        plen = len(tok.apply_chat_template([{"role": "user", "content": PROMPTS[x["prompt"]]}],
-                                           add_generation_prompt=True, tokenize=True))
+        text = tok.apply_chat_template([{"role": "user", "content": PROMPTS[x["prompt"]]}], add_generation_prompt=True,
+                                       tokenize=False)
+        plen = len(tok(text, add_special_tokens=False)["input_ids"])
         pos = plen + n  # the token's position (the prompt's tokens before it)
         tree = next(((P, t, m) for P, t, m in steps[i] if P + 1 <= pos <= P + len(t)), None)
         tm = None if tree is None else tree[2][pos - tree[0] - 1]
