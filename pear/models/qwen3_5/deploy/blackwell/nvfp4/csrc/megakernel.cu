@@ -136,6 +136,11 @@ constexpr int SMEM_BYTES = NSTAGE * STAGE_BYTES + 2 * B_SLOT_BYTES + STG_BYTES;
 constexpr int NB = 16;  // (a power of 2: a position's slot and phase by its bits)
 constexpr int BR_SLOT = (CHUNK_B + SFB_HALF + 512 + 127) / 128 * 128;
 static_assert(NB * BR_SLOT <= 2 * B_SLOT_BYTES && (NB & (NB - 1)) == 0, "the B ring in the B region");
+// a validated operand's first stages (the ring's head, NB_HEAD at most) are stored into the ring by its prologue, from
+// the words its validation loaded (no second trip through L2 / the TMA queue before the first MMAs); the B issuer
+// streams the rest
+constexpr uint32_t NB_HEAD = 8;
+static_assert(NB_HEAD <= NB, "the head in the ring");
 // (M2: the B region's size still follows B_CHUNKS resident chunks of B_NT rows; past B_NT = 8 it no longer fits next
 // to the weight ring: size it by the ring and its other users)
 static_assert(B_NT == 8, "the B region: two B_SLOT_BYTES");
@@ -1458,8 +1463,28 @@ __device__ __forceinline__ bool shared_b_stale(const uint4& v) {
   return NV ? (has_8nib(v.x) || has_8nib(v.y) || has_8nib(v.z) || has_8nib(v.w))
             : (has_ff4(v.x) || has_ff4(v.y) || has_ff4(v.z) || has_ff4(v.w));
 }
+// the ring's head an instruction's prologue stores (H stages from ring position pbn; H 0: none), once the B issuer has
+// issued every earlier position (issued >= pbn: the slots' previous uses are then the last ones their bempty phases
+// can stand for) and the slot's previous use is consumed
+struct BHead {
+  uint8_t* ring;
+  uint64_t* bempty;
+  const volatile uint32_t* issued;
+  uint32_t pbn, H;
+};
+__device__ __forceinline__ void head_store(const BHead& h, uint32_t l, uint32_t off, const uint4& v, bool& ready) {
+  if (l >= h.H) return;
+  if (!ready) {
+    while (*h.issued < h.pbn) __nanosleep(32);
+    ready = true;
+  }
+  const uint32_t p = h.pbn + l;
+  if (p >= NB) mbar_wait(&h.bempty[p % NB], ((p / NB) & 1) ^ 1);
+  *reinterpret_cast<uint4*>(h.ring + (p % NB) * BR_SLOT + off) = v;
+}
 template <bool NV>
-__device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRange& cr, int pt, bool is_dry) {
+__device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRange& cr, int pt, bool is_dry,
+                                               const BHead& h) {
   constexpr uint32_t WPC = 8 * B_NT, CB = CHUNK_B;  // words per chunk, chunk bytes
   const uint32_t nw = cr.nck * WPC;
 #pragma unroll 1
@@ -1493,13 +1518,19 @@ __device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRa
       for (int k = 0; k < SHARED_B_LOADS; k++)
         if ((sm_ & (1u << k)) && !shared_b_stale<NV>(v[k])) sm_ &= ~(1u << k);
     }
+    bool ready = false;
+#pragma unroll
+    for (int k = 0; k < SHARED_B_LOADS; k++) {
+      const uint32_t j = j0 + k * NPRO;
+      if (j < nw) head_store(h, j / WPC, (j % WPC) * 16, v[k], ready);
+    }
   }
 }
 // an NVFP4 operand's codes and block scales validated as one batch: a thread's code words (j = pt + k NPRO,
 // k < 5: <= 20 chunks of 8 B_NT words) and scale words (k < 2: 2 B_NT a chunk) loaded together, the stale ones
 // re-polled in rounds
 __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint8_t* sc, const ChunkRange& cr, int pt,
-                                                  bool is_dry) {
+                                                  bool is_dry, const BHead& h) {
   constexpr uint32_t WC = 8 * B_NT, WS = 2 * B_NT;
   constexpr int KC = (SFB_CHUNKS * WC + NPRO - 1) / NPRO, KS = (SFB_CHUNKS * WS + NPRO - 1) / NPRO;
   const uint32_t nwc = cr.nck * WC, nws = cr.nck * WS;
@@ -1550,24 +1581,49 @@ __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint
     for (int k = 0; k < KS; k++)
       if ((ms & (1u << k)) && !sst(vs[k])) ms &= ~(1u << k);
   }
+  bool ready = false;
+#pragma unroll
+  for (int k = 0; k < KC; k++) {
+    const uint32_t j = pt + k * NPRO;
+    if (j < nwc) head_store(h, j / WC, (j % WC) * 16, vc[k], ready);
+  }
+#pragma unroll
+  for (int k = 0; k < KS; k++) {
+    const uint32_t j = pt + k * NPRO;
+    if (j < nws) head_store(h, j / WS, CHUNK_B + (j % WS) * 16, vs[k], ready);
+  }
 }
 // (not inlined: one copy of its code, outside mk_main's, which the dry run brings into the instruction cache; its name
 // sorts after ss_phase's: ptxas lays the internal functions out by mangled name)
 // (is_dry: the dry run's, one row, nothing re-polled: the copy is stale before the dependency)
 __device__ __noinline__ void stage_pub(const uint8_t* act, uint32_t nv, uint32_t K, uint32_t nck, uint32_t kc0, uint32_t n1,
-                                       int pt, uint32_t T, bool is_dry) {
+                                       int pt, uint32_t T, bool is_dry, const BHead& h) {
   static_assert(NPRO % B_NT == 0, "one row per thread");
   if ((uint32_t)pt % B_NT >= T) return;
   const ChunkRange cr{0u, nck, kc0, n1};
-  if (nv) shared_b_words_nv(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry);
-  else shared_b_words<false>(act, cr, pt, is_dry);
+  if (nv) shared_b_words_nv(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
+  else shared_b_words<false>(act, cr, pt, is_dry, h);
 }
-// the validation of instruction in's chunks of the operand d publishes (in: d's own, or its twin's)
+// the ring head's stages of an instruction (B issuer and prologue agree): a validated PRO_ACT operand's first chunks
+__device__ __forceinline__ uint32_t head_stages(const Instr& in, const OpDesc& d) {
+  return in.r0 < in.r1 && d.pro == PRO_ACT && d.act_stride ? min(NB_HEAD, chunk_range(in, d).nck) : 0u;
+}
+// the validation of instruction in's chunks of the operand d publishes (in: d's own, or its twin's: no head), its
+// head stored into the ring (h)
 __device__ __forceinline__ void stage_pub(const Instr& in, const OpDesc& d, int pt, uint32_t epoch, uint32_t T,
-                                          bool is_dry = false) {
+                                          bool is_dry = false, const BHead& h = BHead{nullptr, nullptr, nullptr, 0u, 0u}) {
   const ChunkRange cr = chunk_range(in, d);
   stage_pub(reinterpret_cast<const uint8_t*>(d.in0) + (epoch & 1) * d.act_stride, d.kind == KIND_NVFP4, d.K, cr.nck,
-            cr.kc0, cr.n1, pt, T, is_dry);
+            cr.kc0, cr.n1, pt, T, is_dry, h);
+}
+// the head's stages complete (after the prologue's barrier that follows its stores): bfull of each, by one thread
+__device__ __forceinline__ void head_arrive(const Smem& sm, const BHead& h) {
+  if (h.H == 0) return;
+  while (*h.issued < h.pbn) __nanosleep(32);
+  for (uint32_t p = h.pbn; p < h.pbn + h.H; p++) {
+    if (p >= NB) mbar_wait(&sm.bempty[p % NB], ((p / NB) & 1) ^ 1);
+    mbar_arrive(&sm.bfull[p % NB]);
+  }
 }
 
 // ---- the RMSNorm prologues (K = K_NORM): per token row, groups of 4 consecutive values per thread
@@ -2281,6 +2337,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   __shared__ volatile uint32_t stg_count;  // GEMV instructions whose prologue has staged its inputs (pacing)
   __shared__ uint32_t pro_cnt;  // GEMV prologues done whose releasing count warp 7 issues (release / acquire.cta)
   __shared__ volatile uint32_t prod_n;     // ring positions the producer has issued (TMEM parking)
+  __shared__ volatile uint32_t b_issued;   // B ring positions the B issuer has passed (issued, or a prologue's head)
   __shared__ uint32_t irange_sh[4];  // this CTA's verify instructions [0, 1), the step's token rows T, its list's end
   __shared__ DraftHandoff dho;      // the roles' state at the draft's start
   Smem sm;
@@ -2333,6 +2390,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     pro_cnt = 0;
     *reinterpret_cast<uint32_t*>(shared_b_sm(sm) + SHARED_B_DRAFT_ROWS_OFF) = 0;
     prod_n = 0;
+    b_issued = 0;
     irange_sh[0] = a.sm_off[blockIdx.x];
     irange_sh[1] = a.sm_draft ? a.sm_draft[blockIdx.x] : a.sm_off[blockIdx.x + 1];  // (the draft's instructions last)
     irange_sh[3] = a.sm_off[blockIdx.x + 1];
@@ -2502,8 +2560,10 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       const bool nv = d.kind == KIND_NVFP4;
       const uint8_t* sc = act + (d.K / 256) * CHUNK_B;  // (NVFP4: the scales past the codes)
       const ChunkRange cr = chunk_range(in, d);
-      uint32_t kc = cr.kc0;
-      for (uint32_t k = 0; k < in.r1 - in.r0; k++) {
+      const uint32_t hs = head_stages(in, d);  // (the prologue's: already in the ring)
+      uint32_t kc = cr.kc0 + hs < cr.spm ? cr.kc0 + hs : cr.kc0 + hs - cr.spm;
+      bn += hs;
+      for (uint32_t k = hs; k < in.r1 - in.r0; k++) {
         if (bn >= NB) mbar_wait(&sm.bempty[bn % NB], ((bn / NB) & 1) ^ 1);
         uint8_t* dst = sm.bring + (bn % NB) * BR_SLOT;
         uint64_t* bar = &sm.bfull[bn % NB];
@@ -2513,6 +2573,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         if (++kc == cr.spm) kc = 0;
         bn++;
       }
+      b_issued = bn;  // (the next instruction's prologue may store its head)
     }
   }
   else if (warp == W_MMA + 2 && lane == 0) {  // a GEMV prologue's releasing count, in instruction order (see pro_cnt)
@@ -2631,6 +2692,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     MK_ROLE_RANGE;
     uint32_t stg_phase = 0, stg2_phase = 0;
     uint32_t pro_n = 0;  // (pt 0) GEMV prologues whose releasing count warp 7 issues
+    uint32_t pbn = 0;    // the B ring position of the instruction's first stage
     // a prologue-warp op's completion: its counter counts the instruction twice (here and in the epilogue warps)
     auto release = [&](const Instr& in) {
       named_sync(BAR_PRO, NPRO);
@@ -2801,6 +2863,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       if (in.aux & AUX_TWIN) {  // B ready with the previous instruction's (AUX_TWIN)
         xg.next(2);
         cc.advance(in.r1 - in.r0, NSTAGE);
+        pbn += in.r1 - in.r0;
         continue;
       }
       if (__builtin_expect((in.aux & AUX_FASTACT) != 0, 0)) goto fast_act;
@@ -2834,6 +2897,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         }
       }
       const bool is_val = has_stages && d.act_stride != 0;  // a validated published operand
+      const BHead head{sm.bring, sm.bempty, &b_issued, pbn, head_stages(in, d)};
       // the twin (OpDesc::twin): the next GEMV instruction's chunks of the same operand (in_proj_z's) validated too
       const bool has_twin = has_stages && d.twin;
       // warm-up (Instr::aux bit 1: the prologue warps a whole op ahead): the validation twice from the same code, first
@@ -2854,7 +2918,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
           }
           if (pt == 0) stg_count = ii - i0 + 1;  // (the pacing: nothing staged by the prologue)
           if (is_val) {
-            stage_pub(in, d, pt, epoch, T);  // (b / a after this instruction's B-ready: pro_ba_pub below)
+            stage_pub(in, d, pt, epoch, T, false, head);  // (b / a after this instruction's B-ready: pro_ba_pub below)
             if (has_twin) stage_pub(a.instrs[ii + 1], d, pt, epoch, T);
           }
         } else if (is_val) {  // the dry run: the validation's code (one copy) into the icache
@@ -2862,8 +2926,10 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
           if (shared_xn) pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, 1u), epoch, true, 0u, 0u, 0u);
         }
       }
+      fence_async_smem();  // (the head's stores, for the MMAs' async proxy)
       named_sync(BAR_PRO, NPRO);  // B acquired / validated
       if (pt == 0) {
+        head_arrive(sm, head);
         mbar_arrive(&sm.xfull[xg.slot]);
         // (B ready: the epilogue's f_t)
         if (d.pro == PRO_ACT && d.nw && d.shared_b_ext) shared_b_set_tag(shared_b_ready_slot(sm, ii), shared_b_tag(ii, epoch));
@@ -2902,6 +2968,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       }
       xg.next(2);
       cc.advance(in.r1 - in.r0, NSTAGE);  // the ring position, for the attention ops' stages
+      pbn += in.r1 - in.r0;
       }
       continue;
     fast_act:
@@ -2918,9 +2985,12 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         MK_ROWS;
         if (xg.n >= 2) mbar_wait(&sm.xempty[xg.slot], xg.phase ^ 1);
         if (pt == 0) stg_count = ii - i0 + 1;
-        stage_pub(in, d, pt, epoch, T);
+        const BHead head{sm.bring, sm.bempty, &b_issued, pbn, head_stages(in, d)};
+        stage_pub(in, d, pt, epoch, T, false, head);
+        fence_async_smem();  // (the head's stores, for the MMAs' async proxy)
         named_sync(BAR_PRO, NPRO);  // B validated
         if (pt == 0) {
+          head_arrive(sm, head);
           mbar_arrive(&sm.xfull[xg.slot]);
           if (in.done != NO_CTR) {
             if (in.done & DONE_RELAXED) red_relaxed_add(a.counters + (in.done & ~DONE_RELAXED), 1);
@@ -2932,6 +3002,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         }
         xg.next(2);
         cc.advance(in.r1 - in.r0, NSTAGE);
+        pbn += in.r1 - in.r0;
       }
     }
     if (a_param.draft) {  // the draft's phase: the workers' registers, the rest back to the pool (before any wait)
