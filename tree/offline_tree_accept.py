@@ -46,7 +46,7 @@ PROMPTS = [
 ]
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def lattice(draft, target, feats, ids, s, temperature):
     """The selector lattice at committed position s: depth-0 log-probs [K] from the anchor, transitions [D-1, K, K]
     (row j: from candidate j of the previous depth), and the candidates [D, K]."""
@@ -116,6 +116,7 @@ def walk(accept_at, start, end):
     return toks / max(steps, 1), steps
 
 
+@torch.inference_mode()
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
@@ -130,9 +131,17 @@ def main():
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     dev = "cuda"
-    target = AutoModelForImageTextToText.from_pretrained(a.target, dtype=torch.bfloat16, device_map=dev).eval()
+    target = AutoModelForImageTextToText.from_pretrained(a.target, dtype=torch.bfloat16).to(dev).eval()
     draft = DFlash2DraftModel.from_pretrained(a.draft, config=AutoConfig.from_pretrained(a.draft),
                                               dtype=torch.bfloat16).to(dev).eval()
+    # the PEAR checkpoint stores the selector's codebooks as bare tensors, the reference as nn.Embedding weights
+    import glob
+    from safetensors import safe_open
+    for f in glob.glob(f"{a.draft}/*.safetensors"):
+        with safe_open(f, "pt") as h:
+            for name in ("predecessor_codebook", "successor_codebook"):
+                if f"candidate_selector.{name}" in h.keys():
+                    getattr(draft.candidate_selector, name).weight.data.copy_(h.get_tensor(f"candidate_selector.{name}"))
     tok = AutoTokenizer.from_pretrained(a.target)
     stop = [tok.eos_token_id] if tok.eos_token_id is not None else None
     maxb = max(a.budgets)
