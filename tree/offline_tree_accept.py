@@ -18,6 +18,8 @@ import heapq
 import json
 import math
 
+import numpy as np
+
 import torch
 from dflash.model import (
     DFlash2DraftModel,
@@ -152,6 +154,96 @@ def budget(shape):
     return n
 
 
+def rrs_emit(order, q, pc, out, iy):
+    """P(y = candidate iy is emitted by accepting one of the children `order` (candidate indices, the draw order) under
+    recursive rejection sampling without replacement; q: the draft's probs on the candidates, pc / out: the target's
+    probs on them and the mass outside."""
+    qrem, pc, z, reach, contrib = q.copy(), pc.copy(), 1.0, 1.0, 0.0
+    for c in order:
+        qn = qrem / qrem.sum()
+        pn = pc / max(z, 1e-12)
+        acc = min(1.0, pn[c] / qn[c])
+        if c == iy:
+            contrib += reach * acc
+        reach *= 1.0 - acc
+        out = out / max(z, 1e-12)
+        pc = np.clip(pn - qn, 0.0, None)
+        z = pc.sum() + out
+        qrem[c] = 0.0
+    return contrib
+
+
+def sbs_tables(lp0, lpt, cand, truth, pcs, outs, pys, budgets, n_samples, rng):
+    """Confidence trees with sampled children: best-first top-(B-1) nodes by path probability, a node's children made
+    available in a Gumbel-top order of its q (draws without replacement; the next one only once the previous is in),
+    verified by RRS in that order. Per tree sample and budget, the continue probability at each depth of the
+    trajectory: per budget, P(reach depth d + 1) for each d."""
+    D, K = cand.shape
+    lq0, lqt = lp0.numpy().astype(np.float64), lpt.numpy().astype(np.float64)
+    true_k = [int((cand[d] == truth[d]).nonzero()[0]) if truth[d] in cand[d].tolist() else -1 for d in range(D)]
+    maxb = max(budgets)
+    out = []
+    for _ in range(n_samples):
+        # node: (depth, cand idx, log path prob, children order, next child rank); root: depth -1
+        nodes = [(-1, -1, 0.0, np.argsort(-(lq0 + rng.gumbel(size=K))), 0)]
+        heap = [(-(lq0[nodes[0][3][0]]), 0)]  # (-score of the parent's next child, parent node id)
+        true_node = {-1: 0}  # depth -> node id on the trajectory path
+        children = {0: []}  # trajectory node id -> [(cand idx, pop index)]
+        for pop in range(maxb - 1):
+            if not heap:
+                break
+            neg, pid = heapq.heappop(heap)
+            pd, pk, plp, porder, prank = nodes[pid]
+            k = int(porder[prank])
+            d = pd + 1
+            nid = len(nodes)
+            corder = np.argsort(-(lqt[d][k] + rng.gumbel(size=K))) if d + 1 < D else None
+            nodes.append((d, k, -neg, corder, 0))
+            if pid in children:
+                children[pid].append((k, pop))
+                if true_node.get(pd) == pid and k == true_k[d]:
+                    true_node[d] = nid
+                    children[nid] = []
+            # the parent's next child, then this node's first child
+            if prank + 1 < K:
+                nodes[pid] = (pd, pk, plp, porder, prank + 1)
+                parent_lq = lq0 if pd < 0 else lqt[pd][pk]
+                heapq.heappush(heap, (-(plp + parent_lq[porder[prank + 1]]), pid))
+            if corder is not None:
+                heapq.heappush(heap, (-(-neg + lqt[d][k][corder[0]]), nid))
+        per_b = []
+        for b in budgets:
+            emits = []  # P(y_d emitted by accepting a child | this tree), along the trajectory
+            for d in range(D):
+                if truth[d] < 0 or true_node.get(d - 1) is None:
+                    break
+                kids = [k for k, p in children[true_node[d - 1]] if p < b - 1]
+                if not kids or true_k[d] < 0 or pys[d] <= 0:  # (p(y) = 0: y outside the re-forwarded nucleus)
+                    break
+                q = np.exp(lq0 if d == 0 else lqt[d - 1][true_k[d - 1]])
+                emits.append(rrs_emit(kids, q, pcs[d], outs[d], true_k[d]))
+            per_b.append(emits)
+        out.append(per_b)
+    # one tree shapes every depth: P(reach depth d + 1 | trajectory) = E_tree[prod_{j<=d} emit_j] / prod_{j<=d} p(y_j)
+    reach = []
+    for bi in range(len(budgets)):
+        r, num = [], np.zeros(D)
+        for per_b in out:
+            prod = 1.0
+            for d, e in enumerate(per_b[bi]):
+                prod *= e
+                num[d] += prod
+        denom = 1.0
+        for d in range(D):
+            if d >= len(pys) or pys[d] <= 0:
+                break
+            denom *= pys[d]
+            val = min(1.0, num[d] / len(out) / denom)
+            r.append(min(val, r[-1]) if r else val)
+        reach.append(r)
+    return reach
+
+
 def walk(accept_at, start, end):
     """Tokens per verify step following the accept table from start to end."""
     s, steps, toks = start, 0, 0
@@ -171,6 +263,7 @@ def main():
     ap.add_argument("--target", required=True)
     ap.add_argument("--draft", required=True)
     ap.add_argument("--n", type=int, default=8)
+    ap.add_argument("--offset", type=int, default=0, help="first prompt index (split a run over processes)")
     ap.add_argument("--max-new", type=int, default=1024)
     ap.add_argument("--budgets", type=int, nargs="+", default=[8, 16, 32, 64, 128])
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -182,6 +275,9 @@ def main():
                     "16,1,1,1,1,1,1"], help="sampled trees (T > 0): children per node at each depth")
     ap.add_argument("--mc", type=int, default=256, help="sampled children sets per node")
     ap.add_argument("--walks", type=int, default=16, help="random walks per prompt for the sampled trees")
+    ap.add_argument("--sbs-budgets", type=int, nargs="+", default=[8, 16, 32, 64, 128],
+                    help="confidence trees with sampled children (T > 0): verify budgets")
+    ap.add_argument("--sbs-samples", type=int, default=32, help="tree samples per position")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     dev = "cuda"
@@ -204,8 +300,11 @@ def main():
     real_chain = []
     shapes = [tuple(int(x) for x in sh.split(",")) for sh in a.shapes] if a.temperature > 0 else []
     per_shape = {sh: [] for sh in shapes}
+    sbs_budgets = a.sbs_budgets if a.temperature > 0 else []
+    per_sbs = {b: [] for b in sbs_budgets}
+    rng = np.random.default_rng(a.seed)
     for i in range(a.n):
-        text = tok.apply_chat_template([{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}], tokenize=False,
+        text = tok.apply_chat_template([{"role": "user", "content": PROMPTS[(a.offset + i) % len(PROMPTS)]}], tokenize=False,
                                        add_generation_prompt=True)
         inp = tok(text, return_tensors="pt").input_ids.to(dev)
         n_in = inp.shape[1]
@@ -218,7 +317,7 @@ def main():
         # the target's sampling distribution after each position (row j: of token j + 1)
         prows = _sampling_probs(out.logits[0].float(), a.temperature, a.top_p) if shapes else None
         del out
-        rrs = {}
+        rrs, sbs = {}, {}
         L = ids.shape[0]
         D = draft.block_size - 1
         tables = {b: {} for b in per_b}
@@ -254,6 +353,17 @@ def main():
                     if acc[-1] == 0.0:
                         break
                 rrs[s] = rows
+            if sbs_budgets:
+                pcs, outs, pys = [], [], []
+                for d in range(D):
+                    if truth[d] < 0:
+                        break
+                    pr = prows[s + d]
+                    pcs.append(pr[cand[d].to(pr.device)].double().cpu().numpy())
+                    outs.append(max(0.0, 1.0 - float(pcs[-1].sum())))
+                    pys.append(float(pr[truth[d]]))
+                sbs[s] = sbs_tables(lp0, lpt, cand, truth[: len(pys)] + [-1] * (D - len(pys)), pcs, outs, pys,
+                                    sbs_budgets, a.sbs_samples, rng)
         for sh in shapes:
             tot_tok = tot_steps = 0
             for _ in range(a.walks):
@@ -266,16 +376,33 @@ def main():
                     tot_steps += 1
                     s += m + 1
             per_shape[sh].append((tot_tok / tot_steps, tot_steps / a.walks))
+        for bi, b in enumerate(sbs_budgets):
+            tot_tok = tot_steps = 0
+            for _ in range(a.walks):
+                s, end = n_in, L - 1
+                while s < end:
+                    reach, m = sbs.get(s), 0
+                    if reach:
+                        u = rng.random()  # P(m >= d + 1) = reach[d], non-increasing
+                        while m < len(reach[bi]) and u < reach[bi][m]:
+                            m += 1
+                    tot_tok += m + 1
+                    tot_steps += 1
+                    s += m + 1
+            per_sbs[b].append((tot_tok / tot_steps, tot_steps / a.walks))
         row = {}
         for b in per_b:
             tps, steps = walk(tables[b], n_in, L - 1)
             per_b[b].append((tps, steps))
             row[str(b)] = round(tps, 3)
         srow = {f"{budget(sh)}:{','.join(map(str, sh))}": round(per_shape[sh][-1][0], 3) for sh in shapes}
+        srow.update({f"conf{b}": round(per_sbs[b][-1][0], 3) for b in sbs_budgets})
         print(json.dumps({"prompt": i, "gen_tokens": L - n_in, "real_chain_accept": round(real_chain[-1], 3),
                           "tokens_per_step": row, "sampled_trees": srow}), flush=True)
     summary = {str(b): round(sum(t * s for t, s in v) / max(sum(s for _, s in v), 1), 3) for b, v in per_b.items()}
     summary["real_chain_reference"] = round(sum(real_chain) / len(real_chain), 3)
+    for b, v in per_sbs.items():
+        summary[f"sampled confidence tree B{b}"] = round(sum(t * n for t, n in v) / max(sum(n for _, n in v), 1), 3)
     for sh, v in per_shape.items():
         summary[f"sampled B{budget(sh)} {','.join(map(str, sh))}"] = round(
             sum(t * n for t, n in v) / max(sum(n for _, n in v), 1), 3)
