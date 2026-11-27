@@ -2,6 +2,7 @@
 // (value head hv, third of its 128 state rows), 144 items (GDN_ITEMS), run by the 256 prologue threads: the state rows
 // replay the previous block's committed tokens, then give this block's outputs by the delta rule's parallel form.
 #pragma once
+#include <type_traits>
 #include "common.cuh"
 
 namespace mk {
@@ -10,14 +11,17 @@ constexpr int GT_H = 16, GT_HV = 48, GT_K = 128, GT_V = 128;
 constexpr int GT_CONV = 2 * GT_H * GT_K + GT_HV * GT_V;  // 10240: q, k, v channels
 constexpr int GT_QOFF = 0, GT_KOFF = GT_H * GT_K, GT_VOFF = 2 * GT_H * GT_K;
 constexpr int GT_ITEMS = GT_HV * 3;
-constexpr int GT_MAXT = 8;
-constexpr int GT_SEQ = GT_MAXT + 3;  // record entries per channel: the window (3), the block's inputs (<= MAXT)
+constexpr int GT_MAXT = 8;          // a chain step's tokens at most (vLLM's frame: tree/TREE_IFACE.md)
+// a step's tokens at most: a tree step's nodes (gdn_tree.cuh), which the record holds by node index
+constexpr int GT_REC_T = TREE_MAX;
+constexpr int GT_SEQ = GT_REC_T + 3;  // record entries per channel: the window (3), the block's inputs by node
 constexpr int GT_MAXR = 44;          // state rows per item (42, 42, 44)
 constexpr int GT_DMODEL = 5120;      // in_proj_ba's K (GT_BA_DOT)
 constexpr int GT_NT = 256;           // threads
-// the instances compiled in: T = 8 (bit 1), T = 4 (5), any T (2), the split mode's T = 8 / 4 cores (6)
+// the instances compiled in: T = 8 (bit 1), T = 4 (5), any T (2), the split mode's T = 8 / 4 cores (6), a tree step's
+// (7)
 #ifndef GT_INSTANCES
-#define GT_INSTANCES 110
+#define GT_INSTANCES 238
 #endif
 constexpr int GT_INST_T1 = 1;        // GT_INSTANCES' bits: T = 1
 constexpr int GT_INST_T8 = 2;        // T = 8
@@ -25,6 +29,7 @@ constexpr int GT_INST_ANY = 4;       // any T
 constexpr int GT_INST_DIR = 16;      // the direct mode's T = 1
 constexpr int GT_INST_T4 = 32;       // T = 4
 constexpr int GT_INST_REP = 64;      // the split mode's T = 8 / 4
+constexpr int GT_INST_TREE = 128;    // a tree step's (SR_TREE != 0: gdn_tree.cuh)
 constexpr int GT_ROW_WARPS = 6;      // warps 0-5: the state rows (4 threads a row), the rows' MMAs
 constexpr int GT_COEF_PT0 = 192;     // warps 6-7 (from this thread): the coefficients (gt_coeffs)
 constexpr int GT_PAIR_THREADS = 64;  // two warps: bar2's (warps 6-7; warps 0-1 in the output phase)
@@ -37,8 +42,8 @@ constexpr uint32_t GTR_HDR = 0;      // int32 [GTR_P] the block's first position
 constexpr int GTR_P = 0;             // GTR_HDR's word P
 constexpr int GTR_T = 1;             // its word T
 constexpr uint32_t GTR_SEQ = 256;    // bf16 [GT_SEQ][GT_CONV]: entry e, the conv input at position P - 3 + e
-constexpr uint32_t GTR_AB = GTR_SEQ + GT_SEQ * GT_CONV * 2;  // bf16 [GT_MAXT][2 * GT_HV]: head h's b at h, a at 48 + h
-constexpr uint32_t GTR_BYTES = (GTR_AB + GT_MAXT * 2 * GT_HV * 2 + 255) / 256 * 256;
+constexpr uint32_t GTR_AB = GTR_SEQ + GT_SEQ * GT_CONV * 2;  // bf16 [GT_REC_T][2 * GT_HV]: head h's b at h, a at 48 + h
+constexpr uint32_t GTR_BYTES = (GTR_AB + GT_REC_T * 2 * GT_HV * 2 + 255) / 256 * 256;  // (step.py GDNT_REC_BYTES)
 
 // the step's words for this op (int32, GdnTDesc::step)
 enum GdnStepWord : int {
@@ -53,6 +58,8 @@ enum GdnStepWord : int {
   GS_POS_PTR = 8,   // [8, 9] uint64: this block's first position, the request's computed tokens (int32 on the device)
   GS_C_HOST = 10,   // 1 + the previous block's committed count when the host knows it (no dependent loads: the count
                     // and the record's length; the q_len = 1 step's: 0 after a direct step); 0: from GS_C_PTR
+  GS_PATH_PTR = 12, // [12, 13] uint64: the previous block's accepted path (int32 node indices, its ring slot's path:
+                    // replayed token j is its node path[j], record entry 3 + path[j], b / a row path[j]); 0: identity
   GS_BT = 16,       // [16 + 2g, 17 + 2g] uint64: mamba group g's block-table row (int32 slot of each block column)
 };
 constexpr int GS_MAX_GROUPS = 16;  // mamba groups at most (the spec engine's model has 10)
@@ -113,7 +120,7 @@ struct GdnTDesc {        // an OpDesc's 256 bytes (schedule.py GDNT)
   uint64_t zw;           // in_proj_z's tagged words [NT][zrs] {bf16, token16} (0: layer 0, z from the qkvz sums at qw)
   uint64_t act;          // out_proj's FP8 operand: K chunk (head) h's B_NT rows at act + h * GT_CHUNK_B (B layout)
   uint64_t nw;           // the gated norm's weight bf16 [V]
-  uint64_t ssx;          // the heads' partial sums of squares {fp32, token32} [HV][3][GT_MAXT]
+  uint64_t ssx;          // the heads' partial sums of squares {fp32, token32} [HV][3][GT_SSX_T]
   float eps, inv_s;      // the gated norm's epsilon; 1 / out_proj's FP8 input scale
   uint32_t zrs;          // in_proj_z's token row stride (values)
   uint32_t act_stride;   // bytes between act's parity copies: out_proj polls copy epoch & 1 for bytes still 0xFF (no
@@ -124,7 +131,7 @@ struct GdnTDesc {        // an OpDesc's 256 bytes (schedule.py GDNT)
 static_assert(sizeof(GdnTDesc) == 256, "GdnTDesc layout");
 constexpr uint32_t GT_CHUNK_B = B_NT * 128;  // one K chunk of a GEMV's B operand: B_NT rows x 128 bytes
 // (M2: the core's T <= 8: the record, the smem V / VV / RS slots, GtMisc's M / N, the register arrays, the replay)
-static_assert(GT_MAXT == 8 && GT_MAXT <= B_NT, "the GDN core's tokens: 8 (T > 8: loop 8-token chunks carrying H)");
+static_assert(GT_MAXT == 8 && GT_MAXT <= B_NT, "a chain step's tokens: 8 (a tree step: up to min(16, B_NT) nodes)");
 
 
 // smem (the prologue's 40 KB staging buffer): first H, the state rows [44][128] fp32 (bulk-copied; after the replay
@@ -146,7 +153,8 @@ constexpr int GT_RS_ROWS = 48;      // rows of RS: the rows' MMAs' three 16-row 
 // block's conv overwrites while slower warps still replay (every warp is past the replay at the barrier after the conv)
 constexpr uint32_t GT_RP_OFF = GT_RS_OFF, GT_RPV_OFF = GT_RP_OFF + GT_MAXT * GT_K * 2;
 constexpr uint32_t GT_STG_BYTES = 40960;  // the prologue's staging buffer
-constexpr uint32_t GT_BA_BYTES = 64;      // GT_BA_SMEM's sums: fp32 [2][GT_MAXT]
+constexpr uint32_t GT_BA_BYTES = 2 * B_NT * 4;  // GT_BA_SMEM's sums: fp32 [2][B_NT] (b, then a of the rows)
+constexpr int GT_SSX_T = B_NT;  // GdnTDesc::ssx's tokens per (head, item)
 constexpr uint32_t GT_BA_OFF = GT_STG_BYTES - GT_BA_BYTES;
 static_assert(GT_RS_OFF + GT_RS_ROWS * GT_RS * 4 <= GT_BA_OFF, "smem");
 static_assert(GT_RPV_OFF + GT_MAXT * GT_MAXR * 2 <= GT_RS_OFF + GT_RS_ROWS * GT_RS * 4,
@@ -241,6 +249,17 @@ __device__ __forceinline__ void gt_warp_sums(const float (&v)[GT_MAXT], int n, f
   const int t = (lane >> 2) & 7;
   if ((lane & 3) == 0 && t < n) out[t] = c;
 }
+// gt_warp_sums over NM = 8 or 16 tokens (n <= NM; 16: two calls, tokens 8.. at out + 8)
+template <int NM>
+__device__ __forceinline__ void gt_warp_sums_n(const float (&v)[NM], int n, float* out, int lane) {
+  if constexpr (NM == GT_MAXT) {
+    gt_warp_sums(v, n, out, lane);
+  } else {
+    static_assert(NM == 2 * GT_MAXT, "gt_warp_sums_n: 8 or 16 tokens");
+    gt_warp_sums(reinterpret_cast<const float(&)[GT_MAXT]>(v), min(n, GT_MAXT), out, lane);
+    if (n > GT_MAXT) gt_warp_sums(reinterpret_cast<const float(&)[GT_MAXT]>(v[GT_MAXT]), n - GT_MAXT, out + GT_MAXT, lane);
+  }
+}
 // log decay and beta of a head from its bf16 b, a (fused_sigmoid_gating: softplus with threshold 20)
 __device__ __forceinline__ void gt_gate(float b, float a, float alog, float dtb, bool beta_bf16, float& g, float& beta) {
   constexpr float SOFTPLUS_THRESHOLD = 20.0f;  // softplus(x) = x above it
@@ -284,6 +303,7 @@ struct GtStep {
   const int32_t* cp;  // -> the previous block's committed count
   const int32_t* pp;  // -> this block's first position
   const int32_t* bt;  // -> the layer's group's block-table row
+  const int32_t* path;  // -> the previous block's path (null: identity)
 };
 // the step's word w: in the megakernel from the CTA's copy of the record header (step.cuh rec_sh: the step's words are
 // its words from SR_GDNT on, GdnTDesc::step)
@@ -301,6 +321,7 @@ __device__ __forceinline__ GtStep gt_step(const GdnTDesc& g) {
   s.cp = reinterpret_cast<const int32_t*>(gt_word64(GS_C_PTR));
   s.pp = reinterpret_cast<const int32_t*>(gt_word64(GS_POS_PTR));
   s.bt = reinterpret_cast<const int32_t*>(gt_word64(GS_BT + 2 * g.group));
+  s.path = reinterpret_cast<const int32_t*>(gt_word64(GS_PATH_PTR));
   return s;
 }
 
@@ -320,7 +341,7 @@ struct GtDep {
 
 // What the core leaves for the stores after the release (the rows' corrections e, for the boundary candidate, in RS)
 struct GtCarry {
-  int T, P, bnd, parity, first, direct;
+  int T, P, bnd, parity, first, direct, tree;
 };
 
 // The coefficients of this block (warps 6-7, wt = pt - GT_COEF_PT0, named barrier bar2), from the raw vectors in V:
@@ -368,15 +389,22 @@ __device__ __forceinline__ void gt_coeffs(int T, const uint16_t* V, GtMisc* ms, 
   }
 }
 
+}  // namespace mk
+#include "gdn_tree.cuh"  // (the tree step's core: on gdn_t.cuh's helpers above)
+namespace mk {
+
 // The core of one item up to its outputs (the caller then releases and calls gdn_t_finish). stg: the prologue's 40 KB
 // staging buffer; stg_full / stg_phase: its mbarrier; bar: a named barrier of the 256 threads, bar2 one of warps 6-7.
 // TT: the block's tokens at compile time (0: from the step's words); MODE 1: the replay alone; DIR, REP: gdn_t_core_any
-template <int TT, int MODE = 0, int DIR = 0, int REP = 0>
+template <int TT, int MODE = 0, int DIR = 0, int REP = 0, int TREE = 0>
 __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uint8_t* stg, uint64_t* stg_full,
                                            uint32_t& stg_phase, uint32_t epoch, int pt, int bar, int bar2, const GtDep& dep,
                                            GtCarry& cy) {
   const GtItem it = gt_item(item);
-  GtMisc* ms = reinterpret_cast<GtMisc*>(stg + GT_MISC_OFF);
+  // TREE: a tree step (gdn_tree.cuh: up to GTT_N nodes, the N = 16 smem layout, GtMisc16), else a chain of NM tokens
+  constexpr int NM = TREE ? GTT_N : GT_MAXT;
+  using Misc = std::conditional_t<TREE != 0, GtMisc16, GtMisc>;
+  Misc* ms = reinterpret_cast<Misc*>(stg + GT_MISC_OFF);
   // ---- before the dependency (while in_proj_qkv streams): every load at most two dependent round trips deep (the
   // step's words, then what they point to), all in flight at once; the state rows' copy as soon as its source is known
   const GtStep sp = gt_step(g);
@@ -390,11 +418,14 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       reinterpret_cast<const uint8_t*>(g.rec) + (size_t)(is_replayed ? parity : 1 - parity) * GTR_BYTES;
   const __nv_bfloat16* sin = reinterpret_cast<const __nv_bfloat16*>(rin + GTR_SEQ);
   float* H = reinterpret_cast<float*>(stg);
-  uint16_t* V = reinterpret_cast<uint16_t*>(stg + GT_V_OFF);
-  uint16_t* VV = reinterpret_cast<uint16_t*>(stg + GT_VV_OFF);
-  float* RS = reinterpret_cast<float*>(stg + GT_RS_OFF);
-  uint16_t* RP = reinterpret_cast<uint16_t*>(stg + GT_RP_OFF);
-  uint16_t* RPV = reinterpret_cast<uint16_t*>(stg + GT_RPV_OFF);
+  uint16_t* V = reinterpret_cast<uint16_t*>(stg + (TREE ? GTT_V_OFF : GT_V_OFF));
+  uint16_t* VV = reinterpret_cast<uint16_t*>(stg + (TREE ? GTT_VV_OFF : GT_VV_OFF));
+  float* RS = reinterpret_cast<float*>(stg + (TREE ? GTT_RS_OFF : GT_RS_OFF));
+  uint16_t* RP = reinterpret_cast<uint16_t*>(stg + (TREE ? GTT_RP_OFF : GT_RP_OFF));
+  uint16_t* RPV = reinterpret_cast<uint16_t*>(stg + (TREE ? GTT_RPV_OFF : GT_RPV_OFF));
+  // replayed token s's node in the previous block (its record entry 3 + node, b / a row node): the path's (a tree
+  // step's), else s
+  auto rnode = [&](int s) { return sp.path ? __ldg(sp.path + s) & (GT_REC_T - 1) : s; };
   const int wp = pt >> 5, lane = pt & 31;
   // the channels: q (pt < GT_Q_THREADS) or k of the key head (its index in the head: pt & (GT_Q_THREADS - 1)); v row
   // v0 + pt (pt < R)
@@ -416,7 +447,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   }
   // the conv weights; the record's entries 0 .. NE - 1 of the channels (the window and up to NE - 3 replayed inputs:
   // all a block of TT tokens can need, before its committed count is known), its length, the replayed tokens' b / a
-  constexpr int NE = DIR ? 3 : (TT ? TT : GT_MAXT) + 3;
+  constexpr int NE = DIR ? 3 : (TREE ? TREE_FRAME : TT ? TT : NM) + 3;  // (TREE: a path has <= TREE_FRAME nodes)
   uint2 wqp = make_uint2(0, 0), wvp = make_uint2(0, 0);  // (bf16 pairs: unpacked where used)
   float eq[NE], ev[NE];
 #pragma unroll
@@ -430,18 +461,19 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
 #pragma unroll
       for (int e = 0; e < NE; e++) {
         if (e < 3 || (!is_direct && !is_replayed)) {  // (direct, replayed: the window only)
-          eq[e] = __bfloat162float(__ldcg(sin + (size_t)e * GT_CONV + ch));
-          if (has_v) ev[e] = __bfloat162float(__ldcg(sin + (size_t)e * GT_CONV + chv));
+          const size_t ee = e < 3 ? e : 3 + rnode(e - 3);
+          eq[e] = __bfloat162float(__ldcg(sin + ee * GT_CONV + ch));
+          if (has_v) ev[e] = __bfloat162float(__ldcg(sin + ee * GT_CONV + chv));
         }
       }
       if constexpr (!DIR && !REP) {  // (REP: nothing to replay, c = 0)
         // (the count from the host, or from the device clamped to the record's length: two more dependent loads)
         const int craw = sp.c_host ? sp.c_host - 1 : __ldg(sp.cp);
         const int tprev = is_replayed ? 0
-                          : sp.c_host ? GT_MAXT
+                          : sp.c_host ? GT_REC_T
                                       : __ldcg(reinterpret_cast<const int32_t*>(rin + GTR_HDR) + GTR_T);
         if (pt < NE - 3 && !is_replayed) {
-          const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(rin + GTR_AB) + pt * 2 * GT_HV;
+          const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(rin + GTR_AB) + rnode(pt) * 2 * GT_HV;
           rb = gt_bf(ab, it.hv), ra = gt_bf(ab, GT_HV + it.hv);
         }
         c = min(max(craw, 0), tprev);
@@ -515,7 +547,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   } else if (MODE == 0 && (REP || g.ba_mode == GT_BA_SMEM) && pt >= GT_GATE_PT0 && pt < GT_GATE_PT0 + T) {
     const float* sums = reinterpret_cast<const float*>(stg + GT_BA_OFF);
     ms->bb[pt - GT_GATE_PT0] = bf16_round(sums[pt - GT_GATE_PT0]);  // in_proj_ba's bf16 output
-    ms->aa[pt - GT_GATE_PT0] = bf16_round(sums[GT_MAXT + pt - GT_GATE_PT0]);
+    ms->aa[pt - GT_GATE_PT0] = bf16_round(sums[B_NT + pt - GT_GATE_PT0]);
   }
   {  // a gate per thread: the replayed tokens' (threads 0..c-1), this block's (GT_GATE_PT0 + t; GT_BA_OP: below)
     const bool is_replay_gate = pt < c,
@@ -523,7 +555,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     if (is_replay_gate || is_block_gate) {
       float b = rb, a = ra;
       if (is_replay_gate && pt >= NE - 3) {  // (a previous block longer than this instance's TT: not prefetched)
-        const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(rin + GTR_AB) + pt * 2 * GT_HV;
+        const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(rin + GTR_AB) + rnode(pt) * 2 * GT_HV;
         b = gt_bf(ab, it.hv), a = gt_bf(ab, GT_HV + it.hv);
       }
       if (!is_replay_gate) b = ms->bb[pt - GT_GATE_PT0], a = ms->aa[pt - GT_GATE_PT0];
@@ -540,11 +572,25 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     if (pt == 0) {
       const int j = sp.B - P % sp.B;  // (this block's tokens up to the next block boundary)
       ms->prm[GP_POS] = P;
-      ms->prm[GP_BND] = it.has_work && j <= T ? j : 0;
+      ms->prm[GP_BND] = !TREE && it.has_work && j <= T ? j : 0;  // (TREE: none, tree/TREE_IFACE.md section 5)
       ms->prm[GP_HNAT] = TT == 1;
       ms->prm[GP_HPOST] = TT == 1;
     }
   };
+
+  if constexpr (TREE) {  // the tree (TreeBuf, the previous launch's draft): node t's ancestors, conv taps (thread t)
+    const TreeNode* nodes = reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR))->node;
+    if (pt < T) {
+      ms->anc[pt] = nodes[pt].mask;
+      const int d = nodes[pt].depth;
+      int a = pt;
+#pragma unroll
+      for (int up = 1; up <= 3; up++) {  // (an ancestor at depth < 0: the window's entry 3 + depth)
+        if (a >= 0) a = nodes[a].parent;
+        ms->cidx[pt][3 - up] = a >= 0 ? 3 + a : 3 + d - up;
+      }
+    }
+  }
 
   // the window and the replay's conv: the replayed tokens' raw keys (RP) and values (RPV), the keys' per-warp sums of
   // squares; each channel's window shifted through the c replayed inputs (this block's window)
@@ -565,13 +611,13 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   if (it.has_work && c > 0) {  // (CTA-uniform)
     const float wq[4] = {bf16lo(wqp.x), bf16hi(wqp.x), bf16lo(wqp.y), bf16hi(wqp.y)};
     const float wv[4] = {bf16lo(wvp.x), bf16hi(wvp.x), bf16lo(wvp.y), bf16hi(wvp.y)};
-    float sq[GT_MAXT];
+    float sq[NM];
 #pragma unroll
-    for (int s = 0; s < GT_MAXT; s++) {
+    for (int s = 0; s < NM; s++) {
       sq[s] = 0.f;
       if (s < c) {
         const float x =
-            3 + s < NE && !is_direct ? eq[3 + s < NE ? 3 + s : 0] : gt_bf(sin, (size_t)(3 + s) * GT_CONV + ch);
+            3 + s < NE && !is_direct ? eq[3 + s < NE ? 3 + s : 0] : gt_bf(sin, (size_t)(3 + rnode(s)) * GT_CONV + ch);
         if (!is_q) {  // (keys: warps 4-7)
           const float y = gt_conv(w0, w1, w2, x, wq);
           RP[gt_v(s, pt - GT_Q_THREADS)] = __bfloat16_as_ushort(__float2bfloat16(y));
@@ -580,13 +626,13 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         w0 = w1, w1 = w2, w2 = x;
       }
     }
-    if (!is_q) gt_warp_sums(sq, c, ms->red_p[wp - 4], lane);
+    if (!is_q) gt_warp_sums_n(sq, c, ms->red_p[wp - 4], lane);
     if (has_v) {
 #pragma unroll
-      for (int s = 0; s < GT_MAXT; s++) {
+      for (int s = 0; s < NM; s++) {
         if (s < c) {
           const float x =
-              3 + s < NE && !is_direct ? ev[3 + s < NE ? 3 + s : 0] : gt_bf(sin, (size_t)(3 + s) * GT_CONV + chv);
+              3 + s < NE && !is_direct ? ev[3 + s < NE ? 3 + s : 0] : gt_bf(sin, (size_t)(3 + rnode(s)) * GT_CONV + chv);
           RPV[s * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(gt_conv(u0, u1, u2, x, wv)));
           u0 = u1, u1 = u2, u2 = x;
         }
@@ -702,9 +748,9 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   }
   // the inputs of the q / k and the v channel: in_proj_qkv's tagged words, polled with every word in flight, or its
   // accumulator
-  float xq[GT_MAXT], xv[GT_MAXT];
+  float xq[NM], xv[NM];
 #pragma unroll
-  for (int t = 0; t < GT_MAXT; t++) xq[t] = xv[t] = 0.f;
+  for (int t = 0; t < NM; t++) xq[t] = xv[t] = 0.f;
   if (it.has_work) {
     if (REP || g.in_mode == GT_IN_LL) {  // {fp32 part, (epoch + 1) << 1 | part 0 of two}: value = 0 + p0 (+ p1)
       const uint64_t* q0 = reinterpret_cast<const uint64_t*>(g.qw) + (size_t)ch * g.qw_ch;
@@ -713,10 +759,10 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       // (the descriptor's fields in registers: read inside the loop they are reloaded after every polled load)
       const uint32_t qpart = g.qw_part, qwt = g.qw_t;
       const float qalpha = g.q_alpha;
-      auto check = [&](const uint64_t (&a)[GT_MAXT], const uint64_t (&b)[GT_MAXT], float (&x)[GT_MAXT],
+      auto check = [&](const uint64_t (&a)[NM], const uint64_t (&b)[NM], float (&x)[NM],
                        bool& all_current) {
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++) {
+        for (int t = 0; t < NM; t++) {
           if (t < T) {
             const uint32_t ta = (uint32_t)(a[t] >> 32);
             const bool has_two_parts = ta & 1;
@@ -728,12 +774,12 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           }
         }
       };
-      auto load = [&](const uint64_t* p, uint64_t (&a)[GT_MAXT], uint64_t (&b)[GT_MAXT]) {
+      auto load = [&](const uint64_t* p, uint64_t (&a)[NM], uint64_t (&b)[NM]) {
         if (T == 1) {  // (one word per channel and part)
           a[0] = ld_relaxed_b64(p), b[0] = ld_relaxed_b64(p + qpart);
         } else if (!REP && qwt <= 1) {  // (the tokens contiguous: 16-byte loads of token pairs)
 #pragma unroll
-          for (int t = 0; t < GT_MAXT; t += 2) {
+          for (int t = 0; t < NM; t += 2) {
             if (t < T) {
               gt_ld2(p + t, a[t], a[t + 1]);
               gt_ld2(p + qpart + t, b[t], b[t + 1]);
@@ -741,7 +787,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           }
         } else {
 #pragma unroll
-          for (int t = 0; t < GT_MAXT; t++) {
+          for (int t = 0; t < NM; t++) {
             if (t < T) {
               a[t] = ld_relaxed_b64(p + (size_t)t * qwt);
               b[t] = ld_relaxed_b64(p + qpart + (size_t)t * qwt);
@@ -752,9 +798,9 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       for (;;) {
         // (every word defined on every path, also past T and without a v channel: a register written only under a
         // condition stays live around the caller's whole instruction loop)
-        uint64_t aq[GT_MAXT], bq[GT_MAXT], av[GT_MAXT], bv[GT_MAXT];
+        uint64_t aq[NM], bq[NM], av[NM], bv[NM];
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++) aq[t] = bq[t] = av[t] = bv[t] = 0;
+        for (int t = 0; t < NM; t++) aq[t] = bq[t] = av[t] = bv[t] = 0;
         load(q0, aq, bq);
         if (has_v) load(v0, av, bv);
         bool all_current = true;
@@ -765,7 +811,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     } else if constexpr (!REP) {  // the accumulator (the dependency met above)
       const float* acc = reinterpret_cast<const float*>(g.qw + (epoch & 1) * g.qw_part);
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++) {
+      for (int t = 0; t < NM; t++) {
         if (t < T) {
           const size_t to = (size_t)t * (g.qw_t ? g.qw_t : 1);
           xq[t] = bf16_round(g.q_alpha * __ldcg(acc + (size_t)ch * g.qw_ch + to));
@@ -790,12 +836,26 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     }
     const float wq[4] = {bf16lo(wqp.x), bf16hi(wqp.x), bf16lo(wqp.y), bf16hi(wqp.y)};  // (held as bf16 pairs)
     const float wv[4] = {bf16lo(wvp.x), bf16hi(wvp.x), bf16lo(wvp.y), bf16hi(wvp.y)};
-    float sq[GT_MAXT];
-    const int slot0 = is_q ? GT_MAXT : 0;
+    float sq[NM];
+    const int slot0 = is_q ? NM : 0;
+    // TREE: node t's conv over its 3 nearest ancestors' inputs (the taps ms->cidx index [window, inputs])
+    float xs[3 + NM], us[3 + NM];
+    if constexpr (TREE) {
+      xs[0] = w0, xs[1] = w1, xs[2] = w2, us[0] = u0, us[1] = u1, us[2] = u2;
 #pragma unroll
-    for (int t = 0; t < GT_MAXT; t++) {
+      for (int t = 0; t < NM; t++) xs[3 + t] = xq[t], us[3 + t] = xv[t];
+    }
+    auto taps = [&](int t, const float (&x)[3 + NM], float& s0, float& s1, float& s2) {
+      if constexpr (TREE) {
+        const uint32_t c = *reinterpret_cast<const uint32_t*>(ms->cidx[t]);
+        s0 = x[c & 0xff], s1 = x[(c >> 8) & 0xff], s2 = x[(c >> 16) & 0xff];
+      }
+    };
+#pragma unroll
+    for (int t = 0; t < NM; t++) {
       sq[t] = 0.f;
       if (t < T) {
+        taps(t, xs, w0, w1, w2);
         const float y = gt_conv(w0, w1, w2, xq[t], wq);
         V[gt_v(slot0 + t, pt & (GT_Q_THREADS - 1))] = __bfloat16_as_ushort(__float2bfloat16(y));
         sq[t] = y * y;
@@ -803,13 +863,14 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         if (wq_rec && !is_direct) so[(size_t)(3 + t) * GT_CONV + ch] = __float2bfloat16(xq[t]);
       }
     }
-    gt_warp_sums(sq, T, (is_q ? ms->red_q : ms->red_k)[wp & 3], lane);
+    gt_warp_sums_n(sq, T, (is_q ? ms->red_q : ms->red_k)[wp & 3], lane);
     if (has_v) {
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++) {
+      for (int t = 0; t < NM; t++) {
         if (t < T) {
           // (no select on it.has_work: a branch around each token's conv kept the tokens apart; an item without work
           // has zero weights and inputs, whose conv is 0)
+          taps(t, us, u0, u1, u2);
           VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(gt_conv(u0, u1, u2, xv[t], wv)));
           u0 = u1, u1 = u2, u2 = xv[t];
           if (wv_rec && !is_direct) so[(size_t)(3 + t) * GT_CONV + chv] = __float2bfloat16(xv[t]);
@@ -837,7 +898,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         const float4 h4 = hr[qd + 4 * m];
         hs[m] = h4;
         const uint2 kb = *reinterpret_cast<const uint2*>(V + gt_v(0, 4 * (qd + 4 * m)));
-        const uint2 qb = *reinterpret_cast<const uint2*>(V + gt_v(GT_MAXT, 4 * (qd + 4 * m)));
+        const uint2 qb = *reinterpret_cast<const uint2*>(V + gt_v(NM, 4 * (qd + 4 * m)));
         const float k[4] = {bf16lo(kb.x), bf16hi(kb.x), bf16lo(kb.y), bf16hi(kb.y)};
         const float q[4] = {bf16lo(qb.x), bf16hi(qb.x), bf16lo(qb.y), bf16hi(qb.y)};
         const float h[4] = {h4.x, h4.y, h4.z, h4.w};
@@ -891,8 +952,11 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   } else {
   // Warps 0-5: the rows' dot products with the keys and queries on the tensor cores (warp w: rows
   // 16 (w / 2).., slots 8 (w % 2)..; the state's fp32 as two tf32 parts, the raw vectors exact in tf32) into RS; warps
-  // 6-7: the coefficients
-  if (wp >= GT_ROW_WARPS) {
+  // 6-7: the coefficients (TREE: gdn_tree.cuh's, ancestor-masked)
+  if constexpr (TREE) {
+    if (wp >= GT_ROW_WARPS) gtt_coeffs(T, V, ms, g.scale, pt - GT_COEF_PT0, bar2);
+    else gtt_rows_mma(T, H, V, RS, wp, lane);
+  } else if (wp >= GT_ROW_WARPS) {
     gt_coeffs(T, V, ms, g.scale, pt - GT_COEF_PT0, bar2);
   } else {
     const int gq = lane >> 2, tg = lane & 3, mt = wp >> 1, nt = wp & 1;
@@ -926,32 +990,35 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     const int row = pt;
     const bool has_row = row < it.R;
     const int rowc = has_row ? row : 0;  // (rows past R compute on row 0's values, unstored: no branch per token)
+    float e[NM], o_[NM];
+    if constexpr (TREE) {
+      gtt_solve(T, rowc, VV, RS, ms, e, o_);
+    } else {
     const float* rs = RS + rowc * GT_RS;
-    float e[GT_MAXT];
 #pragma unroll
-    for (int t = 0; t < GT_MAXT; t++) {
+    for (int t = 0; t < NM; t++) {
       e[t] = 0.f;
       if (t < T) {
         const float4 m0 = reinterpret_cast<const float4*>(ms->M[t])[0], m1 = reinterpret_cast<const float4*>(ms->M[t])[1];
-        const float m[GT_MAXT] = {m0.x, m0.y, m0.z, m0.w, m1.x, m1.y, m1.z, m1.w};
+        const float m[NM] = {m0.x, m0.y, m0.z, m0.w, m1.x, m1.y, m1.z, m1.w};
         float x = ms->beta[t] * (gt_bfu(VV[t * GT_MAXR + rowc]) - ms->E[t] * (rs[t] * ms->rk[t]));
 #pragma unroll
         for (int i = 0; i < t; i++) x = fmaf(-m[i], e[i], x);
         e[t] = x;
       }
     }
-    float o_[GT_MAXT];
 #pragma unroll
-    for (int t = 0; t < GT_MAXT; t++) {
+    for (int t = 0; t < NM; t++) {
       o_[t] = 0.f;
       if (t < T) {
         const float4 n0 = reinterpret_cast<const float4*>(ms->N[t])[0], n1 = reinterpret_cast<const float4*>(ms->N[t])[1];
-        const float nn[GT_MAXT] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
-        float o = ms->E[t] * (rs[GT_MAXT + t] * ms->rq[t]);
+        const float nn[NM] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
+        float o = ms->E[t] * (rs[NM + t] * ms->rq[t]);
 #pragma unroll
         for (int i = 0; i <= t; i++) o = fmaf(nn[i], e[i], o);
         o_[t] = o;
       }
+    }
     }
     if (REP || (g.flags & GT_GNORM)) {
       // out_proj's gated RMSNorm and FP8 operand (GT_GNORM): x = bf16(o), the item's per-token sums of squares (warps
@@ -963,27 +1030,27 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       const int chz = it.hv * GT_V + it.v0 + rowc;
       const uint32_t* zw = reinterpret_cast<const uint32_t*>(ms->go_zw);
       const uint32_t zrs = ms->go_zrs;
-      uint32_t zr[GT_MAXT];
-      float z_[GT_MAXT];
+      uint32_t zr[NM];
+      float z_[NM];
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++) zr[t] = 0, z_[t] = 0.f;
+      for (int t = 0; t < NM; t++) zr[t] = 0, z_[t] = 0.f;
       if (REP || zw) {
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++)
+        for (int t = 0; t < NM; t++)
           if (t < T) zr[t] = ld_relaxed(zw + (size_t)t * zrs + chz);
       } else if constexpr (!REP) {  // (layer 0: the qkvz accumulator's z sums, final after this op's dependency)
         const float* acc = reinterpret_cast<const float*>(g.qw + (epoch & 1) * g.qw_part) + GT_CONV + chz;
         const float alpha = g.q_alpha;
         const size_t ts = g.qw_t ? g.qw_t : 1;
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++)
+        for (int t = 0; t < NM; t++)
           if (t < T) z_[t] = bf16_round(alpha * __ldcg(acc + (size_t)t * ts));
       }
       // x = bf16(o); the item's sums of squares per token over its rows: warp_sum's butterfly, the tokens' shuffles
       // of a level issued together (one shuffle latency per level, not per token and level; the same sums)
-      float x_[GT_MAXT], s_[GT_MAXT];
+      float x_[NM], s_[NM];
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++) {
+      for (int t = 0; t < NM; t++) {
         // (a set.lt mask, not a select against zero)
         x_[t] = __uint_as_float(__float_as_uint(bf16_round(o_[t])) & lt_mask(row, it.R) & lt_mask(t, T));
         s_[t] = x_[t] * x_[t];
@@ -992,35 +1059,35 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) {
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++)
+        for (int t = 0; t < NM; t++)
           if (t < T) s_[t] += __shfl_xor_sync(0xffffffffu, s_[t], o);
       }
       if (lane == 0) {
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++)
+        for (int t = 0; t < NM; t++)
           if (t < T) ms->gn[wp][t] = s_[t];
       }
       named_sync(bar2, GT_PAIR_THREADS);  // (warps 0-1; the coefficient warps are past their use of this barrier)
-      uint64_t* ssx = reinterpret_cast<uint64_t*>(ms->go_ssx) + (size_t)it.hv * 3 * GT_MAXT;
+      uint64_t* ssx = reinterpret_cast<uint64_t*>(ms->go_ssx) + (size_t)it.hv * 3 * GT_SSX_T;
       if (pt < T)  // this item's part of the head's sum of squares for token pt
-        st_relaxed_b64(ssx + it.rb * GT_MAXT + pt, ((uint64_t)tok << 32) | __float_as_uint(ms->gn[0][pt] + ms->gn[1][pt]));
+        st_relaxed_b64(ssx + it.rb * GT_SSX_T + pt, ((uint64_t)tok << 32) | __float_as_uint(ms->gn[0][pt] + ms->gn[1][pt]));
       // every thread: the other two items' parts of every token and its rows' z words, polled in one loop (one round
       // trip after the later of the two, not the exchange's then z's)
       const int r1 = it.rb == 0 ? 1 : 0, r2 = it.rb == 2 ? 1 : 2;
       const uint32_t tok16 = tok & 0xffffu;
-      uint64_t w1[GT_MAXT], w2[GT_MAXT];
+      uint64_t w1[NM], w2[NM];
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++) {
+      for (int t = 0; t < NM; t++) {
         w1[t] = w2[t] = (uint64_t)tok << 32;
-        if (t < T) w1[t] = ld_relaxed_b64(ssx + r1 * GT_MAXT + t), w2[t] = ld_relaxed_b64(ssx + r2 * GT_MAXT + t);
+        if (t < T) w1[t] = ld_relaxed_b64(ssx + r1 * GT_SSX_T + t), w2[t] = ld_relaxed_b64(ssx + r2 * GT_SSX_T + t);
       }
       for (;;) {
         bool all_current = true;
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++) {
+        for (int t = 0; t < NM; t++) {
           if (t < T) {
-            if ((uint32_t)(w1[t] >> 32) != tok) all_current = false, w1[t] = ld_relaxed_b64(ssx + r1 * GT_MAXT + t);
-            if ((uint32_t)(w2[t] >> 32) != tok) all_current = false, w2[t] = ld_relaxed_b64(ssx + r2 * GT_MAXT + t);
+            if ((uint32_t)(w1[t] >> 32) != tok) all_current = false, w1[t] = ld_relaxed_b64(ssx + r1 * GT_SSX_T + t);
+            if ((uint32_t)(w2[t] >> 32) != tok) all_current = false, w2[t] = ld_relaxed_b64(ssx + r2 * GT_SSX_T + t);
             if ((REP || zw) && (zr[t] >> 16) != tok16)
               all_current = false, zr[t] = ld_relaxed(zw + (size_t)t * zrs + chz);
           }
@@ -1036,11 +1103,11 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       uint8_t* ac = act + (epoch & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
       // the codes of the T tokens computed without a branch (four per word), then stored one byte per row: no row-pair
       // shuffle, whose convergence check per token kept the tokens' chains apart
-      uint32_t cw[GT_MAXT / 4];
+      uint32_t cw[NM / 4];
 #pragma unroll
-      for (int k = 0; k < GT_MAXT / 4; k++) cw[k] = 0u;
+      for (int k = 0; k < NM / 4; k++) cw[k] = 0u;
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++) {
+      for (int t = 0; t < NM; t++) {
         if (t < T) {
           // the head's sum of squares in the order rb 0, 1, 2 on every item (one rstd per token)
           const float own_sum = ms->gn[0][t] + ms->gn[1][t];
@@ -1056,20 +1123,20 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       }
       if (has_row) {
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++)
+        for (int t = 0; t < NM; t++)
           if (t < T) ac[t * 16] = (uint8_t)(cw[t >> 2] >> (8 * (t & 3)));
       }
       if (act_stride && has_row && !(row & 1)) {  // the next launch's copy back to 0xFF (every row: its T is unknown)
         uint8_t* nx = act + ((epoch + 1) & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
 #pragma unroll
-        for (int t = 0; t < GT_MAXT; t++) *reinterpret_cast<uint16_t*>(nx + t * 16) = SENTINEL_PAIR;
+        for (int t = 0; t < B_NT; t++) *reinterpret_cast<uint16_t*>(nx + t * 16) = SENTINEL_PAIR;  // (B's rows)
       }
     } else if constexpr (!REP) {
       uint64_t* ll = reinterpret_cast<uint64_t*>(g.ll) + (size_t)it.hv * (GT_V / 2) + ((it.v0 + row) >> 1);
       __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(g.out) + it.hv * GT_V + it.v0 + row;
       const uint64_t ll_token = (uint64_t)(epoch + 1) << 32;
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++) {
+      for (int t = 0; t < NM; t++) {
         if (t < T) {
           const float o = o_[t];
           // rows r (even), r + 1 as one tagged word {bf16 r | bf16 r + 1 << 16, token}
@@ -1088,13 +1155,13 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     if (ms->prm[GP_BND] && has_row) {  // the corrections, for the boundary candidate (over the key products)
       float* er = RS + row * GT_RS;
 #pragma unroll
-      for (int t = 0; t < GT_MAXT; t++)
+      for (int t = 0; t < NM; t++)
         if (t < T) er[t] = e[t];
     }
   }
   }
   cy.T = T, cy.P = ms->prm[GP_POS], cy.parity = parity, cy.first = sp.first, cy.bnd = ms->prm[GP_BND],
-      cy.direct = is_direct;
+      cy.direct = is_direct, cy.tree = TREE;
 }
 
 // The core at the step's T: compiled for T = 8 (verify steps of 7 drafts) and T = 4 (3 drafts), any other T <= 8 by
@@ -1111,7 +1178,12 @@ __device__ __forceinline__ void gdn_t_core_any(uint32_t item, const GdnTDesc& g,
   // without replay, first-step or committed-count code (its code is fetched cold every layer)
   const bool rep = (GT_INSTANCES & GT_INST_REP) && (g.flags & GT_REPLAYED) && (g.flags & GT_GNORM) &&
                    g.in_mode == GT_IN_LL && g.ba_mode == GT_BA_SMEM && g.zw != 0 && g.qw_t > 1;
-  if ((GT_INSTANCES & GT_INST_DIR) && dir)
+  // a tree step (SR_TREE: its nodes, T of them, at most the GEMVs' rows): the ancestor-masked core
+  const bool tree = *reinterpret_cast<const volatile int32_t*>(rec_sh + SR_TREE) != 0;
+  if (tree) {
+    if (!(GT_INSTANCES & GT_INST_TREE) || T > GTT_N || T > B_NT) __trap();
+    gdn_t_core<0, 0, 0, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+  } else if ((GT_INSTANCES & GT_INST_DIR) && dir)
     gdn_t_core<1, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
   else if ((GT_INSTANCES & GT_INST_REP) && rep && T == 8)
     gdn_t_core<8, 0, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
@@ -1161,8 +1233,9 @@ __device__ __forceinline__ void gdn_t_finish(uint32_t item, const GdnTDesc& g, u
   const int T = cy.T;
   if (!is_direct && it.rb == 0 && pt < T) {  // this block's b / a of the head
     __nv_bfloat16* ab = reinterpret_cast<__nv_bfloat16*>(rout + GTR_AB) + pt * 2 * GT_HV;
-    ab[it.hv] = __float2bfloat16(ms->bb[pt]);
-    ab[GT_HV + it.hv] = __float2bfloat16(ms->aa[pt]);
+    const GtMisc16* mt = reinterpret_cast<const GtMisc16*>(ms);  // (a tree step's GtMisc16, at the same offset)
+    ab[it.hv] = __float2bfloat16(cy.tree ? mt->bb[pt] : ms->bb[pt]);
+    ab[GT_HV + it.hv] = __float2bfloat16(cy.tree ? mt->aa[pt] : ms->aa[pt]);
   }
   const int j = is_direct ? T : cy.bnd;
   if (j) {  // (CTA-uniform)

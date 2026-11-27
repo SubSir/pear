@@ -2071,7 +2071,7 @@ __device__ __forceinline__ void pro_norm_rows(const Instr& in, const OpDesc& d, 
       float s = 0.f;
 #pragma unroll
       for (int w = 0; w < NPRO / 32; w++) s += sm.red[RED_BA + pt * (NPRO / 32) + w];
-      sm.ba[(pt & 1) * GT_MAXT + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][GT_MAXT])
+      sm.ba[(pt & 1) * B_NT + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][B_NT])
     }
   }
 }
@@ -2119,7 +2119,7 @@ __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float*
       asm volatile("ld.shared.f32 %0, [%1];" : "=f"(fv) : "r"(fac + (uint32_t)(pt / 2) * 4));
       s = __fmul_rn(s, fv);
     }
-    ba[(pt & 1) * GT_MAXT + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][GT_MAXT])
+    ba[(pt & 1) * B_NT + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][B_NT])
   }
   if (!is_dry) named_sync(BAR_PRO, NPRO);  // (sm.ba complete before the GDN core reads it: pro_ba_pub's ordering)
 }
@@ -2209,7 +2209,7 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
       asm volatile("ld.shared.f32 %0, [%1];" : "=f"(fv) : "r"(fac + (uint32_t)(pt / 2) * 4));
       s = __fmul_rn(s, fv);
     }
-    ba[(pt & 1) * GT_MAXT + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][GT_MAXT])
+    ba[(pt & 1) * B_NT + pt / 2] = bf16_round(s);  // (gdn_t.cuh GT_BA_SMEM: [2][B_NT])
   }
   // sm.ba complete before any prologue thread leaves: the GDN core, next on these warps, reads it (gdn_t.cuh
   // GT_BA_SMEM: warp 1) with no barrier of its own before; its writers (pt < 2 T) may wait for the epilogue's factors
