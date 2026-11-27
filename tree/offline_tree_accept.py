@@ -371,18 +371,34 @@ def main():
                 recorded.append(kwargs["target_hidden"])
             return draft_forward(*args, **kwargs)
 
+        # and the target's logits as the run's own forwards produce them (prefill: its last row; each verify: its rows)
+        target_logits = []
+        target_forward = target.forward
+
+        def spy_target(*args, **kwargs):
+            out = target_forward(*args, **kwargs)
+            target_logits.append(out.logits[0].to(torch.bfloat16))
+            return out
+
         draft.forward = spy
+        if shapes or sbs_budgets:
+            target.forward = spy_target
         res = dflash_generate(draft, target, inp, a.max_new, stop, temperature=a.temperature, top_p=a.top_p,
                               return_stats=True)
         draft.forward = draft_forward
+        target.forward = target_forward
         ids = res.output_ids[0]
         real_chain.append(sum(res.acceptance_lengths) / len(res.acceptance_lengths))
         feats = torch.cat(recorded, dim=1)[0]  # context features of tokens 0..len-1
         prows = None
         if shapes or sbs_budgets:  # the target's sampling distribution after each position (row j: of token j + 1)
-            out = target(ids[None, :-1])
-            prows = _sampling_probs(out.logits[0].float(), a.temperature, a.top_p)
-            del out
+            rows = [target_logits[0][-1:]]  # prefill: position n_in - 1
+            for k, produced in enumerate(res.acceptance_lengths):  # verify k: positions start .. start + produced - 1
+                rows.append(target_logits[1 + k][:produced])
+            committed = torch.cat(rows).float()
+            prows = torch.zeros(n_in - 1 + committed.shape[0], committed.shape[1], device=committed.device)
+            prows[n_in - 1:] = _sampling_probs(committed, a.temperature, a.top_p)
+            del target_logits, rows, committed
         rrs, sbs = {}, {}
         L = ids.shape[0]
         D = draft.block_size - 1
@@ -425,6 +441,8 @@ def main():
                         if prev.numel() == 0:
                             break
                         lq = lpt[d - 1][int(prev[0])]
+                    if s + d >= prows.shape[0]:
+                        break
                     acc = rrs_accept(prows[s + d], cand[d], lq, truth[d], a.mc)
                     rows.append(acc)
                     if acc[-1] == 0.0:
@@ -434,6 +452,8 @@ def main():
                 pcs, outs, pys = [], [], []
                 for d in range(D):
                     if truth[d] < 0:
+                        break
+                    if s + d >= prows.shape[0]:
                         break
                     pr = prows[s + d]
                     pcs.append(pr[cand[d].to(pr.device)].double().cpu().numpy())
