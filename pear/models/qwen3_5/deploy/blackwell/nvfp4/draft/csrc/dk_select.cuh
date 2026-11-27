@@ -4,6 +4,7 @@
 #pragma once
 #include "dk_gemv.cuh"
 #include "../../../common/csrc/dk_finish.cuh"
+#include "../../../common/csrc/tree_build.cuh"
 
 namespace dk {
 
@@ -411,6 +412,15 @@ __device__ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs
   }
   named_sync(BAR_WRK, NWT);
   if (is_dry_run) return;
+  // the next step's tree (tree/TREE_IFACE.md; StepArgs.tree null: none) from the lattice and the walk's noise, warp 0,
+  // its scratch in the ring (free: the scores are in ss.scores); its rank-0 path is the walk's (the drafts below)
+  if (a.step.tree != nullptr) {
+    static_assert(sizeof(tree::TreeBuildSmem) <= 2 * SEL_ROWS * SEL_ROW, "the build's scratch in the ring's rows");
+    if (w == 0)
+      tree::tree_build(ss.scores, ss.noise, ss.cand, st.bonus, temp, (int)ns,
+                       *reinterpret_cast<tree::TreeBuildSmem*>(ring), a.step.tree, lane);
+    named_sync(BAR_WRK, NWT);
+  }
   if (pt == 0) tr.stamp(TS_WALK);
   // the outputs: the previous candidates' draft logits cleared first (an id can be old and new), then the realized
   // rows at the new candidates, the cached candidates, the rows, the drafts
