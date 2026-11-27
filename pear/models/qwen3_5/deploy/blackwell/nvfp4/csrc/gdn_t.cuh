@@ -759,54 +759,63 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       // (the descriptor's fields in registers: read inside the loop they are reloaded after every polled load)
       const uint32_t qpart = g.qw_part, qwt = g.qw_t;
       const float qalpha = g.q_alpha;
-      auto check = [&](const uint64_t (&a)[NM], const uint64_t (&b)[NM], float (&x)[NM],
-                       bool& all_current) {
+      // (8 tokens at a time from token h0: a tree step's 16 tokens' words would not fit the registers)
+      auto check = [&](const uint64_t (&a)[GT_MAXT], const uint64_t (&b)[GT_MAXT], float (&x)[NM], bool& all_current,
+                       int h0) {
 #pragma unroll
-        for (int t = 0; t < NM; t++) {
+        for (int u = 0; u < GT_MAXT; u++) {
+          const int t = h0 + u;
           if (t < T) {
-            const uint32_t ta = (uint32_t)(a[t] >> 32);
+            const uint32_t ta = (uint32_t)(a[u] >> 32);
             const bool has_two_parts = ta & 1;
             // (bitwise: short-circuit operators branch, one reconvergence per word)
-            all_current &= ((ta & ~1u) == tok) & (!has_two_parts | ((uint32_t)(b[t] >> 32) == tok));
-            float v = 0.f + __uint_as_float((uint32_t)a[t]);
-            if (has_two_parts) v += __uint_as_float((uint32_t)b[t]);
+            all_current &= ((ta & ~1u) == tok) & (!has_two_parts | ((uint32_t)(b[u] >> 32) == tok));
+            float v = 0.f + __uint_as_float((uint32_t)a[u]);
+            if (has_two_parts) v += __uint_as_float((uint32_t)b[u]);
             x[t] = bf16_round(qalpha * v);
           }
         }
       };
-      auto load = [&](const uint64_t* p, uint64_t (&a)[NM], uint64_t (&b)[NM]) {
+      auto load = [&](const uint64_t* p, uint64_t (&a)[GT_MAXT], uint64_t (&b)[GT_MAXT], int h0) {
         if (T == 1) {  // (one word per channel and part)
           a[0] = ld_relaxed_b64(p), b[0] = ld_relaxed_b64(p + qpart);
         } else if (!REP && qwt <= 1) {  // (the tokens contiguous: 16-byte loads of token pairs)
 #pragma unroll
-          for (int t = 0; t < NM; t += 2) {
+          for (int u = 0; u < GT_MAXT; u += 2) {
+            const int t = h0 + u;
             if (t < T) {
-              gt_ld2(p + t, a[t], a[t + 1]);
-              gt_ld2(p + qpart + t, b[t], b[t + 1]);
+              gt_ld2(p + t, a[u], a[u + 1]);
+              gt_ld2(p + qpart + t, b[u], b[u + 1]);
             }
           }
         } else {
 #pragma unroll
-          for (int t = 0; t < NM; t++) {
+          for (int u = 0; u < GT_MAXT; u++) {
+            const int t = h0 + u;
             if (t < T) {
-              a[t] = ld_relaxed_b64(p + (size_t)t * qwt);
-              b[t] = ld_relaxed_b64(p + qpart + (size_t)t * qwt);
+              a[u] = ld_relaxed_b64(p + (size_t)t * qwt);
+              b[u] = ld_relaxed_b64(p + qpart + (size_t)t * qwt);
             }
           }
         }
       };
-      for (;;) {
-        // (every word defined on every path, also past T and without a v channel: a register written only under a
-        // condition stays live around the caller's whole instruction loop)
-        uint64_t aq[NM], bq[NM], av[NM], bv[NM];
 #pragma unroll
-        for (int t = 0; t < NM; t++) aq[t] = bq[t] = av[t] = bv[t] = 0;
-        load(q0, aq, bq);
-        if (has_v) load(v0, av, bv);
-        bool all_current = true;
-        check(aq, bq, xq, all_current);
-        if (has_v) check(av, bv, xv, all_current);
-        if (all_current) break;
+      for (int h0 = 0; h0 < NM; h0 += GT_MAXT) {
+        if (h0 < T) {
+          for (;;) {
+            // (every word defined on every path, also past T and without a v channel: a register written only under a
+            // condition stays live around the caller's whole instruction loop)
+            uint64_t aq[GT_MAXT], bq[GT_MAXT], av[GT_MAXT], bv[GT_MAXT];
+#pragma unroll
+            for (int u = 0; u < GT_MAXT; u++) aq[u] = bq[u] = av[u] = bv[u] = 0;
+            load(q0, aq, bq, h0);
+            if (has_v) load(v0, av, bv, h0);
+            bool all_current = true;
+            check(aq, bq, xq, all_current, h0);
+            if (has_v) check(av, bv, xv, all_current, h0);
+            if (all_current) break;
+          }
+        }
       }
     } else if constexpr (!REP) {  // the accumulator (the dependency met above)
       const float* acc = reinterpret_cast<const float*>(g.qw + (epoch & 1) * g.qw_part);
@@ -1075,25 +1084,6 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       // trip after the later of the two, not the exchange's then z's)
       const int r1 = it.rb == 0 ? 1 : 0, r2 = it.rb == 2 ? 1 : 2;
       const uint32_t tok16 = tok & 0xffffu;
-      uint64_t w1[NM], w2[NM];
-#pragma unroll
-      for (int t = 0; t < NM; t++) {
-        w1[t] = w2[t] = (uint64_t)tok << 32;
-        if (t < T) w1[t] = ld_relaxed_b64(ssx + r1 * GT_SSX_T + t), w2[t] = ld_relaxed_b64(ssx + r2 * GT_SSX_T + t);
-      }
-      for (;;) {
-        bool all_current = true;
-#pragma unroll
-        for (int t = 0; t < NM; t++) {
-          if (t < T) {
-            if ((uint32_t)(w1[t] >> 32) != tok) all_current = false, w1[t] = ld_relaxed_b64(ssx + r1 * GT_SSX_T + t);
-            if ((uint32_t)(w2[t] >> 32) != tok) all_current = false, w2[t] = ld_relaxed_b64(ssx + r2 * GT_SSX_T + t);
-            if ((REP || zw) && (zr[t] >> 16) != tok16)
-              all_current = false, zr[t] = ld_relaxed(zw + (size_t)t * zrs + chz);
-          }
-        }
-        if (all_current) break;
-      }
       constexpr float GNORM_N = 128.0f;  // the head's values: the norm's mean is over them
       constexpr float E4M3_MAX = 448.f;  // the FP8 operand's largest magnitude
       constexpr uint32_t SENTINEL_PAIR = 0xffffu;  // two of the sentinel bytes 0xFF
@@ -1106,19 +1096,47 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       uint32_t cw[NM / 4];
 #pragma unroll
       for (int k = 0; k < NM / 4; k++) cw[k] = 0u;
+      // (8 tokens at a time: a tree step's 16 polled pairs of words would not fit the registers)
 #pragma unroll
-      for (int t = 0; t < NM; t++) {
-        if (t < T) {
-          // the head's sum of squares in the order rb 0, 1, 2 on every item (one rstd per token)
-          const float own_sum = ms->gn[0][t] + ms->gn[1][t];
-          const float v1 = __uint_as_float((uint32_t)w1[t]), v2 = __uint_as_float((uint32_t)w2[t]);
-          const float p0 = it.rb == 0 ? own_sum : v1, p1 = it.rb == 0 ? v1 : it.rb == 1 ? own_sum : v2,
-                      p2 = it.rb == 2 ? own_sum : v2;
-          const float rstd = rsqrt_tri(((p0 + p1) + p2) / GNORM_N + eps);
-          const float zz = (REP || zw) ? bf16lo(zr[t]) : z_[t];
-          const float y = bf16_round(((x_[t] * rstd) * wn) * (zz * sigmoid_triton(zz)));
-          const float q = fminf(fmaxf(y * inv_s, -E4M3_MAX), E4M3_MAX);
-          cw[t >> 2] |= (f32x2_to_e4m3x2(q, 0.f) & 0xffu) << (8 * (t & 3));
+      for (int h0 = 0; h0 < NM; h0 += GT_MAXT) {
+        if (h0 < T) {
+          uint64_t w1[GT_MAXT], w2[GT_MAXT];
+#pragma unroll
+          for (int u = 0; u < GT_MAXT; u++) {
+            const int t = h0 + u;
+            w1[u] = w2[u] = (uint64_t)tok << 32;
+            if (t < T) w1[u] = ld_relaxed_b64(ssx + r1 * GT_SSX_T + t), w2[u] = ld_relaxed_b64(ssx + r2 * GT_SSX_T + t);
+          }
+          for (;;) {
+            bool all_current = true;
+#pragma unroll
+            for (int u = 0; u < GT_MAXT; u++) {
+              const int t = h0 + u;
+              if (t < T) {
+                if ((uint32_t)(w1[u] >> 32) != tok) all_current = false, w1[u] = ld_relaxed_b64(ssx + r1 * GT_SSX_T + t);
+                if ((uint32_t)(w2[u] >> 32) != tok) all_current = false, w2[u] = ld_relaxed_b64(ssx + r2 * GT_SSX_T + t);
+                if ((REP || zw) && (zr[t] >> 16) != tok16)
+                  all_current = false, zr[t] = ld_relaxed(zw + (size_t)t * zrs + chz);
+              }
+            }
+            if (all_current) break;
+          }
+#pragma unroll
+          for (int u = 0; u < GT_MAXT; u++) {
+            const int t = h0 + u;
+            if (t < T) {
+              // the head's sum of squares in the order rb 0, 1, 2 on every item (one rstd per token)
+              const float own_sum = ms->gn[0][t] + ms->gn[1][t];
+              const float v1 = __uint_as_float((uint32_t)w1[u]), v2 = __uint_as_float((uint32_t)w2[u]);
+              const float p0 = it.rb == 0 ? own_sum : v1, p1 = it.rb == 0 ? v1 : it.rb == 1 ? own_sum : v2,
+                          p2 = it.rb == 2 ? own_sum : v2;
+              const float rstd = rsqrt_tri(((p0 + p1) + p2) / GNORM_N + eps);
+              const float zz = (REP || zw) ? bf16lo(zr[t]) : z_[t];
+              const float y = bf16_round(((x_[t] * rstd) * wn) * (zz * sigmoid_triton(zz)));
+              const float q = fminf(fmaxf(y * inv_s, -E4M3_MAX), E4M3_MAX);
+              cw[t >> 2] |= (f32x2_to_e4m3x2(q, 0.f) & 0xffu) << (8 * (t & 3));
+            }
+          }
         }
       }
       if (has_row) {
@@ -1164,6 +1182,14 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       cy.direct = is_direct, cy.tree = TREE;
 }
 
+// A tree step's core, out of line: its 16-token register arrays stay out of mk_main's allocation (inlined, they raised
+// the kernel's spills for every role)
+__device__ __noinline__ void gdn_t_core_tree(uint32_t item, const GdnTDesc& g, uint8_t* stg, uint64_t* stg_full,
+                                             uint32_t& stg_phase, uint32_t epoch, int pt, int bar, int bar2,
+                                             const GtDep& dep, GtCarry& cy) {
+  gdn_t_core<0, 0, 0, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+}
+
 // The core at the step's T: compiled for T = 8 (verify steps of 7 drafts) and T = 4 (3 drafts), any other T <= 8 by
 // the generic instance
 __device__ __forceinline__ void gdn_t_core_any(uint32_t item, const GdnTDesc& g, uint8_t* stg, uint64_t* stg_full,
@@ -1182,7 +1208,7 @@ __device__ __forceinline__ void gdn_t_core_any(uint32_t item, const GdnTDesc& g,
   const bool tree = *reinterpret_cast<const volatile int32_t*>(rec_sh + SR_TREE) != 0;
   if (tree) {
     if (!(GT_INSTANCES & GT_INST_TREE) || T > GTT_N || T > B_NT) __trap();
-    gdn_t_core<0, 0, 0, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+    gdn_t_core_tree(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
   } else if ((GT_INSTANCES & GT_INST_DIR) && dir)
     gdn_t_core<1, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
   else if ((GT_INSTANCES & GT_INST_REP) && rep && T == 8)
