@@ -21,7 +21,7 @@ from vllm.v1.worker.workspace import use_workspace_lane
 
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.speculator import ProposalLaunch
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import NT, SS_HOST
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import ATT_PAGE, NT, SS_HOST
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import TREE_FRAME, TREE_N, DecodeStep, ModelView
 from pear.utils.logging_utils import get_logger
 
@@ -30,6 +30,7 @@ if TYPE_CHECKING:  # annotations only
     from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
+TREE_PAGE_SAFE = os.environ.get("PEAR_TREE_PAGE_SAFE", "1") == "1"  # (see launch: the page-crossing workaround)
 TREE_CHECK = os.environ.get("PEAR_TREE_CHECK") == "1"  # debug: every tree step checked on the host (check_tree_step)
 launch_log = get_logger(__name__ + ".launches", default_level="INFO")  # one line per launch and fallback, routed apart
 
@@ -459,6 +460,10 @@ class DecodeLaunch:
         # host's pos an upper bound of the device's by up to TREE_FRAME - 1: block ends in [pos - 7, pos + 8))
         block, lo = cls.step.block_size, pos - (TREE_FRAME - 1)
         is_tree = is_tree and block - lo % block > 2 * TREE_FRAME - 1
+        # ponytail: workaround while tree attention is wrong for rows spanning two 64-token pages (PEAR_TREE_PAGE_SAFE=0:
+        # off): a chain step when [P, P + N) may cross a page; drop once the attention fix lands
+        if TREE_PAGE_SAFE:
+            is_tree = is_tree and ATT_PAGE - lo % ATT_PAGE > TREE_N + TREE_FRAME - 2
         spec_inputs = None  # without the spec sampler, vLLM's sampler or rejection sampler runs on the launch's logits
         if cls.spec_sampler.is_applicable(runner, input_batch, logits, is_tree):
             spec_inputs = cls.spec_sampler.inputs(runner, input_batch)
