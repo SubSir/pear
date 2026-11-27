@@ -91,19 +91,54 @@ def pop_index_of_true_path(lp0, lpt, cand, truth, max_nodes, greedy_chain=False)
             out[d] = d
             jprev = j
         return out
-    heap = [(-lp0[k], 0, k, k == true_k[0]) for k in range(K)]  # (-logp, depth, cand idx, on the true path)
-    heapq.heapify(heap)
+    # lazily: a node's children in score order, each pushed once its previous sibling is popped
+    orders = {}
+
+    def order(d, k):  # the children of candidate k at depth d (d = -1: the root's), best first
+        if (d, k) not in orders:
+            row = lp0 if d < 0 else lpt[d][k]
+            orders[d, k] = sorted(range(K), key=lambda c: -row[c])
+        return orders[d, k]
+
+    def child_lp(d, k, c):
+        return lp0[c] if d < 0 else lpt[d][k][c]
+
+    # (-logp of the parent's next child, parent depth, parent cand, parent logp, rank, parent on the true path)
+    heap = [(-child_lp(-1, 0, order(-1, 0)[0]), -1, 0, 0.0, 0, True)]
     for n in range(max_nodes):
         if not heap:
             break
-        neg, d, k, on_true = heapq.heappop(heap)
+        neg, pd, pk, plp, rank, p_true = heapq.heappop(heap)
+        d, c = pd + 1, order(pd, pk)[rank]
+        on_true = p_true and c == true_k[d]
         if on_true:
             out[d] = n
+        if rank + 1 < K:
+            heapq.heappush(heap, (-(plp + child_lp(pd, pk, order(pd, pk)[rank + 1])), pd, pk, plp, rank + 1, p_true))
         if d + 1 < D:
-            row = lpt[d][k]
-            for c in range(K):
-                heapq.heappush(heap, (neg - row[c], d + 1, c, on_true and c == true_k[d + 1]))
+            heapq.heappush(heap, (-(-neg + child_lp(d, c, order(d, c)[0])), d, c, -neg, 0, on_true))
     return out
+
+
+@torch.inference_mode()
+def lattice_scored(draft, target, feats, ids, s, temperature, score, tau, k_marg):
+    """The tree builder's scores (draft-only, so any is lossless under target-only verify): 'selector' the selector's
+    transitions softened by tau; 'marginal' DDTree's per-position marginals of the draft logits over their top k_marg
+    (a child's score independent of its parent)."""
+    if score == "selector":
+        lp0, lpt, cand = lattice(draft, target, feats, ids, s, temperature * tau if temperature > 0 else tau)
+        return lp0, lpt, cand
+    D = draft.block_size - 1
+    block = torch.full((1, D + 1), draft.mask_token_id, dtype=torch.long, device=ids.device)
+    block[0, 0] = ids[s]
+    noise = _raw_input_embeddings(target, block, float(_draft_value(draft.config, "input_embedding_scale", 1.0)))
+    pos = torch.arange(s + D + 1, device=ids.device)[None]
+    h = draft(target_hidden=feats[None, :s], noise_embedding=noise, position_ids=pos)[0, 1:]
+    logits = draft.compute_logits(h, _output_head(target)).float()
+    lm = torch.log_softmax(logits / (max(temperature, 1e-6) if temperature > 0 else 1.0) / tau, -1)
+    top, cand = torch.topk(lm, k_marg, dim=-1)  # [D, K]
+    lpt = top[1:, None, :].expand(D - 1, k_marg, k_marg)
+    return top[0].cpu(), lpt.cpu(), cand.cpu()
 
 
 WIDTHS = (1, 2, 4, 8, 16)
@@ -278,6 +313,11 @@ def main():
     ap.add_argument("--sbs-budgets", type=int, nargs="+", default=[8, 16, 32, 64, 128],
                     help="confidence trees with sampled children (T > 0): verify budgets")
     ap.add_argument("--sbs-samples", type=int, default=32, help="tree samples per position")
+    ap.add_argument("--score", choices=["selector", "marginal"], default="selector",
+                    help="the deterministic tree's node scores: selector transitions or DDTree's per-position marginals")
+    ap.add_argument("--score-tau", type=float, default=1.0, help="softening of the tree's scores (temperature)")
+    ap.add_argument("--marginal-k", type=int, default=64, help="candidates per depth for --score marginal")
+    ap.add_argument("--skip-sampled", action="store_true", help="only the deterministic trees")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     dev = "cuda"
@@ -298,9 +338,9 @@ def main():
     per_b = {b: [] for b in a.budgets}
     per_b["chain_greedy8"] = []
     real_chain = []
-    shapes = [tuple(int(x) for x in sh.split(",")) for sh in a.shapes] if a.temperature > 0 else []
+    shapes = [tuple(int(x) for x in sh.split(",")) for sh in a.shapes] if a.temperature > 0 and not a.skip_sampled else []
     per_shape = {sh: [] for sh in shapes}
-    sbs_budgets = a.sbs_budgets if a.temperature > 0 else []
+    sbs_budgets = a.sbs_budgets if a.temperature > 0 and not a.skip_sampled else []
     per_sbs = {b: [] for b in sbs_budgets}
     rng = np.random.default_rng(a.seed)
     for i in range(a.n):
@@ -325,7 +365,11 @@ def main():
             lp0, lpt, cand = lattice(draft, target, feats, ids, s, a.temperature)
             truth = ids[s + 1 : s + 1 + D].tolist()
             truth += [-1] * (D - len(truth))
-            pops = pop_index_of_true_path(lp0, lpt, cand, truth, maxb - 1)
+            if a.score == "selector" and a.score_tau == 1.0:
+                pops = pop_index_of_true_path(lp0, lpt, cand, truth, maxb - 1)
+            else:
+                pops = pop_index_of_true_path(*lattice_scored(draft, target, feats, ids, s, a.temperature, a.score,
+                                                              a.score_tau, a.marginal_k), truth, maxb - 1)
             for b in a.budgets:
                 m = 0
                 while m < D and pops[m] < b - 1:
