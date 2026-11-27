@@ -51,6 +51,15 @@ static_assert(sizeof(GtMisc16) <= GTT_MISC_BYTES, "GtMisc16");
 static_assert(GTT_RS_END <= GT_BA_OFF,  // (B_NT = 16: 40832)
               "smem: the N = 16 core in the 40 KB staging buffer");
 static_assert(GTT_RPV_OFF + GTT_N * GT_MAXR * 2 <= GTT_RS_END, "smem: the replay's inputs in RS");
+// RS during the conv (bytes from GTT_RS_OFF; the replay is past, the rows' MMAs not yet): the k channels' window, entry
+// e of column c at e * 256 + 2 c, the q channels' at GTT_CW_Q + the same (the query slots' offset in V: one offset per
+// thread for both), the v rows' window [3][44], the nodes' tap table (gdn_t.cuh), the v rows' raw inputs [16][44]
+constexpr uint32_t GTT_CW_Q = GTT_N * GT_K * 2;  // 4096
+constexpr uint32_t GTT_CW_V = 3 * GT_K * 2;      // 768
+constexpr uint32_t GTT_CTAB = (GTT_CW_V + 3 * GT_MAXR * 2 + 15) / 16 * 16;  // 1040: 3 uint4 per node
+constexpr uint32_t GTT_CRV = GTT_CTAB + GTT_N * 48;                         // 1808
+static_assert(GTT_CRV + GTT_N * GT_MAXR * 2 <= GTT_CW_Q && GTT_CW_Q + 3 * GT_K * 2 <= GTT_RS_ROWS * GTT_RS * 4,
+              "smem: the conv's staging in RS");
 
 __device__ __forceinline__ int gtt_rs(int r, int c) { return r * GTT_RS + ((((c >> 2) ^ (r & 7)) << 2) | (c & 3)); }
 
