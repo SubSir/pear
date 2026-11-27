@@ -477,6 +477,7 @@ class DecodeLaunch:
                     runner, input_batch, step.aux, step.ss_ring, slot, step.tensors, is_tree
                 )
 
+        tree_in = cls.step.tree.clone() if is_tree and TREE_CHECK else None  # (the tree this launch verifies)
         launch_outputs = cls.step.launch(
             token_ptr=runner.input_buffers.input_ids.data_ptr(),
             pos=pos,
@@ -496,7 +497,7 @@ class DecodeLaunch:
         )
         ProposalLaunch.is_fused = draft_args is not None
         if is_tree and TREE_CHECK and spec_inputs["temperature"] == 0.0:
-            cls.check_tree_step(runner, slot)
+            cls.check_tree_step(runner, slot, tree_in)
         cls.launches += 1
         launch_log.info(
             "decode megakernel launch %d: request %s, T %s, position %d, sampler %s, draft %s",
@@ -531,12 +532,13 @@ class DecodeLaunch:
         )
 
     @classmethod
-    def check_tree_step(cls, runner: GPUModelRunner, slot: int) -> None:
+    def check_tree_step(cls, runner: GPUModelRunner, slot: int, tree_in: torch.Tensor) -> None:
         """Debug (PEAR_TREE_CHECK=1, synchronizing): a T = 0 tree step's inputs and outputs against the host's greedy
-        walk over its logits rows: the node tokens fed, the accepted path, the sampled tokens."""
+        walk over its logits rows: the node tokens fed, the accepted path, the sampled tokens (tree_in: the TreeBuf
+        before the launch, whose draft phase rebuilds it)."""
         torch.cuda.synchronize()
         step, n = cls.step, TREE_N
-        tree = step.tree.cpu().numpy()
+        tree = tree_in.cpu().numpy()
         nodes = tree[16 : 16 + 12 * n].reshape(n, 12)
         tokens = nodes[:, :4].copy().view(np.int32)[:, 0]
         parents = nodes[:, 4].astype(np.int8)
