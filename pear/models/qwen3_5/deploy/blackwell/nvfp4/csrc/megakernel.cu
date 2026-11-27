@@ -2674,13 +2674,27 @@ __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float*
   const bool uses_factors = !is_dry && ftag != 0u;
   constexpr uint32_t MT = K_NORM / 128;
   constexpr uint32_t NG = NT / 4;  // (4-row groups of a tile's partials)
-#pragma unroll 1
-  for (uint32_t j = pt; j < 2 * MT * NG; j += NPRO) {  // (word j: b / a sel, tile mt, rows 4 half ..)
+  // (a thread's words, at most JW: their loads issued together, one round trip)
+  constexpr uint32_t JW = (2 * MT * NG + NPRO - 1) / NPRO;
+  uint4 wj[JW];
+#pragma unroll
+  for (uint32_t u = 0; u < JW; u++) {
+    const uint32_t j = pt + u * NPRO;
+    const uint32_t sel = j / (MT * NG), r = j % (MT * NG), mt = r / NG, half = r % NG;
+    wj[u] = make_uint4(0u, 0u, 0u, 0u);
+    if (j < 2 * MT * NG && 4 * half < T)
+      wj[u] = ld_relaxed_v4(reinterpret_cast<const uint32_t*>(xn_base) +
+                            (((size_t)(epoch & 1) * MT + mt) * BA_OUT + (sel ? GDN_HV + hv : hv)) * NT + 4 * half);
+  }
+#pragma unroll
+  for (uint32_t u = 0; u < JW; u++) {  // (word j: b / a sel, tile mt, rows 4 half ..)
+    const uint32_t j = pt + u * NPRO;
+    if (j >= 2 * MT * NG) break;
     const uint32_t sel = j / (MT * NG), r = j % (MT * NG), mt = r / NG, half = r % NG;
     if (4 * half >= T) continue;
     const uint32_t* const p = reinterpret_cast<const uint32_t*>(xn_base) +
                               (((size_t)(epoch & 1) * MT + mt) * BA_OUT + (sel ? GDN_HV + hv : hv)) * NT + 4 * half;
-    uint4 w = ld_relaxed_v4(p);
+    uint4 w = wj[u];
     if (!is_dry) {
       const uint32_t nt = min(4u, T - 4 * half);  // (rows past T: never written)
 #pragma unroll 1
