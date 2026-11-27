@@ -15,6 +15,7 @@
 #include "attention.cuh"
 #include "../../common/csrc/logprobs.cuh"
 #include "../../common/csrc/spec_sample.cuh"
+#include "../../common/csrc/tree_sample.cuh"
 // the draft's proposal as instructions of this launch, after the verify step's on every CTA (draft/csrc: the draft's
 // roles, dk_roles.cuh): its op codes from DK_OP_BASE, this kernel's ring (checked below)
 #define DK_OP_BASE 32
@@ -2208,9 +2209,32 @@ __device__ __noinline__ void ss_phase(const SsDesc& sd, uint32_t T, uint8_t* bas
                                       bool a0, bool is_dry) {
   SsArgs& sa = *reinterpret_cast<SsArgs*>(base);
   SsSmem<NPRO>& ssh = *reinterpret_cast<SsSmem<NPRO>*>(base + SS_ARGS_BYTES);
-  if (pt == 0) sa = ss_args(sd, (int)T);
+  const int32_t* rec = reinterpret_cast<const int32_t*>(sd.rec);
+  const bool is_tree = rec_i32(rec, SR_TREE) != 0;  // (tree/TREE_IFACE.md: T = the tree's nodes)
+  if (is_tree && is_dry) return;  // (the walk's TreeSmem overlays SsSmem::x: a dry run's scratch holds one vector)
+  if (pt == 0) {
+    sa = ss_args(sd, (int)T);
+    if (is_tree) sa.draft = nullptr, sa.chunks = min(LP_MAX_CHUNKS, (int)sd.a_items / (int)T);  // (no draft rows)
+  }
   named_sync(BAR_PRO, NPRO);
   const LpGrp<NPRO> gp{pt, BAR_PRO};
+  if (is_tree) {
+    const TreeArgs ta{reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR)), reinterpret_cast<float*>(sd.pc),
+                      reinterpret_cast<int32_t*>(sd.path) + (int64_t)rec_i32(rec, SR_SS + SS_SLOT) * TREE_MAX,
+                      reinterpret_cast<unsigned long long*>(sd.gmax)};
+    if (rec_i32(rec, SR_TREE_FLAGS) & TREE_GREEDY) {  // T = 0: A the rows' argmax (one pass), B's slice 0 the walk
+      if (ph == 0) tree_phase_ga(gp, ssh, sa, ta, (int)item, (int)sd.slices);
+      else if (ph == 1 && item == 0) tree_phase_gw(gp, sa, ta);
+    } else if (ph == 0) {
+      tree_phase_a(gp, ssh, sa, ta, (int)item, false);
+    } else if (ph == 1) {
+      tree_phase_b(gp, ssh, sa, ta, (int)item, (int)sd.slices, false);
+    } else {
+      tree_phase_c(gp, ssh, sa, (int)sd.slices, false);
+    }
+    named_sync(BAR_PRO, NPRO);
+    return;
+  }
   if (a0) {
     ss_phase_a0(gp, ssh, sa, (int)item);
     named_sync(BAR_PRO, NPRO);

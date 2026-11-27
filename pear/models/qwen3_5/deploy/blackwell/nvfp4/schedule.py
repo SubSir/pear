@@ -14,16 +14,17 @@ DESC = struct.Struct("<14Q4f20I2Q2I3Q")
 SHARED_B_EXT = struct.Struct("<8Q2f8I3Q")
 ATTN = struct.Struct("<8Q4f6IQQI132x")  # AttnDesc (attention.cuh): ... trace (0), ml, kb_shift
 GDNT = struct.Struct("<13Q2f12I4Q2f2I48x")  # GdnTDesc (gdn_t.cuh)
-SSD = struct.Struct("<12Q4I144x")  # SsDesc (spec_sample.cuh)
+SSD = struct.Struct("<12Q4I3QI116x")  # SsDesc (spec_sample.cuh)
 BOOK = struct.Struct("<15Q4I120x")  # BookDesc (step.cuh)
 PREV = struct.Struct("<9Q2q2I160x")  # PrevDesc (spec_sample.cuh)
-SS_RING = ("sampled", "num_sampled", "num_rejected")  # the spec sampler's outputs, in SsDesc's order
+SS_RING = ("sampled", "num_sampled", "num_rejected", "path")  # the spec sampler's outputs, in SsDesc's order
 SS_HOST = ("sampled", "num_sampled")  # the host ring's (V2's async output), in PrevDesc's order
 SS_SLICE_ELEMS = 2048  # spec_sample.cuh: a slice's elements of the resampled row at most
 SS_PART_BYTES = 80  # spec_sample.cuh SsPart: a target chunk's max and sum of exp, its window's bins, micro logits
 SS_HIST_WORDS = 2048  # spec_sample.cuh: a target chunk's histogram (two 16-bit counts a word)
 SS_ROW_BINS = 35587  # spec_sample.cuh: a target row's histogram (a bin of every 16-bit order)
 SS_STATE_BYTES = 2 * 16 * 32  # spec_sample.cuh: SS_MAX_T SsFact, then SS_MAX_T SsRow
+SS_MAX_T = 16  # spec_sample.cuh: a step's rows at most
 SS_MAX_VOCAB = 1 << 18  # spec_sample.cuh SS_HIST_BINS: a chunk's histogram holds the nucleus' window below it
 LP_CHUNK_ELEMS = 2048 * 8  # logprobs.cuh: a chunk's logits at most (LP_CHUNK_VECS 16-byte vectors)
 LP_MAX_CHUNKS = 32  # logprobs.cuh: a row's chunks at most (a lane each in the merge)
@@ -750,39 +751,50 @@ class Schedule:
         """The spec sampler's phases A to C after the LM head (its counter lm_ctr, its logits [NT, V]) on the prologue
         warps of every SM, into ring's SS_RING outputs (RING slots of NT rows); returns the last phase's counter."""
         # A: item i (row, chunk) of the step's T rows (min(LP_MAX_CHUNKS, nsm // T) chunks each), a row's last chunk
-        # done its nucleus and test; B: a slice of the vocabulary per SM; C: the resampled token on SM 0
+        # done its nucleus and test; B: a slice of the vocabulary per SM; C: the resampled token on SM 0. A tree step
+        # (tree_sample.cuh) of nt rows: a_items items of A, a pass of nsm per instruction of each SM (B = 16: two)
         nt, V = logits.shape
-        assert (self.nsm // nt) * LP_CHUNK_ELEMS >= V and self.nsm * SS_SLICE_ELEMS >= V and V < SS_MAX_VOCAB
+        passes = math.ceil(nt * math.ceil(V / LP_CHUNK_ELEMS) / self.nsm)
+        a_items = passes * self.nsm
+        assert (a_items // nt) * LP_CHUNK_ELEMS >= V and self.nsm * SS_SLICE_ELEMS >= V and V < SS_MAX_VOCAB
 
         device = self.device
         scratch = [
-            torch.zeros(self.nsm * SS_PART_BYTES, dtype=torch.uint8, device=device),  # part (SsPart per item)
-            torch.zeros(self.nsm * SS_HIST_WORDS, dtype=torch.int32, device=device),  # hist (per item)
+            torch.zeros(a_items * SS_PART_BYTES, dtype=torch.uint8, device=device),  # part (SsPart per item)
+            torch.zeros(a_items * SS_HIST_WORDS, dtype=torch.int32, device=device),  # hist (per item)
             torch.zeros(nt * SS_ROW_BINS, dtype=torch.int32, device=device),  # rhist (per row; zero between steps)
             torch.zeros(nt, dtype=torch.int32, device=device),  # done (per row; zero between steps)
-            torch.zeros(self.nsm * 2, dtype=torch.float32, device=device),  # dpart (float2 per item)
+            torch.zeros(a_items * 2, dtype=torch.float32, device=device),  # dpart (float2 per item)
             torch.zeros(self.nsm, dtype=torch.int64, device=device),  # amax (a key per slice)
             torch.zeros(SS_STATE_BYTES, dtype=torch.uint8, device=device),  # state (SsFact, SsRow x SS_MAX_T)
         ]
+        tree_scratch = [
+            torch.zeros(SS_MAX_T * 16, dtype=torch.float32, device=device),  # pc (a tree's p at each node's candidates)
+            torch.zeros(SS_MAX_T, dtype=torch.int64, device=device),  # gmax (T = 0: the rows' argmax keys; zero between)
+        ]
         outs = [ring[k] for k in SS_RING]
-        self.keep += scratch + outs
+        self.keep += scratch + tree_scratch + outs
         self.descs.append(
             SSD.pack(
                 logits.data_ptr(),
                 *(tensor.data_ptr() for tensor in scratch),
                 rec,
-                *(tensor.data_ptr() for tensor in outs),
+                *(tensor.data_ptr() for tensor in outs[:3]),
                 V,
                 LP_MAX_CHUNKS,
                 nt,
                 self.nsm,
+                outs[3].data_ptr(),
+                *(tensor.data_ptr() for tensor in tree_scratch),
+                a_items,
             )
         )
 
         desc = len(self.descs) - 1
-        c_a, c_b, c_c = self.new_counter(2 * self.nsm), self.new_counter(2 * self.nsm), self.new_counter(2)
-        for sm in range(self.nsm):
-            self.sm_instrs[sm].append(INSTR.pack(Op.SS_A, desc, lm_ctr, c_a, sm, 0, sm, 0, 0, 0))
+        c_a, c_b, c_c = self.new_counter(2 * a_items), self.new_counter(2 * self.nsm), self.new_counter(2)
+        for item in range(a_items):
+            sm = item % self.nsm
+            self.sm_instrs[sm].append(INSTR.pack(Op.SS_A, desc, lm_ctr, c_a, item, 0, item, 0, 0, 0))
         for sm in range(self.nsm):
             self.sm_instrs[sm].append(INSTR.pack(Op.SS_B, desc, c_a, c_b, sm, 0, sm, 0, 0, 0))
         self.sm_instrs[0].append(INSTR.pack(Op.SS_C, desc, c_b, c_c, 0, 0, 0, 0, 0, 0))
