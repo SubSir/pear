@@ -8,7 +8,7 @@
 // The commit: the next step replays the accepted path (bits of a node mask, ascending = root first) token by token
 // into the state rows, gdn_t.cuh's replay with slot s = the path's s-th node (gtt_replay_rows).
 #pragma once
-#include "gdn_t.cuh"
+// (included by gdn_t.cuh after its helpers)
 
 namespace mk {
 
@@ -29,6 +29,7 @@ struct GtMisc16 {
   int32_t prm[16];
   float gn[2][GTT_N];
   uint32_t anc[GTT_N];  // node t's inclusive ancestors (bit i: node i)
+  uint8_t cidx[GTT_N][4];  // node t's conv taps (3 up .. its parent): 3 + node, or the window's entry 3 + depth
   uint64_t go_act, go_zw, go_ssx;
   float go_eps, go_inv_s;
   uint32_t go_act_stride, go_zrs;
@@ -45,10 +46,10 @@ constexpr uint32_t GTT_V_OFF = GTT_MISC_OFF + GTT_MISC_BYTES;            // 2560
 constexpr uint32_t GTT_VV_OFF = GTT_V_OFF + 2 * GTT_N * GT_K * 2;        // 33792
 constexpr uint32_t GTT_RS_OFF = GTT_VV_OFF + GTT_N * GT_MAXR * 2;        // 35200
 constexpr uint32_t GTT_RS_END = GTT_RS_OFF + GTT_RS_ROWS * GTT_RS * 4;   // 40832
-constexpr uint32_t GTT_BA_OFF = GT_STG_BYTES - 2 * GTT_N * 4;            // 40832
 constexpr uint32_t GTT_RP_OFF = GTT_RS_OFF, GTT_RPV_OFF = GTT_RP_OFF + GTT_N * GT_K * 2;
 static_assert(sizeof(GtMisc16) <= GTT_MISC_BYTES, "GtMisc16");
-static_assert(GTT_RS_END <= GTT_BA_OFF, "smem: the N = 16 core in the 40 KB staging buffer");
+static_assert(GTT_RS_END <= GT_BA_OFF,  // (B_NT = 16: 40832)
+              "smem: the N = 16 core in the 40 KB staging buffer");
 static_assert(GTT_RPV_OFF + GTT_N * GT_MAXR * 2 <= GTT_RS_END, "smem: the replay's inputs in RS");
 
 __device__ __forceinline__ int gtt_rs(int r, int c) { return r * GTT_RS + ((((c >> 2) ^ (r & 7)) << 2) | (c & 3)); }
