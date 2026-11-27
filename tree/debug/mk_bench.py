@@ -118,6 +118,8 @@ def main():
     ap.add_argument("--compare")
     ap.add_argument("--T", type=int, default=8)
     ap.add_argument("--iters", type=int, default=30)
+    # a tree step of T nodes (a binary tree, node i's parent (i - 1) / 2: depth <= 4 at 16) instead of a chain step
+    ap.add_argument("--tree", action="store_true")
     a = ap.parse_args()
 
     t0 = time.time()
@@ -133,6 +135,38 @@ def main():
         0, VOCAB, (a.T,), dtype=torch.int32, device=dev, generator=torch.Generator(device=dev).manual_seed(1)
     )
     committed = torch.ones(1, dtype=torch.int32, device=dev)  # (the previous block's committed tokens: 1)
+    if a.tree:  # (common/csrc/tree.cuh TreeBuf: budget, shape, n, pad, then TreeNode [16] of 12 bytes)
+        import numpy as np
+
+        buf = np.zeros(S.TREE_BYTES, dtype=np.uint8)
+        buf[:16].view(np.int32)[:] = [a.T, 0, a.T, 0]
+        tok = tokens.cpu().numpy()
+        mask, depth = [0] * a.T, [0] * a.T
+        for i in range(a.T):
+            par = (i - 1) // 2 if i else -1
+            depth[i] = depth[par] + 1 if i else 0
+            mask[i] = (mask[par] if i else 0) | 1 << i
+            kids = [c for c in (2 * i + 1, 2 * i + 2) if c < a.T]
+            node = buf[16 + 12 * i : 28 + 12 * i]
+            node[:4].view(np.int32)[0] = tok[i]
+            node[4] = np.uint8(par & 0xFF)
+            node[5], node[6], node[7] = depth[i], (i - 1) % 2 if i else 0, len(kids)
+            node[8] = kids[0] if kids else 0
+            node[10:12].view(np.uint16)[0] = mask[i]
+        step.tree.copy_(torch.from_numpy(buf).to(dev))
+
+    # a tree step without OP_BOOK / the in-launch sampler's inputs (step.launch requires them for tree_n): the chain
+    # launch's header with the tree words set (SR_TREE = T, SR_TREE_PTR) right before the kernel runs
+    if a.tree:
+        run_op = torch.ops.pear_deploy_blackwell_nvfp4.run
+
+        def run_tree(*args):
+            header = args[10]
+            header[S.SR_TREE], header[S.SR_TREE_FLAGS] = a.T, 0
+            header[S.SR_TREE_PTR : S.SR_TREE_PTR + 2].view(torch.int64)[0] = step.tree.data_ptr()
+            return run_op(*args)
+
+        S.torch.ops.pear_deploy_blackwell_nvfp4.run = run_tree
 
     def launch(k):
         e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
