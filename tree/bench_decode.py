@@ -51,7 +51,7 @@ def model_name(url):
 def run_one(url, model, prompt, max_tokens, temperature):
     body = json.dumps({
         "model": model, "stream": True, "max_tokens": max_tokens, "temperature": temperature, "top_p": 0.95,
-        "messages": [{"role": "user", "content": prompt}], "ignore_eos": True,
+        "messages": prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}], "ignore_eos": True,
         "stream_options": {"include_usage": True},
     }).encode()
     req = urllib.request.Request(f"{url}/v1/chat/completions", body, {"Content-Type": "application/json"})
@@ -82,8 +82,13 @@ def main():
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--set", default=None, help="a bench_prompts.py set (robot, gsm8k, ...) instead of PROMPTS")
     a = ap.parse_args()
     model = model_name(a.url)
+    if a.set:
+        from bench_prompts import messages
+
+        PROMPTS[:] = [messages(a.set, i) for i in range(a.n)]
     for i in range(a.warmup):
         run_one(a.url, model, PROMPTS[i % len(PROMPTS)], 128, a.temperature)
     c0 = counters(a.url)
@@ -97,7 +102,7 @@ def main():
     tok = sum(r["tokens"] - 1 for r in rows)
     sec = sum(r["decode_s"] for r in rows)
     summary = {"decode_tok_s": tok / sec, "accept_len": 1 + d["accepted"] / max(d["drafts"], 1),
-               "drafts": d["drafts"], "n": a.n, "max_tokens": a.max_tokens, "temperature": a.temperature}
+               "drafts": d["drafts"], "set": a.set, "n": a.n, "max_tokens": a.max_tokens, "temperature": a.temperature}
     print("SUMMARY", json.dumps(summary), flush=True)
     if a.out:
         with open(a.out, "a") as f:
