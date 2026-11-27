@@ -1402,6 +1402,56 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
     mbar_wait(&sm.dfull[seg.slot], seg.phase);
     tc_fence_after();
     const uint32_t idx = mt * 128 + row;
+    // ACC_CNT: N rows' adds (t0 ..) issued before any result is used (one atomic round trip: explicitly global atomics,
+    // the desc's fields read before them)
+    auto cnt_rows = [&](const auto& v, uint32_t t0) {
+      constexpr int N = sizeof(v) / sizeof(float);
+      const uint32_t npt = reinterpret_cast<const uint8_t*>(d.p[1])[mt];
+      const float alpha = d.alpha;
+      __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(cnt_out(d, epoch));
+      uint32_t* const tag_words = reinterpret_cast<uint32_t*>(d.p[3]);
+      // (the atomics first, their results used only after the last one: an add of a result right behind its atomic
+      // waits for it, T round trips; the increments recomputed after them, not held)
+      auto inc_of = [&](float x) {
+        return (unsigned long long)__float2ll_rn(x * alpha * CNT_SCALE) * (1ull << CNT_BITS) + 1ull;
+      };
+      unsigned long long tot[N];
+#pragma unroll
+      for (int t = 0; t < N; t++) {
+        tot[t] = 0ull;
+        atom_add_u64_global(reinterpret_cast<unsigned long long*>(acc) + (t0 + t) * rs + idx, inc_of(v[t]), t0 + t < T,
+                            tot[t]);
+      }
+#pragma unroll
+      for (int t = 0; t < N; t++) tot[t] = t0 + t < T ? tot[t] + inc_of(v[t]) : 0ull;
+#pragma unroll
+      for (int t = 0; t < N; t++) {
+        if (t0 + t < T && (uint32_t)(tot[t] & ((1u << CNT_BITS) - 1)) == npt) {
+          const __nv_bfloat16 o = __float2bfloat16(__ll2float_rn((long long)tot[t] >> CNT_BITS) * CNT_INV);
+          out[(t0 + t) * rs + idx] = o;
+          if (tag_words)  // also as a tagged word {bf16, launch token} for a consumer that polls it (in_proj_z: Z_LL)
+            st_relaxed_b32(tag_words + (t0 + t) * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
+        }
+      }
+    };
+    if (NSB > 1 && T > SB && !is_silu && idx < d.n_out && d.epi != EPI_LOGITS && d.acc_fmt == ACC_CNT) {
+      // (T > SB: every sub-block's accumulator read, then one round trip of all T rows' atomics)
+      float v[NT];
+#pragma unroll
+      for (int sb = 0; sb < NSB; sb++) tc_ld_x8(sm.tmem + seg.slot * B_NT + sb * SB, *reinterpret_cast<float(*)[SB]>(v + sb * SB));
+      tc_fence_before();
+      __syncwarp();
+      if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
+      if (__builtin_expect(has_factors, 0)) {
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+          float fv;
+          asm volatile("ld.shared.f32 %0, [%1];" : "=f"(fv) : "r"(pfs + t * 4));
+          v[t] = __fmul_rn(v[t], fv);
+        }
+      }
+      cnt_rows(v, 0u);
+    } else
 #pragma unroll 1
     for (uint32_t t0 = 0; t0 < T; t0 += SB) {  // (8-row sub-blocks, rows t0 + t)
       float v[SB];
@@ -1457,33 +1507,7 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
         for (int t = 0; t < SB; t++)
           if (t0 + t < T) red_add_f32_global(reinterpret_cast<float*>(acc) + (t0 + t) * rs + idx, v[t]);
       } else {
-        // every row's add issued before any result is used (one atomic round trip, not T: explicitly global atomics,
-        // the desc's fields read before them)
-        const uint32_t npt = reinterpret_cast<const uint8_t*>(d.p[1])[mt];
-        const float alpha = d.alpha;
-        __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(cnt_out(d, epoch));
-        uint32_t* const tag_words = reinterpret_cast<uint32_t*>(d.p[3]);
-        // (the atomics first, their results used only after the last one: an add of a result right behind its atomic
-        // waits for it, T round trips)
-        unsigned long long tot[SB], inc[SB];
-#pragma unroll
-        for (int t = 0; t < SB; t++) {
-          const long long fx = __float2ll_rn(v[t] * alpha * CNT_SCALE);
-          inc[t] = (unsigned long long)fx * (1ull << CNT_BITS) + 1ull;
-          tot[t] = 0ull;
-          atom_add_u64_global(reinterpret_cast<unsigned long long*>(acc) + (t0 + t) * rs + idx, inc[t], t0 + t < T, tot[t]);
-        }
-#pragma unroll
-        for (int t = 0; t < SB; t++) tot[t] = t0 + t < T ? tot[t] + inc[t] : 0ull;
-#pragma unroll
-        for (int t = 0; t < SB; t++) {
-          if (t0 + t < T && (uint32_t)(tot[t] & ((1u << CNT_BITS) - 1)) == npt) {
-            const __nv_bfloat16 o = __float2bfloat16(__ll2float_rn((long long)tot[t] >> CNT_BITS) * CNT_INV);
-            out[(t0 + t) * rs + idx] = o;
-            if (tag_words)  // also as a tagged word {bf16, launch token} for a consumer that polls it (in_proj_z: Z_LL)
-              st_relaxed_b32(tag_words + (t0 + t) * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
-          }
-        }
+        cnt_rows(v, t0);
       }
     }
     st = seg_end;
