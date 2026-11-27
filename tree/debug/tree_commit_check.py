@@ -1,8 +1,8 @@
 """Debug-only: a branching tree step's commit across steps (mk_bench's synthetic model, no sampler).
 
 Scenario A: prefix (8) -> a 16-node tree step whose accepted path is forced (the ring slot's path / num_sampled, which
-OP_KVC reads) -> the next step, replaying the path (GS_PATH_PTR). Scenario B: prefix (8) -> a chain step over the
-path's tokens -> the same next step. Positions advance by the committed tokens. The next step's logits must be
+OP_KVC reads) -> the next step, replaying the path (GS_PATH_PTR). Scenario B: prefix (8) -> a chain step of 8 rows, the
+path's tokens first, ns of them committed -> the same next step. Positions advance by the committed tokens. The next step's logits must be
 bit-identical (OP_KVC's moved rows, the GDN path replay and windows), both for a chain next step and a tree one.
 
   PYTHONPATH=<checkout> TORCH_EXTENSIONS_DIR=<own dir> python tree/debug/tree_commit_check.py
@@ -54,7 +54,7 @@ def main():
 
     g = torch.Generator(device=dev).manual_seed(11)
     rt = lambda n: torch.randint(0, B.VOCAB, (n,), dtype=torch.int32, device=dev, generator=g)  # noqa: E731
-    prefix, toks, nxt8, nxt16 = rt(8), rt(16), rt(8), rt(16)
+    prefix, toks, nxt8, nxt16, pad = rt(8), rt(16), rt(8), rt(16), rt(8)
     tb = E.tree_buf(PARENT, dev)
     committed = torch.zeros(1, dtype=torch.int32, device=dev)
     ring = step.ss_ring
@@ -85,7 +85,8 @@ def main():
             ring["num_sampled"][0] = len(path)
             launch(toks, 1, tree=True)
         else:
-            launch(toks[path].contiguous(), 1)
+            # (a verify step of 8 rows, as the chain runs it: the path's tokens, then rejected ones)
+            launch(torch.cat([toks[path], pad[: 8 - len(path)]]), 1)
         view.num_computed += len(path)
         committed.fill_(len(path))
         return launch(nxt16 if next_tree else nxt8, 2, tree=next_tree, path_ptr=path_t.data_ptr() if is_tree else 0)
