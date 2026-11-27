@@ -670,8 +670,9 @@ class DecodeStep:
         # the last down's finishers build the LM head's B
         schedule.link_shared_b(down_desc, lm_head_desc, rin=finisher_x, xs=False, ssq_prev=schedule.shared_b_last_ssq)
         schedule.shared_b_consumer(lm_head_desc)
+        # (the spec sampler over the chain frame's rows; a tree step's N rows: mk-tree-sampler)
         self.sampler_ctr = schedule.add_spec_sample(
-            lm_ctr=lm_head_ctr, logits=self.logits, ring=self.ss_ring, rec=record_ptr
+            lm_ctr=lm_head_ctr, logits=self.logits[:TREE_FRAME], ring=self.ss_ring, rec=record_ptr
         )
         schedule.keep += [self.record, self.logits]
 

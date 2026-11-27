@@ -122,7 +122,7 @@ class SpecSampler:
             return False
         if rejection_sampler.use_block_verification or speculator is None:
             return False
-        if not self.MIN_ROWS <= logits.shape[0] == input_batch.num_draft_tokens + 1 <= NT:
+        if not self.MIN_ROWS <= logits.shape[0] == input_batch.num_draft_tokens + 1 <= TREE_FRAME:
             return False
 
         sampler, req_idx = rejection_sampler.sampler, int(input_batch.idx_mapping_np[0])
@@ -393,7 +393,7 @@ class DecodeLaunch:
             return None, "block copies, structured output or a KV connector"
 
         ((req_id, n),) = scheduler_output.num_scheduled_tokens.items()
-        if n != 1 + len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())) or n > NT:
+        if n != 1 + len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())) or n > TREE_FRAME:
             return (
                 None,
                 f"{n} tokens scheduled ({len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))} drafts)",

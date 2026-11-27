@@ -39,9 +39,10 @@ TILE_ROWS = 128  # weight rows per M tile (MMA M); a paired tile holds 64 gate a
 STG_BYTES = 40960  # the kernel's prologue staging buffer (bytes)
 K_NORM = 5120  # the hidden size: the RMSNorm prologues' length (megakernel.cu K_NORM)
 NVFP4_BLOCK = 16  # values per NVFP4 scale
-B_NT = 8  # the GEMV width: B rows, the MMAs' N (common.cuh B_NT)
-NT = 8  # token rows of every activation (megakernel.cu NT): the step's T <= NT tokens, then unused rows
-assert NT <= B_NT and B_NT % 8 == 0
+B_NT = 16  # the GEMV width: B rows, the MMAs' N (common.cuh B_NT)
+NT = B_NT  # token rows of every activation (megakernel.cu NT): the step's T <= NT tokens, then unused rows
+SB = 8  # the per-token code's sub-block rows (megakernel.cu SB)
+assert NT <= B_NT and B_NT % SB == 0
 CHUNK_B = B_NT * STAGE_BYTES  # one 128-byte K chunk of the B operand (all B_NT rows)
 SFB_CHUNK = 2 * B_NT * 16  # bytes of NVFP4 B scales per K chunk (megakernel.cu sfb_pos)
 B_CHUNKS, SFB_CHUNKS = 35, 20  # an instruction's K chunks at most: its B buffer (megakernel.cu), NVFP4 scales
@@ -88,8 +89,10 @@ AUX_DEP_EARLY_SHIFT = 24
 # TMEM park slots of an FP8 / NVFP4 instruction at most (megakernel.cu MAX_PARK_F8 / _NV): 512 columns, the two
 # accumulators' 2 B_NT, the scale slots, FP8 slots of 32 columns, NVFP4 of 48 and the extra one
 _T_PARK_F8 = (2 * B_NT + 31) // 32 * 32
-_T_PARK_NV = (2 * B_NT + 16 + 31) // 32 * 32 + 2 * 32
-MAX_PARK, MAX_PARK_NV = (512 - _T_PARK_F8) // 32, (512 - _T_PARK_NV) // 48 + 1
+_T_SC = (2 * B_NT + 16 + 31) // 32 * 32
+_T_PARK_NV = _T_SC + 2 * 32
+_HAS_PARK_NV9 = _T_PARK_NV + (512 - _T_PARK_NV) // 48 * 48 + 32 <= 512 and 2 * B_NT + 16 <= _T_SC
+MAX_PARK, MAX_PARK_NV = (512 - _T_PARK_F8) // 32, (512 - _T_PARK_NV) // 48 + int(_HAS_PARK_NV9)
 
 
 class Op(IntEnum):
@@ -222,7 +225,7 @@ class Schedule:
     LAST_E = 5.0
     BISECT_ROUNDS = 48  # the uneven splits' bisection of their bound: halved far below one stage
     FIN_MAXP = 8  # parts per M tile of a FIN op (megakernel.cu FIN_MAXP)
-    FIN_W = 3  # 16-byte words of a FIN part per channel (megakernel.cu FIN_W)
+    FIN_W = 3 * (NT // SB)  # 16-byte words of a FIN part per channel (megakernel.cu FIN_W: 3 per 8-row sub-block)
     FIN_TAG_LIMIT = 256  # FIN ops' tags (1 + the op's index) stay below it: the words' 9-bit tag of parity and op
     FIN_MAX_TILE_PARTS = 5  # a FIN op's parts per M tile at most: the first and 4 later parts (megakernel.cu)
     FIN_NO_PART = 0xFF  # a FIN tile's first-stage entry past its parts (megakernel.cu fparts)
