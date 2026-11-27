@@ -53,6 +53,7 @@ TREE_SHAPES = {"best": 0, "chain": 1}  # TreeBuf::shape
 # tree mode: PEAR_TREE=N nodes per verify step (unset / 0: chain steps only, as without the tree), PEAR_TREE_SHAPE
 TREE_N = int(os.environ.get("PEAR_TREE", "0"))
 TREE_SHAPE = TREE_SHAPES[os.environ.get("PEAR_TREE_SHAPE", "best")]
+SS_ROWS = max(TREE_FRAME, TREE_N)  # the spec sampler's logits rows = its ring slots' sampled rows (SsDesc nt: their stride)
 SR_SS = 96  # the spec sampler's step words (spec_sample.cuh SsStepWord)
 SR_BK = 108  # the step's inputs written by the launch (step.cuh BookWord)
 # BookWord: the request's row, whether OP_BOOK writes the step's inputs, the previous launched step, its host flag value
@@ -672,7 +673,7 @@ class DecodeStep:
         schedule.shared_b_consumer(lm_head_desc)
         # (the spec sampler over the chain frame's rows; tree mode: a tree step's N rows)
         self.sampler_ctr = schedule.add_spec_sample(
-            lm_ctr=lm_head_ctr, logits=self.logits[: max(TREE_FRAME, TREE_N)], ring=self.ss_ring, rec=record_ptr
+            lm_ctr=lm_head_ctr, logits=self.logits[:SS_ROWS], ring=self.ss_ring, rec=record_ptr
         )
         # a tree step's accepted path into its committed KV rows (OP_KVC, after the sampler; chain steps: nothing)
         schedule.add_kv_compact(
@@ -893,9 +894,9 @@ class DecodeStep:
 
     @staticmethod
     def spec_ring(device: torch.device) -> dict[str, torch.Tensor]:
-        """The spec sampler's outputs per ring slot (schedule.py SS_RING: NT rows each)."""
+        """The spec sampler's outputs per ring slot (schedule.py SS_RING: SS_ROWS rows each)."""
         return dict(
-            sampled=torch.zeros(RING, NT, dtype=torch.int64, device=device),
+            sampled=torch.zeros(RING, SS_ROWS, dtype=torch.int64, device=device),
             num_sampled=torch.zeros(RING, dtype=torch.int32, device=device),
             num_rejected=torch.zeros(RING, dtype=torch.int32, device=device),
             path=torch.zeros(RING, TREE_MAX, dtype=torch.int32, device=device),  # a tree step's accepted nodes
