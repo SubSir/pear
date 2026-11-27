@@ -1136,7 +1136,7 @@ __device__ __forceinline__ void shared_b_tail(const Smem& sm, uint32_t mt, int q
   else shared_b_tail_kind<KIND_NVFP4>(sm, mt, q, lane, epoch, T, ob);
 }
 // ---- T > SB (NSB == 2): every row in one pass (one accumulator read, one reduction per row, the residual's L2 rows in
-// flight before the accumulator wait), out of line: the T <= SB code keeps its registers ----
+// flight before the accumulator wait); inlined (out of line, the calls cost more than the spills they save) ----
 // 16 consecutive accumulator columns of this thread's TMEM lane
 __device__ __forceinline__ void tc_ld_x16(uint32_t taddr, float (&v)[16]) {
   uint32_t r[16];
@@ -1399,14 +1399,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     if (lane < (int)T)
       *reinterpret_cast<uint4*>(bp + (size_t)kc * CHUNK_B + (4 * h + q) * B_GS + lane * 16) = lds_u4(wsm + lane * 16);
   }
-  if (XN && e.baw) {  // in_proj_ba's partials: bf16(v) [16][32] over the buffer (its B words copied out), then the MMAs
-    __syncwarp();
-#pragma unroll
-    for (int t = 0; t < NT; t++)
-      sts_u16(wsm + t * 64 + lane * 2, t < (int)T ? __bfloat16_as_ushort(__float2bfloat16(v[t])) : 0u);
-    named_sync(BAR_EPI, 128);
-    shared_b_ba_part16(e, smem_u32(sm.xchg), mt, q, lane, par);
-  }
+  // the B words and the tile's ssq slot published first (the consumer validates them), in_proj_ba's partials after
   named_sync(BAR_EPI, 128);
   if (XS == 2 && e.aux && q == 0 && lane == 0) {  // (the 4 warps' aux rows, before the barrier: warp 6's release)
     const uint32_t ca = smem_u32(shared_b_sm(sm)) + SHARED_B_DRAFT_ROWS_OFF;
@@ -1424,6 +1417,14 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     const uint4 w = make_uint4(tile(r0.x, r1.x, r2.x, r3.x), tile(r0.y, r1.y, r2.y, r3.y), tile(r0.z, r1.z, r2.z, r3.z),
                                tile(r0.w, r1.w, r2.w, r3.w));
     st_relaxed_v4(reinterpret_cast<uint32_t*>(e.ssq) + ((size_t)par * e.mtiles + mt) * NT + 4 * lane, w);
+  }
+  if (XN && e.baw) {  // in_proj_ba's partials: bf16(v) [16][32] over the buffer (its B words copied out), then the MMAs
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+      sts_u16(wsm + t * 64 + lane * 2, t < (int)T ? __bfloat16_as_ushort(__float2bfloat16(v[t])) : 0u);
+    named_sync(BAR_EPI, 128);
+    shared_b_ba_part16(e, smem_u32(sm.xchg), mt, q, lane, par);
+    named_sync(BAR_EPI, 128);  // (the buffers read before the next instruction's copies)
   }
 }
 constexpr int FIN_PC16 = 2;  // (FIN, T > SB) the later parts whose words (FIN_W each: all NT rows) are in flight at once
@@ -1583,7 +1584,7 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
                     reinterpret_cast<const uint8_t*>(e.nw) + (ml * 128 + q * 32) * 2 + lane * 16);
     }
   }
-  if (NSB == 2 && T > SB) {  // (every row in one pass, out of line)
+  if (NSB == 2 && T > SB) {  // (every row in one pass)
     epilogue_fin16(in, d, sm, seg, q, lane, epoch, T, builds_b, stores_outputs);
     return;
   }
@@ -1679,6 +1680,13 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
           }
         }
       }
+    }
+    if (NSB > 1 && has_row && off != 0 && T <= SB) {
+      // (a later part at T <= SB: its words of the rows SB.. tagged too, values unused: a word is never left with a tag
+      // of this parity from an older launch, which a T > SB launch's first part would take for this launch's)
+      uint32_t* const wsb = ws + (FIN_WSB * 128) * 4;  // (sub-block 1's)
+#pragma unroll
+      for (int k = 0; k < (int)FIN_WSB; k++) st_relaxed_v4(wsb + ((p * FIN_W + k) * 128) * 4, make_uint4(0u, 0u, 0u, tag32));
     }
     if (has_row && off == 0 && builds_b) {  // (the last segment of its instruction: the loop's state dead through the tail)
       seg.next(2);
@@ -1811,7 +1819,7 @@ __device__ __forceinline__ void silu_quant_tile16(const OpDesc& d, uint32_t mt, 
   }
 }
 // epilogue_gemv at T > SB (NSB == 2): per segment one 16-column accumulator read and every row's outputs at once (the
-// ACC_CNT atomics in one round trip, a split EPI_SILU tile's 16 partial sums in one load), out of line
+// ACC_CNT atomics in one round trip, a split EPI_SILU tile's 16 partial sums in one load)
 __device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& seg, int warp,
                                              int lane, uint32_t epoch, uint32_t T, uint32_t ii) {
   static_assert(NSB == 2 && NT == 16, "16 rows");
@@ -1926,7 +1934,7 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
     epilogue_fin(in, d, sm, seg, warp, lane, epoch, T);
     return;
   }
-  if (NSB == 2 && T > SB) {  // (16 rows in one pass, out of line)
+  if (NSB == 2 && T > SB) {  // (16 rows in one pass)
     epilogue_gemv16(in, d, sm, seg, warp, lane, epoch, T, ii);
     return;
   }
