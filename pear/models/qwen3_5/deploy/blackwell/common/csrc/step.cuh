@@ -44,9 +44,9 @@ enum StepRecWord : int {
 // apply of the prior launched step (BK_PREV), and the flag value OP_PREV stores to that step's host ring slot (BK_SEQ)
 enum BookWord : int { BK_REQ = 0, BK_ON = 1, BK_PREV = 2, BK_SEQ = 3 };
 // BK_PREV's fields: bit 0 PREV_OUT (its outputs into the host ring), bit 1 PREV_POST (V2's post_update), bits 2-3 its
-// ring slot, bits 4-7 its rows T, bits 8-31 its request's row
+// ring slot, bits 4-11 its rows T (up to the widest verify step), bits 12-31 its request's row
 constexpr uint32_t PREV_OUT = 1u, PREV_POST = 2u;
-constexpr uint32_t PREV_SLOT_SHIFT = 2, PREV_SLOT_MASK = 3u, PREV_T_SHIFT = 4, PREV_T_MASK = 15u, PREV_REQ_SHIFT = 8;
+constexpr uint32_t PREV_SLOT_SHIFT = 2, PREV_SLOT_MASK = 3u, PREV_T_SHIFT = 4, PREV_T_MASK = 255u, PREV_REQ_SHIFT = 12;
 constexpr int REC_FLAG_TOKEN_ON_DEVICE = 1, REC_FLAG_POS_ON_DEVICE = 2;  // SR_FLAGS bits
 
 // The record's header (words < SR_BT) is a launch argument, copied by mk_main into each CTA's rec_sh before any read:

@@ -44,8 +44,11 @@ static_assert(DREG_HI <= REG_HI && DREG_EPI >= REG_EPI && NPRO * (REG_HI - DREG_
               "the transition: the prologue warps' release covers the epilogue's increase");
 static_assert(W_EPI0 == 0 && W_PROD == 4 && W_PRO0 == 8 && W_PRO0 % 4 == 0, "warpgroups (setmaxnreg), TMEM lane quadrants");
 static_assert(NPRO >= 256, "the GDN core maps q, k channels to 256 prologue threads");
-constexpr int NT = 8;  // B rows (the MMA's N): the step's tokens at most; T <= NT of them per launch (SR_NTOK)
-static_assert(NT == 8 && ATT_NT == NT, "B rows: the MMAs' N = 8 (IDESC_*), 8 accumulator columns a segment (tc_ld_x8)");
+// the per-token code's rows (an 8-row sub-block of the GEMV width B_NT, common.cuh): the step's tokens at most, T <= NT
+// of them per launch (SR_NTOK); every activation, the epilogue's and the prologue's per-token registers and exchanges
+constexpr int NT = 8;
+static_assert(NT == 8 && ATT_NT == NT && NT <= B_NT, "8 token rows: tc_ld_x8, rs_sum8 / rs_max8, v[NT] registers");
+static_assert(B_NT <= (int)PREV_T_MASK, "BK_PREV's rows field holds a verify step's T");
 // Instr::aux of a GEMV instruction, its low bits (schedule.py AUX_*; its bits 20.. below)
 constexpr uint32_t AUX_WARM = 2;          // bit 1: its prologue's warm-up dry run (mark_warm)
 constexpr uint32_t AUX_NOGATE = 4u;       // bit 2: no producer gate (mark_gate)
@@ -97,15 +100,17 @@ constexpr uint16_t DONE_RELAXED = 0x8000;
 constexpr int A_BYTES = 128 * 128;         // one stage of A: 128 rows x 128 bytes (SW128)
 constexpr int SFA_BYTES = 4 * 512;         // weight-scale atoms of the stage's 4 MMA k-steps
 constexpr int STAGE_BYTES = A_BYTES + SFA_BYTES;  // multiple of 1024 (an attention KV stage: 16 KB)
-// B operand: the instruction's K chunks, chunk kc of the op at local slot (kc - kc0) mod spm (chunk_slot), each NT rows
-// x 128 bytes as no-swizzle K-major core matrices [16-byte group][row][16 bytes] (LBO 128 B)
-constexpr int CHUNK_B = NT * 128;
+// B operand: the instruction's K chunks, chunk kc of the op at local slot (kc - kc0) mod spm (chunk_slot), each B_NT
+// rows x 128 bytes as no-swizzle K-major core matrices [16-byte group][row][16 bytes] (LBO B_GS)
+constexpr int CHUNK_B = B_NT * 128;
 constexpr int B_CHUNKS = 35;  // an instruction's K chunks at most (schedule.py B_CHUNKS)
 constexpr int XB_BYTES = B_CHUNKS * CHUNK_B;
-// the B operand's NVFP4 block scales: per K chunk two halves of [NT rows][16 bytes], row n's 16 bytes of half h holding
-// k-steps 2h, 2h + 1's 4 block scales at + 0 / + 8 (sfb_pos); a tcgen05.cp of a half's 32 rows (past NT: read by no
-// MMA) lands them at columns 0, 2 / 4, 6 of the stage's SFB columns, B row n at lane n of every quadrant
-constexpr int SFB_HALF = NT * 16, SFB_CHUNK = 2 * SFB_HALF;
+// the B operand's NVFP4 block scales: per K chunk two halves of [B_NT rows][16 bytes], row n's 16 bytes of half h
+// holding k-steps 2h, 2h + 1's 4 block scales at + 0 / + 8 (sfb_pos); a tcgen05.cp of a half's 32 rows (past B_NT: read
+// by no MMA) lands them at columns 0, 2 / 4, 6 of the stage's SFB columns, B row n at lane n of every quadrant
+constexpr int SFB_HALF = B_NT * 16, SFB_CHUNK = 2 * SFB_HALF;
+// (M3: the 32x128b copy replicates rows 0..31 into each lane quadrant; N > 32 needs the block-scale SFB TMEM layout)
+static_assert(B_NT <= 32, "the B scales' tcgen05.cp: 32 rows a half");
 constexpr int SFB_CHUNKS = 20;  // an NVFP4 instruction's K chunks at most
 constexpr int SFB_BYTES = SFB_CHUNKS * SFB_CHUNK + 512 - SFB_HALF;  // + the last copy's reach
 constexpr int STG_BYTES = 40960;  // prologue / core scratch: bulk-copied inputs, the GDN core's state rows, the sampler
@@ -124,28 +129,37 @@ constexpr int SS_ARGS_BYTES = (int)((sizeof(SsArgs) + 15) / 16 * 16);
 static_assert(SS_ARGS_BYTES + sizeof(SsSmem<NPRO>) <= 2 * B_SLOT_BYTES, "the spec sampler's scratch");
 static_assert(SS_ARGS_BYTES + offsetof(SsSmem<NPRO>, x) + LP_VEC_BYTES <= STG_BYTES, "a dry run's scratch");
 constexpr int SMEM_BYTES = NSTAGE * STAGE_BYTES + 2 * B_SLOT_BYTES + STG_BYTES;
+// (M1: the resident B slots hold an instruction's whole B, B_CHUNKS chunks of B_NT rows: past B_NT = 8 they no longer
+// fit next to the ring; streamed B replaces them)
+static_assert(B_NT == 8, "resident B: two B_SLOT_BYTES slots of B_CHUNKS x CHUNK_B");
 // TMEM (every column past the accumulators is written by the MMA issuer's tcgen05.cp only, so a later instruction's
 // copies and parked stages execute after an earlier one's MMAs that read the same columns: no other ordering needed)
-constexpr uint32_t T_COLS = 512;           // TMEM: accumulators in columns 0..15
-// NVFP4 scale slots (stage k of an instruction: slot k % N_SC): SFA (4 k-steps x 4 columns) at +0, SFB (4 x 2) at +16
-constexpr uint32_t T_SC = 32, SC_COLS = 32, N_SC = 2;
-// park slots: FP8 32 columns (A) from column 32 (up to 15); NVFP4 48 (A, then its SFA) from column 96 (up to 8)
-constexpr uint32_t T_PARK_F8 = 32, PARK_F8_COLS = 32, T_PARK_NV = T_SC + N_SC * SC_COLS, PARK_NV_COLS = 48;
+constexpr uint32_t T_COLS = 512;           // TMEM: accumulators in columns 0..2 B_NT - 1 (two segments of B_NT)
+// NVFP4 scale slots (stage k of an instruction: slot k % N_SC): SFA (4 k-steps x 4 columns) at +0, SFB (4 x 2) at +16;
+// from the first 32-column boundary past the accumulators and the extra park slot's 16 weight-scale columns
+constexpr uint32_t T_SC = (2 * B_NT + 16 + 31) / 32 * 32, SC_COLS = 32, N_SC = 2;
+// park slots: FP8 32 columns (A) from the first 32-column boundary past the accumulators (column 32: up to 15); NVFP4
+// 48 (A, then its SFA) past the scale slots (column 96: up to 8)
+constexpr uint32_t T_PARK_F8 = (2 * B_NT + 31) / 32 * 32, PARK_F8_COLS = 32, T_PARK_NV = T_SC + N_SC * SC_COLS,
+                   PARK_NV_COLS = 48;
 // (NVFP4: one more slot in the columns no slot covers: its A at the 32 columns past the 8th slot, its weight
 // scales at the 16 between the accumulators and the scale slots)
 constexpr uint32_t MAX_PARK_F8 = (T_COLS - T_PARK_F8) / PARK_F8_COLS,
                    MAX_PARK_NV = (T_COLS - T_PARK_NV) / PARK_NV_COLS + 1u;
 constexpr uint32_t PARK_NV9 = (T_COLS - T_PARK_NV) / PARK_NV_COLS;  // the extra slot's index
-static_assert(T_PARK_NV + PARK_NV9 * PARK_NV_COLS + 32 <= T_COLS && 2 * NT + 16 <= T_SC, "the extra NVFP4 park slot");
+// (M2: at B_NT = 16 the 9th slot's A no longer fits past the 8th: MAX_PARK_NV 8, schedule.py MAX_PARK_NV)
+static_assert(T_PARK_NV + PARK_NV9 * PARK_NV_COLS + 32 <= T_COLS && 2 * B_NT + 16 <= T_SC, "the extra NVFP4 park slot");
 // (its weight scales' columns as the regular place - PARK9_SF_BACK: no TMEM base held for it in the MMA warp's role)
-constexpr uint32_t PARK9_SF_BACK = T_PARK_NV + PARK_NV9 * PARK_NV_COLS + 32 - 2 * NT;
+constexpr uint32_t PARK9_SF_BACK = T_PARK_NV + PARK_NV9 * PARK_NV_COLS + 32 - 2 * B_NT;
 // the B scales' place of row n's NVFP4 block b (16 values: k-step b / 4, block b % 4) of the chunk at slot c
 __device__ __forceinline__ uint32_t sfb_pos(uint32_t c, uint32_t b, uint32_t n) {
   return c * SFB_CHUNK + ((b >> 3) & 1) * SFB_HALF + n * 16 + ((b >> 2) & 1) * 8 + (b & 3);
 }
-constexpr uint32_t IDESC_NVF4 = (1u << 7) | (1u << 10) | (1u << 17) | (8u << 24);  // e2m1 x e2m1, ue4m3 SF, N=8, M=128
-constexpr uint32_t IDESC_F8 = (1u << 4) | (1u << 17) | (8u << 24);                 // e4m3 x e4m3 -> f32, N=8, M=128
-constexpr uint32_t IDESC_BF16 = (1u << 4) | (1u << 7) | (1u << 10) | (1u << 17) | (8u << 24);  // bf16 x bf16 -> f32
+// the instruction descriptors' N field (bits 17..22): N >> 3
+constexpr uint32_t IDESC_N = (uint32_t)(B_NT >> 3) << 17;
+constexpr uint32_t IDESC_NVF4 = (1u << 7) | (1u << 10) | IDESC_N | (8u << 24);  // e2m1 x e2m1, ue4m3 SF, N=B_NT, M=128
+constexpr uint32_t IDESC_F8 = (1u << 4) | IDESC_N | (8u << 24);                 // e4m3 x e4m3 -> f32, N=B_NT, M=128
+constexpr uint32_t IDESC_BF16 = (1u << 4) | (1u << 7) | (1u << 10) | IDESC_N | (8u << 24);  // bf16 x bf16 -> f32
 constexpr int BAR_PRO = 1, BAR_EPI = 2;  // named barriers
 constexpr int BAR_GDNT = 5;               // OP_GDNT: the coefficient warps (6-7 of the prologue warps)
 // ACC_CNT: 64-bit word per output = (sum of fx) * 2^CNT_BITS + parts added, fx = round(alpha * part * 2^28)
@@ -423,10 +437,11 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
     // the stage index: they stay in uniform registers (no per-stage R2UR; the catch-up after B-ready is the issuer's
     // instructions, not the tensor pipe's)
     const uint32_t a_lo0 = (smem_u32(sm.stages) >> 4) & 0x3FFF, a_hi = (1024 >> 4) | (1u << 14) | (2u << 29);
-    const uint32_t b_lo0 = ((smem_u32(xb) >> 4) & 0x3FFF) | ((128u >> 4) << 16), b_hi = (1024 >> 4) | (1u << 14);
+    // B: LBO B_GS (the K groups), SBO 128 (the 8-row core matrices; B_NT = 8: one, unused)
+    const uint32_t b_lo0 = ((smem_u32(xb) >> 4) & 0x3FFF) | (((uint32_t)B_GS >> 4) << 16), b_hi = (128 >> 4) | (1u << 14);
     const uint32_t s_hi = (128 >> 4) | (1u << 14), sb_lo0 = (smem_u32(sfb) >> 4) & 0x3FFF;
     const uint32_t sa_lo0 = (smem_u32(sm.stages + A_BYTES) >> 4) & 0x3FFF;
-    constexpr uint32_t B_KSTEP = 256 >> 4, SB16 = STAGE_BYTES >> 4;
+    constexpr uint32_t B_KSTEP = (2 * B_GS) >> 4, SB16 = STAGE_BYTES >> 4;  // (a k-step: 32 bytes of K, two groups)
     RingPos r = cc, sg = seg;
     r.advance(np, NSTAGE);  // (the parked stages' ring positions)
     uint32_t l = 0;         // the stage's chunk slot in B (chunk_slot of its K chunk: stage 0 is chunk kc0)
@@ -436,7 +451,7 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
       const uint32_t n = min(nst - k, spm - kc);  // stages of this M-tile segment
       if (sg.n >= 2) mbar_wait(&sm.dempty[sg.slot], sg.phase ^ 1);
       tc_fence_after();
-      const uint32_t t_d = sm.tmem + sg.slot * NT;
+      const uint32_t t_d = sm.tmem + sg.slot * B_NT;
       for (uint32_t i = 0; i < n;) {  // segment stage i = the instruction's stage k + i
         if (KIND != KIND_BF16 && k + i >= pk0 && k + i < pk0 + np) {
           // parked stages pk0..pk0 + np - 1 (no waits): the instruction's first np ring positions, already released
@@ -547,7 +562,7 @@ __device__ __forceinline__ void silu_quant_tile(const OpDesc& d, uint32_t mt, in
   uint8_t* act = reinterpret_cast<uint8_t*>(d.p[0]);
   const uint32_t oo = mt * 64 + o;  // chunk c, byte b of its codes
   const uint32_t c = oo / 256, b = (oo % 256) / 2;
-  uint8_t* codes = act + c * CHUNK_B + (b / 16) * 128 + (b % 16);
+  uint8_t* codes = act + c * CHUNK_B + (b / 16) * B_GS + (b % 16);
   uint8_t* scales = act + (d.n_out / 256) * CHUNK_B + sfb_pos(c, (oo % 256) / 16, 0);
   float x[NH], amax[NH];
 #pragma unroll
@@ -713,12 +728,12 @@ __device__ __forceinline__ void shared_b_reset(const SharedBExt& e, uint32_t mt,
   uint8_t* const bn = reinterpret_cast<uint8_t*>(e.b) + (size_t)npar * e.b_stride;
   if (e.kind == KIND_FP8) {
     if (lane < 2 * NT)
-      *reinterpret_cast<uint4*>(bn + (size_t)mt * CHUNK_B + (2 * q + lane / NT) * 128 + (lane % NT) * 16) =
+      *reinterpret_cast<uint4*>(bn + (size_t)mt * CHUNK_B + (2 * q + lane / NT) * B_GS + (lane % NT) * 16) =
           make_uint4(~0u, ~0u, ~0u, ~0u);
   } else {
     const uint32_t kc = mt >> 1, h = mt & 1u;
     if (lane < NT)
-      *reinterpret_cast<uint4*>(bn + (size_t)kc * CHUNK_B + (4 * h + q) * 128 + lane * 16) =
+      *reinterpret_cast<uint4*>(bn + (size_t)kc * CHUNK_B + (4 * h + q) * B_GS + lane * 16) =
           make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
     if (lane < 2 * NT) {  // (lane: the block 8 h + 2 q + lane / NT's scale of row lane % NT)
       const uint32_t blk = h * 8 + 2 * q + lane / NT;
@@ -896,7 +911,7 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
     __syncwarp();
     if (lane < 2 * (int)T) {
       const uint32_t g = (uint32_t)lane / T, t = (uint32_t)lane % T;
-      *reinterpret_cast<uint4*>(bp + (size_t)mt * CHUNK_B + (2 * q + g) * 128 + t * 16) = lds_u4(wsm + g * 128 + t * 16);
+      *reinterpret_cast<uint4*>(bp + (size_t)mt * CHUNK_B + (2 * q + g) * B_GS + t * 16) = lds_u4(wsm + g * 128 + t * 16);
     }
   } else {
     const float gs = e.gs, rgs = rcp_approx_ftz(gs), r6 = rcp_approx_ftz(6.0f);
@@ -930,7 +945,7 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
     }
     __syncwarp();
     if (lane < (int)T)
-      *reinterpret_cast<uint4*>(bp + (size_t)kc * CHUNK_B + (4 * h + q) * 128 + lane * 16) = lds_u4(wsm + lane * 16);
+      *reinterpret_cast<uint4*>(bp + (size_t)kc * CHUNK_B + (4 * h + q) * B_GS + lane * 16) = lds_u4(wsm + lane * 16);
   }
   if (XN && !e.baw) {  // bf16(v): in_proj_ba's input (in_qkv's layers), its rstd / c_t in the consumer
     uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)par * NT * K + c;
@@ -1001,6 +1016,9 @@ __device__ __forceinline__ void shared_b_tail(const Smem& sm, uint32_t mt, int q
   if (e.kind == KIND_FP8) shared_b_tail_kind<KIND_FP8>(sm, mt, q, lane, epoch, T, ob);
   else shared_b_tail_kind<KIND_NVFP4>(sm, mt, q, lane, epoch, T, ob);
 }
+// (M2: the epilogues read a segment's B_NT accumulator columns as one 8-column sub-block (tc_ld_x8, v[NT], FIN's
+// words, silu_quant_tile, the shared-B tail): B_NT > 8 loops them over sub-blocks, tc_ld_x8(t_d + 8 sb))
+static_assert(B_NT == NT, "the epilogues: one 8-column sub-block a segment");
 // FIN (shared B, ACC_CNT ops without the atomics): a tile's later parts store their partial sums (fp32, alpha applied);
 // its first part, the last segment of its instruction, sums them after its own in one order (deterministic, other bits
 // than the atomics'), then the tile's outputs: bf16 (SharedBExt::outs, or no shared B), the consumer's B (shared B)
@@ -1058,7 +1076,7 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
     mbar_wait(&sm.dfull[seg.slot], seg.phase);
     tc_fence_after();
     float y[NT];
-    tc_ld_x8(sm.tmem + seg.slot * NT, y);
+    tc_ld_x8(sm.tmem + seg.slot * B_NT, y);  // (sub-block 0: B_NT == NT)
     tc_fence_before();
     __syncwarp();
     if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
@@ -1255,7 +1273,7 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
     mbar_wait(&sm.dfull[seg.slot], seg.phase);
     tc_fence_after();
     float v[NT];
-    tc_ld_x8(sm.tmem + seg.slot * NT, v);
+    tc_ld_x8(sm.tmem + seg.slot * B_NT, v);  // (sub-block 0: B_NT == NT)
     tc_fence_before();
     __syncwarp();
     if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
@@ -1358,7 +1376,7 @@ static_assert(RED_BA + NT * 2 * (NPRO / 32) <= RED_FLOATS, "prologue reductions"
 
 // the B address of byte b of token row t in the chunk at slot l
 __device__ __forceinline__ uint8_t* b_addr(uint8_t* xb, uint32_t l, uint32_t b, uint32_t t) {
-  return xb + l * CHUNK_B + (b / 16) * 128 + t * 16 + (b % 16);
+  return xb + l * CHUNK_B + (b / 16) * B_GS + t * 16 + (b % 16);
 }
 // value vi's chunk (the kind's values per 128-byte chunk) and byte offset in it
 template <int KIND>
@@ -1373,18 +1391,18 @@ __device__ __forceinline__ bool has_ff4(uint32_t x) {  // a byte 0xFF in x
   return ((y - 0x01010101u) & ~y & 0x80808080u) != 0u;
 }
 // A validated operand's re-poll (PRO_ACT with act_stride, FP8 codes): the rows < T's 16-byte words still holding a 0xFF
-// byte re-polled from L2; word j is row j % NT of group (j / NT) % 8 of chunk slot j / (8 NT), so a thread's words are
-// of one row (NPRO % NT == 0): no division by the runtime T per word
+// byte re-polled from L2; word j is row j % B_NT of group (j / B_NT) % 8 of chunk slot j / (8 B_NT), so a thread's
+// words are of one row (NPRO % B_NT == 0): no division by the runtime T per word
 __device__ __forceinline__ void repoll_val(uint8_t* xb, const uint8_t* act, const ChunkRange& cr, int pt, uint32_t T) {
-  static_assert(NPRO % NT == 0 && CHUNK_B == 8 * NT * 16, "one row per thread, 8 groups of NT rows a chunk");
-  if ((uint32_t)pt % NT < T) {
+  static_assert(NPRO % B_NT == 0 && CHUNK_B == 8 * B_NT * 16, "one row per thread, 8 groups of B_NT rows a chunk");
+  if ((uint32_t)pt % B_NT < T) {
 #pragma unroll 1
-    for (uint32_t j = pt; j < cr.nck * (8 * NT); j += NPRO) {
+    for (uint32_t j = pt; j < cr.nck * (8 * B_NT); j += NPRO) {
       uint4 v = *reinterpret_cast<const uint4*>(xb + j * 16);
       if (has_ff4(v.x) || has_ff4(v.y) || has_ff4(v.z) || has_ff4(v.w)) {
-        const uint32_t l = j / (8 * NT);
+        const uint32_t l = j / (8 * B_NT);
         const uint32_t* gp = reinterpret_cast<const uint32_t*>(act + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CHUNK_B +
-                                                               (j % (8 * NT)) * 16);
+                                                               (j % (8 * B_NT)) * 16);
         do {
           v = ld_relaxed_v4(gp);
         } while (has_ff4(v.x) || has_ff4(v.y) || has_ff4(v.z) || has_ff4(v.w));
@@ -1398,19 +1416,19 @@ __device__ __forceinline__ bool has_8nib(uint32_t x) {
   return (x & ~((x & 0x77777777u) + 0x77777777u) & 0x88888888u) != 0u;
 }
 // repoll_val for the shared B's NVFP4 operand: the codes' 16-byte words (as FP8's: one row per thread) still holding a
-// 0x8 nibble, then the block scales' words of rows < T (two halves of [NT rows][16 bytes] per chunk; bytes 0-3 and 8-11
-// of a row's 16 are its blocks' scales, sfb_pos) still holding a 0xFF byte, re-polled from L2 until written
+// 0x8 nibble, then the block scales' words of rows < T (two halves of [B_NT rows][16 bytes] per chunk; bytes 0-3 and
+// 8-11 of a row's 16 are its blocks' scales, sfb_pos) still holding a 0xFF byte, re-polled from L2 until written
 __device__ __forceinline__ void repoll_val_nv(uint8_t* xb, uint8_t* sfb, const uint8_t* act, const uint8_t* sc,
                                               const ChunkRange& cr, int pt, uint32_t T) {
-  static_assert(NPRO % NT == 0 && CHUNK_B == 8 * NT * 16 && SFB_CHUNK == 2 * NT * 16, "one row per thread");
-  if ((uint32_t)pt % NT < T) {
+  static_assert(NPRO % B_NT == 0 && CHUNK_B == 8 * B_NT * 16 && SFB_CHUNK == 2 * B_NT * 16, "one row per thread");
+  if ((uint32_t)pt % B_NT < T) {
 #pragma unroll 1
-    for (uint32_t j = pt; j < cr.nck * (8 * NT); j += NPRO) {
+    for (uint32_t j = pt; j < cr.nck * (8 * B_NT); j += NPRO) {
       uint4 v = *reinterpret_cast<const uint4*>(xb + j * 16);
       if (has_8nib(v.x) || has_8nib(v.y) || has_8nib(v.z) || has_8nib(v.w)) {
-        const uint32_t l = j / (8 * NT);
+        const uint32_t l = j / (8 * B_NT);
         const uint32_t* gp = reinterpret_cast<const uint32_t*>(act + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CHUNK_B +
-                                                               (j % (8 * NT)) * 16);
+                                                               (j % (8 * B_NT)) * 16);
         do {
           v = ld_relaxed_v4(gp);
         } while (has_8nib(v.x) || has_8nib(v.y) || has_8nib(v.z) || has_8nib(v.w));
@@ -1418,12 +1436,12 @@ __device__ __forceinline__ void repoll_val_nv(uint8_t* xb, uint8_t* sfb, const u
       }
     }
 #pragma unroll 1
-    for (uint32_t j = pt; j < cr.nck * (2 * NT); j += NPRO) {
+    for (uint32_t j = pt; j < cr.nck * (2 * B_NT); j += NPRO) {
       uint4 v = *reinterpret_cast<const uint4*>(sfb + j * 16);
       if (has_ff4(v.x) || has_ff4(v.z)) {
-        const uint32_t l = j / (2 * NT);
+        const uint32_t l = j / (2 * B_NT);
         const uint32_t* gp = reinterpret_cast<const uint32_t*>(sc + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * SFB_CHUNK +
-                                                               (j % (2 * NT)) * 16);
+                                                               (j % (2 * B_NT)) * 16);
         do {
           v = ld_relaxed_v4(gp);
         } while (has_ff4(v.x) || has_ff4(v.z));
@@ -1472,7 +1490,7 @@ __device__ __forceinline__ bool shared_b_stale(const uint4& v) {
 template <bool NV>
 __device__ __forceinline__ void shared_b_words(uint8_t* dst, const uint8_t* src, const ChunkRange& cr, int pt,
                                                bool is_dry) {
-  constexpr uint32_t WPC = 8 * NT, CB = CHUNK_B;  // words per chunk, chunk bytes
+  constexpr uint32_t WPC = 8 * B_NT, CB = CHUNK_B;  // words per chunk, chunk bytes
   const uint32_t nw = cr.nck * WPC;
 #pragma unroll 1
   for (uint32_t j0 = pt; j0 < nw; j0 += SHARED_B_LOADS * NPRO) {
@@ -1513,11 +1531,11 @@ __device__ __forceinline__ void shared_b_words(uint8_t* dst, const uint8_t* src,
   }
 }
 // an NVFP4 operand's codes and block scales staged as one batch: a thread's code words (j = pt + k NPRO,
-// k < 5: <= 20 chunks of 8 NT words) and scale words (k < 2: 2 NT a chunk) loaded together, the stale ones re-polled in
-// rounds, then stored (shared_b_words<true>'s code words, then the scales' words)
+// k < 5: <= 20 chunks of 8 B_NT words) and scale words (k < 2: 2 B_NT a chunk) loaded together, the stale ones
+// re-polled in rounds, then stored (shared_b_words<true>'s code words, then the scales' words)
 __device__ __forceinline__ void shared_b_words_nv(uint8_t* xb, uint8_t* sfb, const uint8_t* act, const uint8_t* sc,
                                                   const ChunkRange& cr, int pt, bool is_dry) {
-  constexpr uint32_t WC = 8 * NT, WS = 2 * NT;
+  constexpr uint32_t WC = 8 * B_NT, WS = 2 * B_NT;
   constexpr int KC = (SFB_CHUNKS * WC + NPRO - 1) / NPRO, KS = (SFB_CHUNKS * WS + NPRO - 1) / NPRO;
   const uint32_t nwc = cr.nck * WC, nws = cr.nck * WS;
   auto gcode = [&](uint32_t j) {
@@ -1579,8 +1597,8 @@ __device__ __forceinline__ void shared_b_words_nv(uint8_t* xb, uint8_t* sfb, con
 // (is_dry: the dry run's, one row, nothing re-polled: the copy is stale before the dependency, the B slot free then)
 __device__ __noinline__ void stage_pub(const uint8_t* act, uint32_t nv, uint32_t K, uint32_t nck, uint32_t kc0, uint32_t n1,
                                        uint8_t* xb, uint8_t* sfb, int pt, uint32_t T, bool is_dry) {
-  static_assert(NPRO % NT == 0, "one row per thread");
-  if ((uint32_t)pt % NT >= T) return;
+  static_assert(NPRO % B_NT == 0, "one row per thread");
+  if ((uint32_t)pt % B_NT >= T) return;
   const ChunkRange cr{0u, nck, kc0, n1};
   if (nv) {
     if (sfb) {
@@ -1727,7 +1745,7 @@ __device__ __forceinline__ int32_t b_off(uint32_t vi, const ChunkRange& cr, bool
   b_place<KIND>(vi, kc, b);
   const uint32_t l = chunk_slot(kc, cr.kc0, cr.spm);
   if (l >= cr.nck || (sc && (vi & 15) != 0)) return -1;
-  return (int32_t)(sc ? sfb_pos(l, (vi % 256) / 16, 0) : l * CHUNK_B + (b / 16) * 128 + (b % 16));
+  return (int32_t)(sc ? sfb_pos(l, (vi % 256) / 16, 0) : l * CHUNK_B + (b / 16) * B_GS + (b % 16));
 }
 // the bf16 sentinel 0xFFFF in a word: bit 15 / 31 of the result set iff its low / high half holds it, as the zero
 // halves of ~w ((x - 0x00010001) & ~x & 0x80008000 for x = ~w: exact for 16-bit halves); the caller masks with
@@ -1831,7 +1849,7 @@ __device__ __forceinline__ void pro_norm_rows(const Instr& in, const OpDesc& d, 
     if (pb.xb != 0u && (uint32_t)pt < cr.nck * PEER_ROW_WORDS) {
       const uint32_t l = (uint32_t)pt / PEER_ROW_WORDS, k = (uint32_t)pt % PEER_ROW_WORDS;
       const uint32_t kc = cr.kc0 + l < cr.spm ? cr.kc0 + l : cr.kc0 + l - cr.spm, lp = chunk_slot(kc, pb.cr.kc0, pb.cr.spm);
-      const uint32_t o = k < PEER_CODE_WORDS ? k * 128 : SFB_OFF + (k - PEER_CODE_WORDS) * SFB_HALF,
+      const uint32_t o = k < PEER_CODE_WORDS ? k * B_GS : SFB_OFF + (k - PEER_CODE_WORDS) * SFB_HALF,
                      ls = k < PEER_CODE_WORDS ? CHUNK_B : SFB_CHUNK;
       cpo = xbs + l * ls + o, cpp = pb.xb + lp * ls + o;
     }
@@ -1974,7 +1992,7 @@ __device__ __forceinline__ void pro_norm_rows(const Instr& in, const OpDesc& d, 
       if (w < cr.nck * PEER_ROW_WORDS) {  // (the last row only: the loop above copies the others)
         const uint32_t l = w / PEER_ROW_WORDS, k = w % PEER_ROW_WORDS;
         const uint32_t kc = cr.kc0 + l < cr.spm ? cr.kc0 + l : cr.kc0 + l - cr.spm, lp = chunk_slot(kc, pb.cr.kc0, pb.cr.spm);
-        const uint32_t o = k < PEER_CODE_WORDS ? k * 128 : SFB_OFF + (k - PEER_CODE_WORDS) * SFB_HALF,
+        const uint32_t o = k < PEER_CODE_WORDS ? k * B_GS : SFB_OFF + (k - PEER_CODE_WORDS) * SFB_HALF,
                        ls = k < PEER_CODE_WORDS ? CHUNK_B : SFB_CHUNK;
 #pragma unroll 1
         for (uint32_t r = te - 1; r < te; r++)

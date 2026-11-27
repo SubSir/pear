@@ -9,6 +9,9 @@ namespace mk {
 
 constexpr int ATT_HQ = 24, ATT_HKV = 4, ATT_D = 256, ATT_G = ATT_HQ / ATT_HKV;
 constexpr int ATT_NT = 8;                              // tokens per step at most
+// (M2: ATT_ROWS = 6 ATT_NT query rows in one M = 128 tile holds ATT_NT <= 21; the Q staging, the KV write pairs and
+// po / ml per 8-token chunk are written for 8; the combine's o_proj operand has the GEMV's B_NT rows)
+static_assert(ATT_NT == 8 && ATT_NT <= B_NT, "the attention's rows: 8 tokens (QUAD_ROWS, Q staging, po / ml blocks)");
 constexpr int ATT_ROWS = ATT_G * ATT_NT;               // query rows per kv head at most
 constexpr int ATT_KOFF = ATT_HQ * 2 * ATT_D;           // 12288: k in the qkv projection (q|gate per head before it)
 constexpr int ATT_VOFF = ATT_KOFF + ATT_HKV * ATT_D;   // 13312
@@ -880,11 +883,11 @@ __device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qk
   if (pt == 0 && !is_dry_run) att_cnt[AC_PRO_COMBINES] = cn + 1;
   if (has_token && !is_dry_run) {
     // the o_proj's operand, 2 dims per 16-bit store, in its B layout by absolute chunk (megakernel.cu PRO_ACT): value
-    // D of row t at chunk D / 128 ([16-byte group][NT rows][16 bytes])
+    // D of row t at chunk D / 128 ([16-byte group][B_NT rows][16 bytes])
     const float v0 = fminf(fmaxf(bf16_round(O0 / Ls) * sigmoid_triton(g0) * inv_s, -E4M3_MAX), E4M3_MAX);
     const float v1 = fminf(fmaxf(bf16_round(O1 / Ls) * sigmoid_triton(g1) * inv_s, -E4M3_MAX), E4M3_MAX);
     const uint32_t D = qh * ATT_D + dim, b = D % 128;
-    *reinterpret_cast<uint16_t*>(act + (D / 128) * (ATT_NT * 128) + (b / 16) * (ATT_NT * 16) + t * 16 + b % 16) =
+    *reinterpret_cast<uint16_t*>(act + (D / 128) * (B_NT * 128) + (b / 16) * B_GS + t * 16 + b % 16) =
         (uint16_t)f32x2_to_e4m3x2(v0, v1);
   }
   named_sync(ATT_BAR_PRO, NPRO_T);

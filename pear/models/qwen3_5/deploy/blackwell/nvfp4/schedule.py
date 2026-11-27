@@ -39,9 +39,11 @@ TILE_ROWS = 128  # weight rows per M tile (MMA M); a paired tile holds 64 gate a
 STG_BYTES = 40960  # the kernel's prologue staging buffer (bytes)
 K_NORM = 5120  # the hidden size: the RMSNorm prologues' length (megakernel.cu K_NORM)
 NVFP4_BLOCK = 16  # values per NVFP4 scale
-NT = 8  # token rows of every activation (the MMA's N; megakernel.cu NT): the step's T <= NT tokens, then unused rows
-CHUNK_B = NT * STAGE_BYTES  # one 128-byte K chunk of the B operand (all rows)
-SFB_CHUNK = 2 * NT * 16  # bytes of NVFP4 B scales per K chunk (megakernel.cu sfb_pos)
+B_NT = 8  # the GEMV width: B rows, the MMAs' N (common.cuh B_NT)
+NT = 8  # token rows of every activation (megakernel.cu NT): the step's T <= NT tokens, then unused rows
+assert NT <= B_NT and B_NT % 8 == 0
+CHUNK_B = B_NT * STAGE_BYTES  # one 128-byte K chunk of the B operand (all B_NT rows)
+SFB_CHUNK = 2 * B_NT * 16  # bytes of NVFP4 B scales per K chunk (megakernel.cu sfb_pos)
 B_CHUNKS, SFB_CHUNKS = 35, 20  # an instruction's K chunks at most: its B buffer (megakernel.cu), NVFP4 scales
 MAX_PARTS = 256  # parts per M tile an ACC_CNT word counts (megakernel.cu CNT_BITS)
 GDN_V_HEADS = 48  # the Gated DeltaNet's value heads
@@ -83,7 +85,11 @@ AUX_ZNEXT = 1 << 23
 # bits 24..31 (mark_dep_early): an RMSNorm consumer of a validated op starts this many counts per token row short of its
 # dependency's target (mark_shared_b: a shared-B consumer, its producer's finisher instructions)
 AUX_DEP_EARLY_SHIFT = 24
-MAX_PARK, MAX_PARK_NV = 15, 9  # TMEM park slots of an FP8 / NVFP4 instruction at most (megakernel.cu MAX_PARK_F8 / _NV)
+# TMEM park slots of an FP8 / NVFP4 instruction at most (megakernel.cu MAX_PARK_F8 / _NV): 512 columns, the two
+# accumulators' 2 B_NT, the scale slots, FP8 slots of 32 columns, NVFP4 of 48 and the extra one
+_T_PARK_F8 = (2 * B_NT + 31) // 32 * 32
+_T_PARK_NV = (2 * B_NT + 16 + 31) // 32 * 32 + 2 * 32
+MAX_PARK, MAX_PARK_NV = (512 - _T_PARK_F8) // 32, (512 - _T_PARK_NV) // 48 + 1
 
 
 class Op(IntEnum):

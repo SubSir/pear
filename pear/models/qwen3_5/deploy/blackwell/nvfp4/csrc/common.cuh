@@ -9,6 +9,13 @@
 
 namespace mk {
 
+// The GEMV width: B's rows, the MMAs' N (schedule.py B_NT). B is K-major no-swizzle core matrices [16-byte K group]
+// [B_NT rows][16 bytes]: its K groups B_GS bytes apart (the descriptor's LBO), its 8-row core matrices 128 bytes apart
+// (SBO). The per-token code (epilogue, prologue, activations: megakernel.cu NT) stays at 8-row sub-blocks.
+constexpr int B_NT = 8;
+constexpr int B_GS = B_NT * 16;
+static_assert(B_NT % 8 == 0 && B_NT <= 256, "the MMAs' N: 8-row core matrices, the descriptor's 6-bit N >> 3");
+
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 // stores to a 32-bit shared::cta address (a base held in a register: through a generic pointer ptxas may rebuild the
 // window's base, S2R SR_CgaCtaId and its chain, at every store)

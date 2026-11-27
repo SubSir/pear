@@ -111,7 +111,7 @@ struct GdnTDesc {        // an OpDesc's 256 bytes (schedule.py GDNT)
   uint32_t qw_t;         // `qw`'s stride (words / floats) between the tokens of a channel (0: 1, the tokens contiguous)
   // GT_GNORM:
   uint64_t zw;           // in_proj_z's tagged words [NT][zrs] {bf16, token16} (0: layer 0, z from the qkvz sums at qw)
-  uint64_t act;          // out_proj's FP8 operand: K chunk (head) h's GT_MAXT rows at act + h * GT_CHUNK_B (B layout)
+  uint64_t act;          // out_proj's FP8 operand: K chunk (head) h's B_NT rows at act + h * GT_CHUNK_B (B layout)
   uint64_t nw;           // the gated norm's weight bf16 [V]
   uint64_t ssx;          // the heads' partial sums of squares {fp32, token32} [HV][3][GT_MAXT]
   float eps, inv_s;      // the gated norm's epsilon; 1 / out_proj's FP8 input scale
@@ -122,7 +122,9 @@ struct GdnTDesc {        // an OpDesc's 256 bytes (schedule.py GDNT)
   uint32_t pad[12];
 };
 static_assert(sizeof(GdnTDesc) == 256, "GdnTDesc layout");
-constexpr uint32_t GT_CHUNK_B = GT_MAXT * 128;  // one K chunk of a GEMV's B operand: GT_MAXT rows x 128 bytes
+constexpr uint32_t GT_CHUNK_B = B_NT * 128;  // one K chunk of a GEMV's B operand: B_NT rows x 128 bytes
+// (M2: the core's T <= 8: the record, the smem V / VV / RS slots, GtMisc's M / N, the register arrays, the replay)
+static_assert(GT_MAXT == 8 && GT_MAXT <= B_NT, "the GDN core's tokens: 8 (T > 8: loop 8-token chunks carrying H)");
 
 
 // smem (the prologue's 40 KB staging buffer): first H, the state rows [44][128] fp32 (bulk-copied; after the replay
@@ -1031,7 +1033,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       const float wn = ms->go_wn[rowc], eps = ms->go_eps, inv_s = ms->go_inv_s;
       uint8_t* act = reinterpret_cast<uint8_t*>(ms->go_act) + (size_t)it.hv * GT_CHUNK_B;
       const uint32_t act_stride = ms->go_act_stride;
-      uint8_t* ac = act + (epoch & 1) * act_stride + (b >> 4) * 128 + (b & 15);
+      uint8_t* ac = act + (epoch & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
       // the codes of the T tokens computed without a branch (four per word), then stored one byte per row: no row-pair
       // shuffle, whose convergence check per token kept the tokens' chains apart
       uint32_t cw[GT_MAXT / 4];
@@ -1058,7 +1060,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           if (t < T) ac[t * 16] = (uint8_t)(cw[t >> 2] >> (8 * (t & 3)));
       }
       if (act_stride && has_row && !(row & 1)) {  // the next launch's copy back to 0xFF (every row: its T is unknown)
-        uint8_t* nx = act + ((epoch + 1) & 1) * act_stride + (b >> 4) * 128 + (b & 15);
+        uint8_t* nx = act + ((epoch + 1) & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
 #pragma unroll
         for (int t = 0; t < GT_MAXT; t++) *reinterpret_cast<uint16_t*>(nx + t * 16) = SENTINEL_PAIR;
       }
