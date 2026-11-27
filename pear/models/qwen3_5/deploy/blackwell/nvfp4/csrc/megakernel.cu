@@ -2799,7 +2799,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         static_assert(ATT_ROWS * ATT_QSLOT <= B_REGION + ATT_RT_OFF && ATT_XS * ATT_SLOT <= B_REGION + ATT_RT_OFF &&
                       (NSTAGE * STAGE_BYTES) % 1024 == 0 && B_REGION % 1024 == 0,
                       "the query rows' slots, the extension stages (SW128-aligned)");
-        static_assert(ATT_XM_OFF + ATT_XM_FLOATS * 4 <= STG_BYTES && (uint32_t)(2 * B_SLOT_BYTES) >= ATT_XB_BYTES &&
+        static_assert(ATT_XM_OFF + ATT_XM_FLOATS * 4 <= STG_BYTES && (uint32_t)B_REGION >= ATT_XB_BYTES &&
                           (uint32_t)STG_BYTES >= ATT_STG_BYTES,
                       "attention scratch (attention.cuh: the B buffers' region and the staging buffer it assumes)");
         attn_split<NSTAGE, NPRO>(in, g, reinterpret_cast<const float*>(acc_copy(sd, epoch)), sd.alpha, a.counters,
