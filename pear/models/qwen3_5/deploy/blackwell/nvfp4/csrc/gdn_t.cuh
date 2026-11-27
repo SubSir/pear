@@ -153,7 +153,8 @@ constexpr int GT_RS_ROWS = 48;      // rows of RS: the rows' MMAs' three 16-row 
 // block's conv overwrites while slower warps still replay (every warp is past the replay at the barrier after the conv)
 constexpr uint32_t GT_RP_OFF = GT_RS_OFF, GT_RPV_OFF = GT_RP_OFF + GT_MAXT * GT_K * 2;
 constexpr uint32_t GT_STG_BYTES = 40960;  // the prologue's staging buffer
-constexpr uint32_t GT_BA_BYTES = 2 * B_NT * 4;  // GT_BA_SMEM's sums: fp32 [2][B_NT] (b, then a of the rows)
+constexpr int GT_BA_T = B_NT;  // GT_BA_SMEM's sums: fp32 [2][GT_BA_T] (b, then a of the rows; megakernel.cu writes)
+constexpr uint32_t GT_BA_BYTES = 2 * GT_BA_T * 4;
 constexpr int GT_SSX_T = B_NT;  // GdnTDesc::ssx's tokens per (head, item)
 constexpr uint32_t GT_BA_OFF = GT_STG_BYTES - GT_BA_BYTES;
 static_assert(GT_RS_OFF + GT_RS_ROWS * GT_RS * 4 <= GT_BA_OFF, "smem");
@@ -547,7 +548,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   } else if (MODE == 0 && (REP || g.ba_mode == GT_BA_SMEM) && pt >= GT_GATE_PT0 && pt < GT_GATE_PT0 + T) {
     const float* sums = reinterpret_cast<const float*>(stg + GT_BA_OFF);
     ms->bb[pt - GT_GATE_PT0] = bf16_round(sums[pt - GT_GATE_PT0]);  // in_proj_ba's bf16 output
-    ms->aa[pt - GT_GATE_PT0] = bf16_round(sums[B_NT + pt - GT_GATE_PT0]);
+    ms->aa[pt - GT_GATE_PT0] = bf16_round(sums[GT_BA_T + pt - GT_GATE_PT0]);
   }
   {  // a gate per thread: the replayed tokens' (threads 0..c-1), this block's (GT_GATE_PT0 + t; GT_BA_OP: below)
     const bool is_replay_gate = pt < c,
