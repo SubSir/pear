@@ -87,11 +87,10 @@ def main():
     shapes = linear_shapes(a.model)
     for k, c in sorted(shapes.items()):
         print("shape", k, "x", c)
-    buf = torch.empty(4 << 30, dtype=torch.uint8, device="cuda")
-    buf2 = torch.empty_like(buf)
-    bw = 2 * buf.numel() / (bench(lambda: buf2.copy_(buf), iters=5) * 1e-6)  # bytes/s (read + write)
-    del buf, buf2
-    print(f"copy bandwidth {bw / 1e12:.2f} TB/s")
+    buf = torch.ones(1 << 30, dtype=torch.float32, device="cuda")  # 4 GB, read-only stream (what weights are)
+    bw = buf.numel() * 4 / (bench(lambda: buf.sum(), iters=5) * 1e-6)  # bytes/s
+    del buf
+    print(f"read bandwidth {bw / 1e12:.2f} TB/s")
     for M in a.tokens:
         total_us, total_bytes, per = 0.0, 0, {}
         for (m, n, k, fmt), cnt in shapes.items():
