@@ -12,11 +12,14 @@ launch is timed with CUDA events (the steady state: from the third).
 """
 
 import argparse
+import sys
+from pathlib import Path
 import time
 import types
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pear.models.qwen3_5.deploy.blackwell.nvfp4 import step as S
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
 
@@ -118,6 +121,7 @@ def main():
     ap.add_argument("--compare")
     ap.add_argument("--T", type=int, default=8)
     ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--tree", action="store_true", help="tree steps of gdn_tree_e2e.TREES[T][0] (its path committed)")
     a = ap.parse_args()
 
     t0 = time.time()
@@ -133,8 +137,36 @@ def main():
         0, VOCAB, (a.T,), dtype=torch.int32, device=dev, generator=torch.Generator(device=dev).manual_seed(1)
     )
     committed = torch.ones(1, dtype=torch.int32, device=dev)  # (the previous block's committed tokens: 1)
+    extra = {}
+    if a.tree:  # the header words of a tree step (SR_TREE, SR_TREE_PTR, GS_PATH_PTR), set on the header run gets
+        import gdn_tree_e2e as E
+
+        parent, path = E.TREES[a.T][0]
+        tree = E.tree_buf(parent, dev)
+        path_t = torch.tensor(path + [0] * (16 - len(path)), dtype=torch.int32, device=dev)
+        committed.fill_(len(path))
+        ops = torch.ops.pear_deploy_blackwell_nvfp4
+        run_op = ops.run
+
+        def run(*args):
+            words = args[10].numpy()
+            for w, v in extra.items():
+                words[w] = v
+            return run_op(*args)
+
+        ops.run = run
+        i32 = lambda x: x - (1 << 32) if x >= 1 << 31 else x  # noqa: E731
+
+        def set64(w, v):
+            extra[w], extra[w + 1] = i32(v & 0xFFFFFFFF), i32(v >> 32)
 
     def launch(k):
+        if a.tree:
+            extra.clear()
+            extra[S.SR_TREE] = a.T
+            set64(S.SR_TREE_PTR, tree.data_ptr())
+            if k:
+                set64(S.SR_GDNT + S.GS_PATH_PTR, path_t.data_ptr())
         e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         e0.record()
         step.launch(
@@ -165,7 +197,7 @@ def main():
     finite = all(bool(torch.isfinite(lg.float()).all()) for lg in logits)
     steady = sorted(times[2:])
     print(
-        f"load {t1 - t0:.0f} s, build {t2 - t1:.0f} s, run {t3 - t2:.0f} s; T = {a.T}: step median "
+        f"pid {__import__('os').getpid()} load {t1 - t0:.0f} s, build {t2 - t1:.0f} s, run {t3 - t2:.0f} s; T = {a.T}: step median "
         f"{steady[len(steady) // 2]:.1f} us (min {steady[0]:.1f}), logits finite: {finite}"
     )
     if a.save:
