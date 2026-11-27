@@ -1610,10 +1610,11 @@ __device__ __noinline__ void stage_pub(const uint8_t* act, uint32_t nv, uint32_t
   if (nv) shared_b_words_nv(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
   else shared_b_words<false>(act, cr, pt, is_dry, h);
 }
-// the head's stages of an instruction (prologue, MMA issuer and B issuer agree): a validated PRO_ACT operand's first
-// chunks (stage k < H: chunk slot k)
+// the head's stages of an instruction (prologue, MMA issuer and B issuer agree): a validated PRO_ACT operand's or a
+// shared-B twin's first chunks (stage k < H: chunk slot k; the twin's: by its AUX_TWIN pair's prologue)
 __device__ __forceinline__ uint32_t head_stages(const Instr& in, const OpDesc& d) {
-  return in.r0 < in.r1 && d.pro == PRO_ACT && d.act_stride ? min(NB_HEAD, chunk_range(in, d).nck) : 0u;
+  return in.r0 < in.r1 && (d.pro == PRO_ACT || d.pro == PRO_COPY_B) && d.act_stride ? min(NB_HEAD, chunk_range(in, d).nck)
+                                                                                    : 0u;
 }
 // the validation of instruction in's chunks of the operand d publishes (in: d's own, or its twin's: no head), its
 // head stored into its head buffer (h)
@@ -2915,7 +2916,11 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
           if (pt == 0) stg_count = ii - i0 + 1;  // (the pacing: nothing staged by the prologue)
           if (is_val) {
             stage_pub(in, d, pt, epoch, T, false, head);  // (b / a after this instruction's B-ready: pro_ba_pub below)
-            if (has_twin) stage_pub(a.instrs[ii + 1], d, pt, epoch, T);
+            if (has_twin) {  // (AUX_TWIN: the twin's head into the other parity's buffer, its xempty waited above)
+              const Instr nx = a.instrs[ii + 1];
+              const uint32_t nh = (nx.aux & AUX_TWIN) ? head_stages(nx, a.descs[nx.desc]) : 0u;
+              stage_pub(nx, d, pt, epoch, T, false, BHead{sm.xb + BH_OFF + (xg.slot ^ 1) * NB_HEAD * BR_SLOT, nh});
+            }
           }
         } else if (is_val) {  // the dry run: the validation's code (one copy) into the icache
           stage_pub(in, d, pt, epoch, 1u, true);
