@@ -36,12 +36,14 @@ constexpr int NPRO = (NW - W_PRO0) * 32;  // prologue threads
 // the epilogue warpgroup takes the budget's remainder in a setmaxnreg region of its own: below REG_EPI its instruction
 // loop, FIN's poll buffer and the consumers' epilogue code spill to local memory (its NT accumulator columns need 96)
 // (N = 16: 136, past the launch's 128 by setmaxnreg.inc, from the prologue's 168 -> 160: the 16-row epilogues spill less)
-constexpr int REG_LAUNCH = 128, REG_LO = 56, REG_EPI = 136, REG_HI = 160;
+// (then 152 / 152: at 136 the epilogue sits at its limit, and an edit anywhere in mk_main can tip its 16-row code into
+// spills, ~+80 us at T = 16; with 16 more registers the step time no longer depends on the build's luck)
+constexpr int REG_LAUNCH = 128, REG_LO = 56, REG_EPI = 152, REG_HI = 152;
 static_assert(4 * 32 * REG_LO + 4 * 32 * REG_EPI + NPRO * REG_HI <= NTHREADS * REG_LAUNCH, "register budget");
 // the draft's phase after the step (DREG_*): the prologue warps give registers back (setmaxnreg.dec), then the
 // epilogue's finishers take DREG_EPI from the pool (setmaxnreg.inc waits for it); warpgroup 1 keeps REG_LO (an .inc
 // there hangs the launch: its idle warps reach it at the start); the step keeps a split of its own
-constexpr int DREG_EPI = 136, DREG_HI = 160;
+constexpr int DREG_EPI = 152, DREG_HI = 152;
 static_assert(4 * 32 * REG_LO + 4 * 32 * DREG_EPI + NPRO * DREG_HI <= NTHREADS * REG_LAUNCH, "the draft's budget");
 static_assert(DREG_HI <= REG_HI && DREG_EPI >= REG_EPI && NPRO * (REG_HI - DREG_HI) >= 4 * 32 * (DREG_EPI - REG_EPI),
               "the transition: the prologue warps' release covers the epilogue's increase");
