@@ -1,0 +1,188 @@
+"""Offline accept length of DFlash2 draft trees vs verify budget, exact for target-only tree verify.
+
+Target-only verify samples the target's token at each tree node and goes on iff it is a child there, so matching the
+draft tree against one trajectory sampled from the target gives the exact accept distribution (greedy at T=0). Per
+committed position s the draft proposes a block (anchor ids[s] + 7 masks), the selector lattice (top-16 per depth,
+pairwise transitions) is searched best-first by path probability, and for each budget B (B-1 draft nodes + the root)
+the accept is the deepest node of the true continuation among the first B-1 nodes popped. Walks per budget then give
+the mean tokens per verify step.
+
+Needs the DFlash2 reference (dflash/model.py) on PYTHONPATH.
+
+  python tree/offline_tree_accept.py --target <bf16 ckpt> --draft <DFlash2 ckpt> --n 8 --max-new 1024 \
+      --budgets 8 16 32 64 128 --temperature 1.0 --top-p 0.95 --out acc.json
+"""
+
+import argparse
+import heapq
+import json
+import math
+
+import torch
+from dflash.model import (
+    DFlash2DraftModel,
+    _output_head,
+    _raw_input_embeddings,
+    _draft_value,
+    dflash_generate,
+    extract_context_feature,
+)
+from transformers import AutoConfig, AutoModelForImageTextToText, AutoTokenizer
+
+PROMPTS = [
+    "A robot arm must stack three blocks (red on green on blue) that start scattered on a table. Think through the "
+    "sequence of grasps and placements step by step, then give the plan as a numbered list.",
+    "Write a Python function that computes inverse kinematics for a 2-link planar arm with link lengths l1, l2, "
+    "returning both elbow-up and elbow-down solutions. Explain the math first.",
+    "The gripper is at (12.0, -3.5, 20.0) cm and the target mug handle is at (18.2, 4.1, 9.7) cm. Plan a collision-free "
+    "approach in at most four moves, reasoning about clearance above the table at z=0.",
+    "Solve: a box slides down a 30 degree incline with friction coefficient 0.2 from rest over 3 m. Find its speed at "
+    "the bottom, showing every step.",
+    "Explain how a PID controller for a robot joint should be tuned, and what goes wrong with too much integral gain.",
+    "A camera sees a drawer handle 40 px left of image center at 0.6 m depth with a 60 degree horizontal FOV over 640 "
+    "px. Compute the lateral offset in cm, then describe how to open the drawer.",
+    "List the steps to fold a towel with two robot arms, and for each step say which arm moves and why.",
+    "Prove that the sum of the first n odd numbers is n^2, then give an intuition a robot planner could use.",
+]
+
+
+@torch.no_grad()
+def lattice(draft, target, feats, ids, s, temperature):
+    """The selector lattice at committed position s: depth-0 log-probs [K] from the anchor, transitions [D-1, K, K]
+    (row j: from candidate j of the previous depth), and the candidates [D, K]."""
+    D = draft.block_size - 1
+    block = torch.full((1, D + 1), draft.mask_token_id, dtype=torch.long, device=ids.device)
+    block[0, 0] = ids[s]
+    noise = _raw_input_embeddings(target, block, float(_draft_value(draft.config, "input_embedding_scale", 1.0)))
+    pos = torch.arange(s + D + 1, device=ids.device)[None]
+    h = draft(target_hidden=feats[None, :s], noise_embedding=noise, position_ids=pos)[0, 1:]  # [D, H]
+    logits = draft.compute_logits(h, _output_head(target)).float()
+    sel = draft.candidate_selector
+    unary, cand = torch.topk(logits, sel.top_k, dim=-1, sorted=False)  # [D, K]
+    hp = sel.hidden_projection(h).float()  # [D, R]
+    succ = sel.successor_codebook(cand).float()  # [D, K, R]
+    pred_anchor = sel.predecessor_codebook(ids[s]).float()  # [R]
+    s0 = unary[0] + succ[0] @ (pred_anchor * hp[0])
+    pred = sel.predecessor_codebook(cand[:-1]).float()  # [D-1, K, R]
+    trans = unary[1:, None, :] + torch.einsum("djr,dkr->djk", pred * hp[1:, None, :], succ[1:])
+    t = max(temperature, 1e-6) if temperature > 0 else 1.0
+    lp0 = torch.log_softmax(s0 / t, -1)
+    lpt = torch.log_softmax(trans / t, -1)
+    return lp0.cpu(), lpt.cpu(), cand.cpu()
+
+
+def pop_index_of_true_path(lp0, lpt, cand, truth, max_nodes, greedy_chain=False):
+    """Best-first over the lattice (children of a node never beat it, so the first n pops are the top-n prefix-closed
+    tree). Returns, for each depth of the true continuation, the pop index of its node (inf once it falls out)."""
+    D, K = cand.shape
+    lp0, lpt, cand = lp0.tolist(), lpt.tolist(), cand.tolist()
+    true_k = [cand[d].index(truth[d]) if truth[d] in cand[d] else -1 for d in range(D)]
+    out = [math.inf] * D
+    if greedy_chain:  # the selector's argmax path, one node per depth
+        j = max(range(K), key=lambda k: lp0[k])
+        for d in range(D):
+            if d > 0:
+                j = max(range(K), key=lambda k: lpt[d - 1][jprev][k])
+            if j != true_k[d]:
+                break
+            out[d] = d
+            jprev = j
+        return out
+    heap = [(-lp0[k], 0, k, k == true_k[0]) for k in range(K)]  # (-logp, depth, cand idx, on the true path)
+    heapq.heapify(heap)
+    for n in range(max_nodes):
+        if not heap:
+            break
+        neg, d, k, on_true = heapq.heappop(heap)
+        if on_true:
+            out[d] = n
+        if d + 1 < D:
+            row = lpt[d][k]
+            for c in range(K):
+                heapq.heappush(heap, (neg - row[c], d + 1, c, on_true and c == true_k[d + 1]))
+    return out
+
+
+def walk(accept_at, start, end):
+    """Tokens per verify step following the accept table from start to end."""
+    s, steps, toks = start, 0, 0
+    while s < end:
+        a = accept_at.get(s)
+        if a is None:
+            break
+        steps += 1
+        toks += a + 1
+        s += a + 1
+    return toks / max(steps, 1), steps
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--draft", required=True)
+    ap.add_argument("--n", type=int, default=8)
+    ap.add_argument("--max-new", type=int, default=1024)
+    ap.add_argument("--budgets", type=int, nargs="+", default=[8, 16, 32, 64, 128])
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    torch.manual_seed(a.seed)
+    dev = "cuda"
+    target = AutoModelForImageTextToText.from_pretrained(a.target, dtype=torch.bfloat16, device_map=dev).eval()
+    draft = DFlash2DraftModel.from_pretrained(a.draft, config=AutoConfig.from_pretrained(a.draft),
+                                              dtype=torch.bfloat16).to(dev).eval()
+    tok = AutoTokenizer.from_pretrained(a.target)
+    stop = [tok.eos_token_id] if tok.eos_token_id is not None else None
+    maxb = max(a.budgets)
+    per_b = {b: [] for b in a.budgets}
+    per_b["chain_greedy8"] = []
+    real_chain = []
+    for i in range(a.n):
+        text = tok.apply_chat_template([{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}], tokenize=False,
+                                       add_generation_prompt=True)
+        inp = tok(text, return_tensors="pt").input_ids.to(dev)
+        n_in = inp.shape[1]
+        res = dflash_generate(draft, target, inp, a.max_new, stop, temperature=a.temperature, top_p=a.top_p,
+                              return_stats=True)
+        ids = res.output_ids[0]
+        real_chain.append(sum(res.acceptance_lengths) / len(res.acceptance_lengths))
+        out = target(ids[None, :-1], output_hidden_states=True)  # hidden of tokens 0..L-2
+        feats = extract_context_feature(out.hidden_states, draft.target_layer_ids)[0]
+        del out
+        L = ids.shape[0]
+        D = draft.block_size - 1
+        tables = {b: {} for b in per_b}
+        for s in range(n_in, L - 1):
+            lp0, lpt, cand = lattice(draft, target, feats, ids, s, a.temperature)
+            truth = ids[s + 1 : s + 1 + D].tolist()
+            truth += [-1] * (D - len(truth))
+            pops = pop_index_of_true_path(lp0, lpt, cand, truth, maxb - 1)
+            for b in a.budgets:
+                m = 0
+                while m < D and pops[m] < b - 1:
+                    m += 1
+                tables[b][s] = m
+            g = pop_index_of_true_path(lp0, lpt, cand, truth, 0, greedy_chain=True)
+            m = 0
+            while m < D and g[m] < math.inf:
+                m += 1
+            tables["chain_greedy8"][s] = m
+        row = {}
+        for b in per_b:
+            tps, steps = walk(tables[b], n_in, L - 1)
+            per_b[b].append((tps, steps))
+            row[str(b)] = round(tps, 3)
+        print(json.dumps({"prompt": i, "gen_tokens": L - n_in, "real_chain_accept": round(real_chain[-1], 3),
+                          "tokens_per_step": row}), flush=True)
+    summary = {str(b): round(sum(t * s for t, s in v) / max(sum(s for _, s in v), 1), 3) for b, v in per_b.items()}
+    summary["real_chain_reference"] = round(sum(real_chain) / len(real_chain), 3)
+    print("SUMMARY", json.dumps({"temperature": a.temperature, "top_p": a.top_p, "tokens_per_step": summary}),
+          flush=True)
+    if a.out:
+        json.dump({"args": vars(a), "summary": summary}, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()
