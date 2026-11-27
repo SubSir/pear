@@ -674,6 +674,10 @@ class DecodeStep:
         self.sampler_ctr = schedule.add_spec_sample(
             lm_ctr=lm_head_ctr, logits=self.logits[: max(TREE_FRAME, TREE_N)], ring=self.ss_ring, rec=record_ptr
         )
+        # a tree step's accepted path into its committed KV rows (OP_KVC, after the sampler; chain steps: nothing)
+        schedule.add_kv_compact(
+            sampler_ctr=self.sampler_ctr, path=self.ss_ring["path"], num_sampled=self.ss_ring["num_sampled"]
+        )
         schedule.keep += [self.record, self.logits]
 
         return schedule

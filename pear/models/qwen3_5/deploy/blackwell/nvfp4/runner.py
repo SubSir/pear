@@ -453,6 +453,10 @@ class DecodeLaunch:
         # the last proposal (the kernel's) built; else a chain step on the drafts
         is_tree = bool(TREE_N) and is_booked and ProposalLaunch.has_tree
         is_tree = is_tree and ProposalLaunch.eligible_in_step(runner, input_batch)
+        # a tree step writes no mamba block-boundary state: a chain step when a block's last token may be committed (the
+        # host's pos an upper bound of the device's by up to TREE_FRAME - 1: block ends in [pos - 7, pos + 8))
+        block, lo = cls.step.block_size, pos - (TREE_FRAME - 1)
+        is_tree = is_tree and block - lo % block > 2 * TREE_FRAME - 1
         spec_inputs = None  # without the spec sampler, vLLM's sampler or rejection sampler runs on the launch's logits
         if cls.spec_sampler.is_applicable(runner, input_batch, logits, is_tree):
             spec_inputs = cls.spec_sampler.inputs(runner, input_batch)
