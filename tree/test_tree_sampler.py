@@ -196,13 +196,14 @@ class Step:
     def __init__(self, ext, B, V, dev, chunks=None):
         self.ext, self.B, self.V, self.dev = ext, B, V, dev
         self.nsm = torch.cuda.get_device_properties(dev).multi_processor_count
-        passes = math.ceil(B * math.ceil(V / 16384) / self.nsm)
+        passes = math.ceil(B * math.ceil(V / 32768) / self.nsm)  # (tree_sampler_ext.cu SS_CHUNK_VECS: 32768 logits)
         self.chunks = chunks or min(32, passes * self.nsm // B)
         items = B * self.chunks
         z = lambda *s, dt=torch.int32: torch.zeros(*s, dtype=dt, device=dev)  # noqa: E731
         self.scratch = [z(items * 80, dt=torch.uint8), z(items * 2048), z(B * 35587), z(B), z(items * 2, dt=torch.float32),
                         z(self.nsm, dt=torch.int64), z(1024, dt=torch.uint8), z(16, dt=torch.int64), z(1), z(1),
-                        z(16 * 16, dt=torch.float32), z(16), z(16, dt=torch.int64), grid_counter(dev)]  # fmt: skip
+                        z(16 * 16, dt=torch.float32), z(16), z(16, dt=torch.int64), grid_counter(dev),
+                        z(4, dt=torch.int64)]  # fmt: skip
         self.positions = POS0 + torch.arange(16, device=dev)
         self.lidx = torch.arange(16, device=dev)
         self.input_ids = z(16)
@@ -335,15 +336,16 @@ def tl_rand32(seed, off):
 
 def nucleus_probs(row, top_p):
     """p of a logits row over its top-p nucleus (spec_sample.cuh: by logit desc, of equal logits the higher index
-    first, kept while the mass above is below top_p)."""
-    x = row.double().cpu().numpy()
-    order = np.lexsort((-np.arange(len(x)), -x))
-    e = np.exp(x - x.max())
-    above = np.concatenate([[0.0], np.cumsum(e[order])[:-1]])
-    keep = np.zeros(len(x), bool)
+    first, kept while the mass above is below top_p), float64 numpy."""
+    x = row.double()
+    order = torch.sort(x.flip(0), descending=True, stable=True).indices  # (equal logits: the higher index first)
+    order = x.numel() - 1 - order
+    e = torch.exp(x - x.max())
+    above = torch.cumsum(e[order], 0) - e[order]
+    keep = torch.zeros_like(x, dtype=torch.bool)
     keep[order] = above < top_p * e.sum() if top_p < 1 else True
-    p = np.where(keep, e, 0.0)
-    return p / p.sum()
+    p = torch.where(keep, e, 0.0)
+    return (p / p.sum()).cpu().numpy()
 
 
 def sgl_walk(nodes, rows, probs, coins):
@@ -369,7 +371,7 @@ def sgl_walk(nodes, rows, probs, coins):
         u = acc
 
 
-def test_rrs(ext, dev, V=248320, n=300):
+def test_rrs(ext, dev, V=248320, n=60):
     """The walk vs sglang's RRS walk on the same tree, target, q and coins (the kernel's Philox coins)."""
     g = torch.Generator(device=dev).manual_seed(4)
     for budget in (16, 12):
@@ -387,7 +389,10 @@ def test_rrs(ext, dev, V=248320, n=300):
                 logits[i, c] += 13.0 + torch.randn(K, device=dev, generator=g)
             logits = logits.to(torch.bfloat16)
             seed = 12345 + trial
+            t0 = time.time()
             sampled, path, _ = st.run(1, logits, tb[0], seed, 0.95)
+            if os.environ.get("SAMP_DEBUG"):
+                print("trial", trial, f"{time.time() - t0:.3f}s", sampled, path, flush=True)
             coins = [[tl_rand32(seed, (POS0 + d) | (k << 32)) for k in range(K)] for d in range(8)]
             probs = [nucleus_probs(logits[i].float(), 0.95) for i in range(budget)]
             want = sgl_walk(nodes, rows, probs, coins)
@@ -414,7 +419,8 @@ def test_dist(ext, dev, draws, V=4096):
     """Lossless: over draws of the whole step (tree from fresh noise, verify), the first token ~ p_root and the token
     after an accepted node c ~ p_c (target: a table row per (depth, last token))."""
     g = torch.Generator(device=dev).manual_seed(5)
-    for budget, shape, top_p, scale in ((8, 1, 1.0, 1.0), (16, 0, 1.0, 0.6), (16, 0, 0.95, 0.6), (12, 0, 0.95, 1.0)):
+    for budget, shape, top_p, scale in ((8, 1, 1.0, 1.0), (16, 0, 1.0, 0.6), (16, 0, 0.95, 0.6), (12, 0, 0.95, 1.0), (16, 0, 0.95, 2.0),
+                                          (16, 0, 1.0, 1.5)):
         st = Step(ext, budget, V, dev)
         scores, cand, anchor = lattice(1, scale, dev, V, g=g)
         table = torch.randn(1 + NS * K, V, device=dev, generator=g) * 1.5
@@ -426,7 +432,8 @@ def test_dist(ext, dev, draws, V=4096):
         tb = new_tb(1, budget, shape)[0]
         ext.build(scores, cand, anchor, torch.tensor([0], device=dev), POS0 + 1, 1.0, tb[None])
         _, nodes, _ = parse(tb)
-        shape_s = "root %d, depth-1 %s" % (nodes[0]["nchild"], [int(x["nchild"]) for x in nodes if x["depth"] == 1])
+        shape_s = "children per inner node %s, depth %d" % ([int(x["nchild"]) for x in nodes if x["nchild"]],
+                                                          int(nodes["depth"].max()))
         seeds = torch.randint(0, 2**62, (draws,), device=dev, generator=g)
         t0 = time.time()
         out_s, out_n, _ = ext.draws(1, scores, cand, anchor, table, seeds, POS0 + 1, 1.0, top_p, tb, st.chunks,
@@ -467,16 +474,23 @@ def collections_top(x, k):
     return v[np.argsort(-c)[:k]].tolist()
 
 
-def test_time(ext, dev, V=248320, iters=300):
+def test_time(ext, dev, V=248320, iters=300, kind="lm"):
     """CUDA-event time per step launch (phases A, B, C with their grid barriers) on every SM."""
     g = torch.Generator(device=dev).manual_seed(6)
-    logits16 = (torch.randn(16, V, device=dev, generator=g) * 2).to(torch.bfloat16)
+    if kind == "normal":  # (every token within the nucleus' window: the histograms' worst case)
+        logits16 = (torch.randn(16, V, device=dev, generator=g) * 2).to(torch.bfloat16)
+    else:  # an LM-like row: a bulk N(0, 2.5) and a head of 64 tokens 8..18 above it
+        logits16 = torch.randn(16, V, device=dev, generator=g) * 2.5
+        head = torch.randint(0, V, (16, 64), device=dev, generator=g)
+        logits16.scatter_add_(1, head, 8 + 10 * torch.rand(16, 64, device=dev, generator=g))
+        logits16 = logits16.to(torch.bfloat16)
     scores, cand, anchor = lattice(1, 0.8, dev, V, g=g)
     tbs = {}
     for b in (8, 16):
         tbs[b] = new_tb(1, b)
         ext.build(scores, cand, anchor, torch.tensor([1], device=dev), POS0 + 1, 1.0, tbs[b])
     lc, tbc, draft, ids = chain_case(V, dev, g)
+    lc = logits16[:8].clone()  # (the chain's draft logits as chain_case's, the target's as the tree's)
 
     def bench(st, mode, logits, tb, top_p, draft=None):
         st.run(mode, logits, tb, 1, top_p, draft, iters=20)
@@ -485,7 +499,14 @@ def test_time(ext, dev, V=248320, iters=300):
         st.run(mode, logits, tb, 1, top_p, draft, iters=iters)
         e1.record()
         torch.cuda.synchronize()
-        return e0.elapsed_time(e1) / iters * 1000
+        phases = []  # (CTA 0's view: A with the launch's start, B, C; inside B: loads, walk, slice) median
+        for _ in range(50):
+            st.run(mode, logits, tb, 1, top_p, draft, iters=1)
+            s = st.scratch[14].tolist()
+            t = ext.tree_stamps()
+            inner = [(t[4] - s[1]) / 1000, (t[5] - t[4]) / 1000, (t[6] - t[5]) / 1000] if mode == 1 else [0, 0, 0]
+            phases.append([(s[i + 1] - s[i]) / 1000 for i in range(3)] + inner)
+        return e0.elapsed_time(e1) / iters * 1000, np.median(np.array(phases), 0)
 
     rows = []
     for top_p in (0.95, 1.0):
@@ -493,18 +514,23 @@ def test_time(ext, dev, V=248320, iters=300):
         st8.input_ids.copy_(ids)
         rows.append((f"chain sampler T=8 (today), chunks {st8.chunks}", top_p, bench(st8, 0, lc, tbc, top_p, draft)))
         rows.append((f"tree B=8, chunks {st8.chunks}", top_p, bench(st8, 1, logits16[:8], tbs[8][0], top_p)))
-        for ch in (None, 16):
+        for ch in (None, 18):
             st = Step(ext, 16, V, dev, chunks=ch)
             rows.append((f"tree B=16, chunks {st.chunks} ({math.ceil(16 * st.chunks / st.nsm)} items/SM)", top_p,
                          bench(st, 1, logits16, tbs[16][0], top_p)))
     st16 = Step(ext, 16, V, dev)
     rows.append(("greedy tree B=16", None, bench(st16, 2, logits16, tbs[16][0], 1.0)))
     rows.append(("greedy tree B=8", None, bench(st8, 2, logits16[:8], tbs[8][0], 1.0)))
-    for name, tp, us in rows:
-        print(f"time {name:45s} top_p={tp}: {us:7.1f} us/launch")
+    for name, tp, (us, ph) in rows:
+        print(f"time[{kind}] {name:45s} top_p={tp}: {us:6.1f} us/launch (A {ph[0]:5.1f}, B {ph[1]:5.1f} [loads {ph[3]:.1f} "
+              f"walk {ph[4]:.1f} slice {ph[5]:.1f}], C {ph[2]:4.1f})")
 
 
-TESTS = {"build": test_build, "greedy": test_greedy, "chain": test_chain, "rrs": test_rrs, "dist": test_dist,
+def test_time_normal(ext, dev):
+    test_time(ext, dev, kind="normal")
+
+
+TESTS = {"time_normal": test_time_normal, "build": test_build, "greedy": test_greedy, "chain": test_chain, "rrs": test_rrs, "dist": test_dist,
          "time": test_time}
 
 

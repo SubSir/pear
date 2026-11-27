@@ -17,6 +17,10 @@
 #include "spec_sample.cuh"
 #include "tree_build.cuh"
 
+#ifndef TREE_STAMP
+#define TREE_STAMP(i)  // (a bench's timestamps inside the phases)
+#endif
+
 namespace mk {
 
 using tree::TB_K;
@@ -37,10 +41,15 @@ struct TreeSmem {
   float q[TB_MAX_NODES][TB_K];
   int32_t cand[TB_MAX_NODES][TB_K];
   float coin[TB_MAX_DEPTH + 1][TB_K];  // the accept test's uniform of rank k at depth d
-  float R[TB_K];                       // the last node's residual at its candidates
   float nm;                            // and its scale of every other token's p
   int u, na, has_cand;
   int32_t path[TB_MAX_NODES];
+  SsRow rows[TB_MAX_NODES];  // the rows' nucleus (A's)
+  int64_t pos0;              // the root's position
+  uint64_t key[TB_MAX_DEPTH + 1];  // the bonus' Gumbel key at each depth (the chain's at the row's position)
+  int ncs;                         // the last node's candidates in this CTA's slice: their tokens, log residuals
+  int32_t cs_tok[TB_K];
+  float cs_lr[TB_K];
 };
 template <int NTH>
 __device__ __forceinline__ TreeSmem& tree_smem(SsSmem<NTH>& sh) {
@@ -55,46 +64,75 @@ __device__ __forceinline__ float tree_sum16(float v) {  // (lanes >= 16: zeros)
 // the root's position (node u's: + its depth)
 __device__ __forceinline__ int64_t tree_pos0(const SsArgs& a) { return a.positions[a.logits_indices[0]]; }
 
-// A: ss_phase_a's item (a.draft null: the rows' nucleus, no test); the row's last chunk then p at its node's candidates
+// The walk's inputs that A does not write (the tree, its coins) into the group's TreeSmem, after the SM's last A item:
+// B (on the same SM, the same scratch) then waits only for p at the candidates and the rows' nucleus
 template <int NTH>
-__device__ void tree_phase_a(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, const TreeArgs& ta, int item,
-                             bool is_dry_run) {
-  ss_phase_a(g, sh, a, item, is_dry_run);
-  const int r = item / a.chunks;
-  if (is_dry_run || r >= a.T) return;
-  g.sync();  // (sh.is_last_chunk; rows[r] by thread 0; every thread past the chunk's wait on sh.bar)
-  // (the SM's next item initializes sh.bar again: B = 16 runs two items an SM)
-  if (g.tid == 0) asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(smem_u32(&sh.bar)) : "memory");
-  if (!sh.is_last_chunk || g.tid >= TB_K) return;
-  const SsRow o = ss_load_row(&a.rows[r]);
-  const int32_t t = __ldcg(&ta.tb->child[r].cand[g.tid]);
-  const float x = ss_target(a, r, t);
-  const uint64_t k = ((uint64_t)ss_order(__float_as_uint(x) >> 16) << 32) | (uint32_t)t;
-  const bool is_kept = k >= (((uint64_t)o.key << 32) | o.idx);
-  ta.pc[r * TB_K + g.tid] = is_kept ? exp_tri(x - o.tlse) : 0.f;
-}
-
-// The walk (every thread loads, warp 0 walks; the result in sh's TreeSmem, every thread after the barrier)
-template <int NTH>
-__device__ void tree_walk(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, const TreeArgs& ta) {
-  static_assert(NTH >= TB_MAX_NODES * TB_K, "a thread per (node, candidate)");
+__device__ void tree_prep(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, const TreeArgs& ta) {
   TreeSmem& ts = tree_smem(sh);
   const int tid = g.tid, B = a.T;
-  if (tid < B * TB_K) {
-    const int n = tid / TB_K, i = tid % TB_K;
-    ts.pc[n][i] = __ldcg(&ta.pc[tid]);
+  g.sync();  // (sh.x free)
+  for (int k = tid; k < B * TB_K; k += NTH) {
+    const int n = k / TB_K, i = k % TB_K;
     ts.q[n][i] = __ldcg(&ta.tb->child[n].q[i]);
     ts.cand[n][i] = __ldcg(&ta.tb->child[n].cand[i]);
   }
-  if (tid < B) ts.nodes[tid] = ta.tb->node[tid];
+  for (int n = tid; n < B; n += NTH) ts.nodes[n] = ta.tb->node[n];
+  const int64_t pos0 = tree_pos0(a);
+  const uint64_t seed = (uint64_t)*a.seed;
   if (tid < (TB_MAX_DEPTH + 1) * TB_K) {
-    const uint64_t pos = (uint64_t)(tree_pos0(a) + tid / TB_K);
-    ts.coin[tid / TB_K][tid % TB_K] = tl_rand32((uint64_t)*a.seed, pos | ((uint64_t)(tid % TB_K) << 32));
+    const uint64_t pos = (uint64_t)(pos0 + tid / TB_K);
+    ts.coin[tid / TB_K][tid % TB_K] = tl_rand32(seed, pos | ((uint64_t)(tid % TB_K) << 32));
   }
+  if (tid >= NTH - (TB_MAX_DEPTH + 1))  // (threads past the coins')
+    ts.key[NTH - 1 - tid] = (uint64_t)philox_randint(seed, (uint64_t)(pos0 + NTH - 1 - tid)) | SS_NOISE_KEY_HI;
+  if (tid == 0) ts.pos0 = pos0;
+}
+
+// A: item `item` of n_items (the SM's items item, item + G, ..: a.T * a.chunks of them hold a chunk): ss_phase_a's
+// (a.draft null: the rows' nucleus, no test) on chunk item / T of row item % T (every row completes in the last round:
+// one nucleus on the critical path), the row's last chunk then p at its node's candidates; the SM's last item then
+// tree_prep
+template <int NTH>
+__device__ void tree_phase_a(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, const TreeArgs& ta, int item,
+                             int n_items, int G, bool is_dry_run) {
+  const int li = item < a.T * a.chunks ? (item % a.T) * a.chunks + item / a.T : item;
+  ss_phase_a(g, sh, a, li, is_dry_run);
+  if (is_dry_run) return;
+  const int r = li / a.chunks;
+  if (r < a.T) {
+    g.sync();  // (sh.is_last_chunk; rows[r] by thread 0; every thread past the chunk's wait on sh.bar)
+    // (the SM's next item initializes sh.bar again: B = 16 runs two items an SM)
+    if (g.tid == 0) asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(smem_u32(&sh.bar)) : "memory");
+    if (sh.is_last_chunk && g.tid < TB_K) {
+      const SsRow o = ss_load_row(&a.rows[r]);
+      const int32_t t = __ldcg(&ta.tb->child[r].cand[g.tid]);
+      const float x = ss_target(a, r, t);
+      const uint64_t k = ((uint64_t)ss_order(__float_as_uint(x) >> 16) << 32) | (uint32_t)t;
+      const bool is_kept = k >= (((uint64_t)o.key << 32) | o.idx);
+      ta.pc[r * TB_K + g.tid] = is_kept ? exp_tri(x - o.tlse) : 0.f;
+    }
+  }
+  if (item + G >= n_items) tree_prep(g, sh, a, ta);
+}
+
+// The walk (every thread loads A's outputs, warp 0 walks from them and tree_prep's; the result in sh's TreeSmem,
+// every thread after the barrier)
+template <int NTH>
+__device__ void tree_walk(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, const TreeArgs& ta, int e0, int e1) {
+  TreeSmem& ts = tree_smem(sh);
+  const int tid = g.tid, B = a.T;
+  for (int k = tid; k < B * TB_K; k += NTH) ts.pc[k / TB_K][k % TB_K] = __ldcg(&ta.pc[k]);
+  for (int n = tid; n < B; n += NTH) ts.rows[n] = ss_load_row(&a.rows[n]);
   g.sync();
-  if (tid < 32) {
+  TREE_STAMP(4);
+  if (tid < 32) {  // (lane i < 16: candidate i of the node; lanes 16..: zeros)
     const int lane = tid, i = lane & (TB_K - 1);
     const bool lo = lane < TB_K;
+    auto sum16 = [](float v) {  // (lanes 0..15's sum, the same bits in every lane: the warp's tests stay uniform)
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL_MASK, v, o);
+      return v;
+    };
     int u = 0, na = 0;
     float R = 0.f, nm = 1.f;
     bool has_cand = false;
@@ -104,26 +142,38 @@ __device__ void tree_walk(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a,
       const TreeNode nd = ts.nodes[u];
       R = lo ? ts.pc[u][i] : 0.f, nm = 1.f, has_cand = nd.nchild != 0;
       if (!has_cand) break;  // (the residual: p)
-      const float mnc = fmaxf(1.f - tree_sum16(R), 0.f), qv = lo ? ts.q[u][i] : 0.f;
+      float sum_r = sum16(R);
+      const float mnc = fmaxf(1.f - sum_r, 0.f), qv = lo ? ts.q[u][i] : 0.f;
       float qused = 0.f;
       int acc = -1;
 #pragma unroll 1
       for (int k = 0; k < nd.nchild; k++) {
-        const float s = fmaxf(tree_sum16(R) + nm * mnc, 1e-20f);
-        const float qi = lo && i >= k ? qv / fmaxf(1.f - qused, 1e-20f) : 0.f;  // (the draws left)
-        const float xq = __shfl_sync(FULL_MASK, qi, k), xp = __shfl_sync(FULL_MASK, R, k) / s;
+        // child k (draw k) against the residual R / s and the draws left q / (1 - q of the earlier draws)
+        const float inv_s = __frcp_rn(fmaxf(sum_r + nm * mnc, 1e-20f));
+        const float inv_rem = __frcp_rn(fmaxf(1.f - qused, 1e-20f)), qk = ts.q[u][k];
+        const float xq = qk * inv_rem, xp = __shfl_sync(FULL_MASK, R, k) * inv_s;
         if (xq > 0.f && ts.coin[nd.depth][k] * xq < xp) {
           acc = nd.first_child + k;
           break;
         }
-        R = fmaxf(R / s - qi, 0.f), nm = nm / s, qused += __shfl_sync(FULL_MASK, qv, k);
+        R = fmaxf(R * inv_s - (lo && i >= k ? qv * inv_rem : 0.f), 0.f), nm *= inv_s, qused += qk;
+        sum_r = sum16(R);
       }
       if (acc < 0) break;
       na++, u = acc;
       if (lane == 0) ts.path[na] = acc;
     }
-    if (lo) ts.R[i] = R;
-    if (lane == 0) ts.nm = nm, ts.u = u, ts.na = na, ts.has_cand = has_cand;
+    // the last node's candidates in this slice (has_cand: their residual, every other token p * nm)
+    if (lane == 0) ts.u = u, ts.na = na, ts.nm = nm, ts.has_cand = has_cand, ts.ncs = 0;
+    __syncwarp();
+    const int32_t t = ts.cand[u][i];
+    const bool in_slice = lo && has_cand && t >= e0 && t < e1;
+    const uint32_t m = __ballot_sync(FULL_MASK, in_slice);
+    if (in_slice) {
+      const int slot = __popc(m & ((1u << lane) - 1u));
+      ts.cs_tok[slot] = t, ts.cs_lr[slot] = R > 0.f ? log_tri(R) : -INFINITY;
+    }
+    if (lane == 0) ts.ncs = __popc(m);
   }
   g.sync();
 }
@@ -135,16 +185,16 @@ template <int NTH>
 __device__ void tree_phase_b(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, const TreeArgs& ta, int sl, int G,
                              bool is_dry_run) {
   constexpr int SL = SS_SLICE_ELEMS / NTH;
-  tree_walk(g, sh, a, ta);
+  const int e0 = (int)((int64_t)a.V * sl / G), e1 = (int)((int64_t)a.V * (sl + 1) / G);
+  tree_walk(g, sh, a, ta, e0, e1);
+  TREE_STAMP(5);
   const TreeSmem& ts = tree_smem(sh);
-  const int u = ts.u, na = ts.na, B = a.T;
-  const SsRow o = ss_load_row(&a.rows[u]);
-  const uint64_t key =
-      (uint64_t)philox_randint((uint64_t)*a.seed, (uint64_t)(tree_pos0(a) + ts.nodes[u].depth)) | SS_NOISE_KEY_HI;
+  const int u = ts.u, na = ts.na, B = a.T, ncs = ts.ncs;
+  const SsRow o = ts.rows[u];
+  const uint64_t key = ts.key[ts.nodes[u].depth];
   const uint64_t thr = ((uint64_t)o.key << 32) | o.idx;
   // (a leaf's residual is p: its logits as the chain's direct draw)
   const float shift = ts.has_cand ? log_tri(ts.nm) - o.tlse : 0.f;
-  const int e0 = (int)((int64_t)a.V * sl / G), e1 = (int)((int64_t)a.V * (sl + 1) / G);
   float x[SL];  // (loaded at once, then a rolled loop, as the chain's)
 #pragma unroll
   for (int j = 0; j < SL; j++) x[j] = ss_target(a, u, min(e0 + g.tid + j * NTH, e1 - 1));
@@ -157,13 +207,13 @@ __device__ void tree_phase_b(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs&
     for (int q = 0; q + 1 < SL; q++) x[q] = x[q + 1];
     const uint32_t kept_mask = ss_ge64(((uint64_t)ss_order(__float_as_uint(xt) >> 16) << 32) | (uint32_t)t, thr);
     float rl = lp_pick(kept_mask, xt + shift, -INFINITY);
-    if (ts.has_cand)
-#pragma unroll
-      for (int c = 0; c < TB_K; c++)
-        if (ts.cand[u][c] == t) rl = ts.R[c] > 0.f ? log_tri(ts.R[c]) : -INFINITY;
+#pragma unroll 1
+    for (int c = 0; c < ncs; c++)
+      if (ts.cs_tok[c] == t) rl = ts.cs_lr[c];
     const unsigned long long k = lp_key(fmaxf(rl + ss_gumbel(key, t), -INFINITY), (uint32_t)t) & lp_wide(lp_lt(t, e1));
     best_key = k > best_key ? k : best_key;
   }
+  TREE_STAMP(6);
   best_key = ss_cta_max(g, sh, best_key);
   if (is_dry_run) return;
   if (g.tid == 0) a.amax[sl] = best_key;

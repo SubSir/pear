@@ -14,6 +14,7 @@
 #include "gdn_t.cuh"
 #include "attention.cuh"
 #include "../../common/csrc/logprobs.cuh"
+#define SS_CHUNK_VECS (B_NT >= 16 ? 2 * LP_CHUNK_VECS : LP_CHUNK_VECS)  // (the B buffers: schedule.py SS_CHUNK_ELEMS)
 #include "../../common/csrc/spec_sample.cuh"
 #include "../../common/csrc/tree_sample.cuh"
 // the draft's proposal as instructions of this launch, after the verify step's on every CTA (draft/csrc: the draft's
@@ -2292,7 +2293,7 @@ __device__ __noinline__ void ss_phase(const SsDesc& sd, uint32_t T, uint8_t* bas
       if (ph == 0) tree_phase_ga(gp, ssh, sa, ta, (int)item, (int)sd.slices);
       else if (ph == 1 && item == 0) tree_phase_gw(gp, sa, ta);
     } else if (ph == 0) {
-      tree_phase_a(gp, ssh, sa, ta, (int)item, false);
+      tree_phase_a(gp, ssh, sa, ta, (int)item, (int)sd.a_items, (int)sd.slices, false);
     } else if (ph == 1) {
       tree_phase_b(gp, ssh, sa, ta, (int)item, (int)sd.slices, false);
     } else {

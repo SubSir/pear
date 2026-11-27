@@ -123,7 +123,12 @@ constexpr int SS_BIN_TOP = 0xFFFF - SS_ORDER_POS + 2, SS_ROW_BINS = 2 * SS_BIN_T
 constexpr int SS_MICRO_CAP = 32;
 constexpr int SS_BATCH = 8;  // 16-byte loads a thread has in flight in a sweep over a row
 constexpr int SS_RUN = 4;    // a thread's bins per round of the crossing's scan (their exps at once)
-static_assert(LP_CHUNK_VECS * SS_VEC < 1 << 16, "a chunk's counts in 16 bits");
+// a target row's chunk in shared memory at most (the includer's scratch: the NVFP4 megakernel's B buffers hold 64 KB of
+// it at B_NT = 16, a B = 16 tree's rows in one item an SM)
+#ifndef SS_CHUNK_VECS
+#define SS_CHUNK_VECS LP_CHUNK_VECS
+#endif
+static_assert(SS_CHUNK_VECS * SS_VEC < 1 << 16, "a chunk's counts in 16 bits");
 
 // a == b, a >= b (64-bit) as all-ones / zero masks (set.*)
 __device__ __forceinline__ uint32_t ss_eq(uint32_t a, uint32_t b) {
@@ -235,7 +240,7 @@ struct SsSmem {
   unsigned long long em[SS_MICRO_EXP];   // row: the masses of its micro logits of a sign by exponent
   uint32_t mc[SS_MANT];                  // row: the counts of an exponent's micro logits by mantissa
   alignas(16) uint32_t hist[SS_HIST_WORDS];  // A: the chunk's counts by bin below its max's (16-byte copies)
-  uint4 x[LP_CHUNK_VECS];                // A: the chunk; row: its counts by bin (uint32)
+  uint4 x[SS_CHUNK_VECS];                // A: the chunk; row: its counts by bin (uint32)
 };
 
 // a row's (max, sum of exp) over its chunks' (m, s) (lane c: chunk c's; dead lanes (-inf, 0)) by an xor butterfly:
