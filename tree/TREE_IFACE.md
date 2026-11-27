@@ -145,6 +145,8 @@ holds candidate `cidx` of step `d - 1`; its children come from step d's 16 candi
   was the kernel's (so TreeBuf matches the anchor). Otherwise a chain step (SR_TREE = 0, T = F, drafts from
   `draft_tokens`): e.g. the first step after prefill (vLLM's propose).
 - Tree step: `n_tok = SR_TREE = N`, vLLM frame T = F for InputBatch / outputs / PREV.
+- Mamba block ends: a tree step writes no block-boundary state, so the runner runs a chain step when a block's last
+  token may be committed this step (a block end in `[pos - 7, pos + 8)`, pos the host's upper bound of P).
 - KV slots: vLLM allocates `nc + F + lookahead` with DFlash's lookahead `num_speculative_tokens + 1 = F`, i.e.
   `nc + 16` slots: N <= 16 fits without a scheduler patch.
 - Schedule: each owner adds its ops in its own function in SC (`add_kv_compact` D, sampler changes C, GDN B); INT wires
