@@ -1,18 +1,21 @@
 // Full-attention core of a step of T <= ATT_NT tokens (Qwen3.5: 24 query heads, 4 KV heads of 256) on vLLM's paged
 // bf16 KV cache, as megakernel instructions: OP_ATTN, a split-KV flash attention on the tensor cores, and
-// OP_ATTN_COMBINE, the splits' merge into the o_proj's FP8 operand.
+// OP_ATTN_COMBINE, the splits' merge into the o_proj's FP8 operand; and OP_KVC, a draft tree's accepted path moved to
+// its committed rows. A tree step (SR_TREE, tree/TREE_IFACE.md): row t is tree node t, at position P + depth[t], its
+// k, v in cache row P + t; it attends to the keys before P and to the rows of its ancestors (and itself).
 #pragma once
 #include "common.cuh"
 #include "../../common/csrc/step.cuh"
+#include "../../common/csrc/tree.cuh"
 
 namespace mk {
 
 constexpr int ATT_HQ = 24, ATT_HKV = 4, ATT_D = 256, ATT_G = ATT_HQ / ATT_HKV;
 constexpr int ATT_NT = 8;                              // tokens per step at most
-// (M2: ATT_ROWS = 6 ATT_NT query rows in one M = 128 tile holds ATT_NT <= 21; the Q staging, the KV write pairs and
-// po / ml per 8-token chunk are written for 8; the combine's o_proj operand has the GEMV's B_NT rows)
-static_assert(ATT_NT == 8 && ATT_NT <= B_NT, "the attention's rows: 8 tokens (QUAD_ROWS, Q staging, po / ml blocks)");
 constexpr int ATT_ROWS = ATT_G * ATT_NT;               // query rows per kv head at most
+// (one M = 128 tile of query rows; the tree's ancestor bits in 32; the combine's o_proj operand has the GEMV's B_NT rows,
+// its token loop 8 warps' multiples)
+static_assert(ATT_NT % 8 == 0 && ATT_ROWS <= 128 && ATT_NT <= 32 && ATT_NT <= B_NT, "the attention's rows");
 constexpr int ATT_KOFF = ATT_HQ * 2 * ATT_D;           // 12288: k in the qkv projection (q|gate per head before it)
 constexpr int ATT_VOFF = ATT_KOFF + ATT_HKV * ATT_D;   // 13312
 constexpr int ATT_QKV = ATT_VOFF + ATT_HKV * ATT_D;    // 14336: the projection's outputs per token
@@ -31,11 +34,18 @@ constexpr float ATT_RESCALE = 8.0f;                    // O is rescaled once a r
 constexpr int ATT_MAX_SPLITS = 40;                     // splits per kv head at most (schedule.py; the combine's blocks)
 constexpr int ATT_BAR_PRO = 1;                         // the prologue warps' named barrier (megakernel.cu BAR_PRO)
 // the query rows' fp32 sums, copied by cp.async (one round trip) into slots of ATT_QSLOT bytes, normed in place; the
-// slots end at the rope rows (stg + ATT_RT_OFF): in the staging buffer at T <= 4, into the B buffers' region at T = 8
+// slots end at the rope rows (stg + ATT_RT_OFF): in the staging buffer at T <= 4, into the B buffers' region past it
 constexpr uint32_t ATT_QSLOT = 1024 + 16;              // (padded: conflict-free row reads by the TMEM copy)
 
-// the item's smem scratch (stg offsets): rope rows [NT][64] fp32, the norm weights, the softmax exchange
-constexpr uint32_t ATT_RT_OFF = 27648, ATT_NW_OFF = 29696, ATT_XM_OFF = 30720;
+// the smem the attention's scratch assumes (megakernel.cu): the B buffers' region xb of ATT_XB_BYTES, followed by the
+// staging buffer stg of ATT_STG_BYTES
+constexpr uint32_t ATT_XB_BYTES = 71680, ATT_STG_BYTES = 40960;
+// the item's smem scratch (stg offsets): rope rows [NT][64] fp32, the norm weights, the softmax exchange; the rope rows
+// at 27648, or past the query rows' slots when they fill the B buffers' region (ATT_NT = 16: from xb on)
+constexpr uint32_t ATT_RT_OFF = 4 * (((uint32_t)ATT_ROWS + 3) / 4) * ATT_QSLOT > ATT_XB_BYTES + 27648
+                                    ? (4 * (((uint32_t)ATT_ROWS + 3) / 4) * ATT_QSLOT - ATT_XB_BYTES + 511) / 512 * 512
+                                    : 27648;
+constexpr uint32_t ATT_NW_OFF = ATT_RT_OFF + ATT_NT * 64 * 4, ATT_XM_OFF = ATT_NW_OFF + 1024;
 // the softmax exchange at ATT_XM_OFF (floats): the page maxima [2 page parities][4 quadrants][2 halves][32 lanes], then
 // the rows' l halves [4 quadrants][32 lanes] at ATT_XM_L
 constexpr uint32_t ATT_XM_L = 2 * 4 * 2 * 32, ATT_XM_FLOATS = ATT_XM_L + 4 * 32;
@@ -64,7 +74,10 @@ struct AttnDesc {  // an OpDesc's 256 bytes for OP_ATTN / OP_ATTN_COMBINE (sched
   uint64_t trace;       // (unused: null)
   uint64_t ml;          // the splits' m, l (fp32) [query head][split][NT][2]
   uint32_t kb_shift;    // log2 of the cache's kernel block tokens: 6 (64-token blocks) or 5 (32: two per page)
-  uint32_t pad[33];
+  uint32_t pad0;
+  uint64_t path;         // OP_KVC: the spec sampler's ring of accepted paths, int32 [ring slots][TREE_MAX]
+  uint64_t num_sampled;  // OP_KVC: its int32 [ring slots] (the path's nodes: num_sampled)
+  uint32_t pad[28];
 };
 static_assert(sizeof(AttnDesc) == 256, "AttnDesc layout");
 
@@ -137,6 +150,14 @@ __device__ __forceinline__ AttnStep attn_step(const int32_t* rec) {
   a.L = a.P + a.T;
   return a;
 }
+// a tree step's node t (SR_TREE != 0; TreeBuf from the previous launch's draft phase): its depth (RoPE: P + depth) and
+// its ancestor-or-self bits (key P + j visible iff bit j); chain mode: depth t, the causal bits
+__device__ __forceinline__ const TreeNode* attn_tree(const int32_t* rec) {
+  return rec_i32(rec, SR_TREE) ? reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR))->node : nullptr;
+}
+__device__ __forceinline__ int attn_depth(const TreeNode* tr, int t) { return tr ? (int)tr[t].depth : t; }
+__device__ __forceinline__ uint32_t attn_anc(const TreeNode* tr, int t) { return tr ? (uint32_t)tr[t].mask : (2u << t) - 1u; }
+
 // the item's pages [pg0, pg1)
 __device__ __forceinline__ void attn_range(const AttnDesc& g, const int32_t* rec, uint32_t s, uint32_t& pg0, uint32_t& pg1) {
   const uint32_t L = (uint32_t)attn_step(rec).L;
@@ -275,16 +296,18 @@ __device__ __forceinline__ float exp2_approx(float x) {
 }
 
 // The inputs of qk_norm_rope that do not depend on the step's projections, staged in smem before the dependency wait:
-// per token t the bf16 cos / sin of the 32 rotary indices at their sections' positions (token 0's + t) as floats,
+// per token t the bf16 cos / sin of the 32 rotary indices at their sections' positions (token 0's + its depth: t in
+// chain mode) as floats,
 // rt[t][c 32 | s 32], and the q_norm, k_norm weights nw (bf16 [2][256]).
 template <int NPRO_T>
 __device__ __forceinline__ void qk_rope_stage(const AttnDesc& g, const int32_t* rec, int T, int pt, float* rt, uint4* nw) {
   const __nv_bfloat16* cs = reinterpret_cast<const __nv_bfloat16*>(g.cos_sin);
   const int32_t p0 = rec_pos(rec), host_p0 = rec_i32(rec, SR_POS);  // (M-RoPE's host delta on the device position)
+  const TreeNode* tr = attn_tree(rec);
   for (int i = pt; i < T * 32; i += NPRO_T) {
     const int t = i >> 5, k = i & 31;
     const int sec = (k % 3 == 1 && k < 3 * (int)g.sec1) ? 1 : (k % 3 == 2 && k < 3 * (int)g.sec2) ? 2 : 0;
-    const size_t pos = (size_t)(p0 + (rec_i32(rec, SR_MPOS + sec) - host_p0) + t);
+    const size_t pos = (size_t)(p0 + (rec_i32(rec, SR_MPOS + sec) - host_p0) + attn_depth(tr, t));
     rt[t * 64 + k] = __bfloat162float(cs[pos * 64 + k]);
     rt[t * 64 + 32 + k] = __bfloat162float(cs[pos * 64 + 32 + k]);
   }
@@ -465,13 +488,15 @@ __device__ void attn_mma(const Instr& in, const AttnDesc& g, uint8_t* stages, ui
   __syncwarp();
 }
 
-// the causal mask of a half page's 32 scores (key tok0 + c visible to the row while c <= vis): the others -inf, so that
-// one select-free softmax serves every page (stale rows past L: masked too, before any use)
-__device__ __forceinline__ void attn_mask(uint32_t (&sv)[32], int32_t vis) {
+// the mask of a half page's 32 scores, keys tok0 + c: visible to the row are the keys before P and P + j for each bit j
+// of its ancestor-or-self bits anc (chain mode: j <= its token, the causal mask); the others -inf, so that one
+// select-free softmax serves every page (stale rows past L: masked too, before any use). off = P - tok0, in (-64, 32)
+__device__ __forceinline__ void attn_mask(uint32_t (&sv)[32], int32_t off, uint32_t anc) {
   constexpr uint32_t NEG_INF_BITS = 0xff800000u;  // -inf as fp32 bits
+  const uint32_t vis = (uint32_t)(off >= 0 ? ((uint64_t)anc << off) | ((1ull << off) - 1ull) : (uint64_t)anc >> -off);
 #pragma unroll
   for (int c = 0; c < 32; c++)
-    if (c > vis) sv[c] = NEG_INF_BITS;
+    if (!((vis >> c) & 1u)) sv[c] = NEG_INF_BITS;
 }
 
 // ---- OP_ATTN: the prologue warps' part of an item (kv head h, split s) ----
@@ -494,20 +519,21 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
   const int wp = pt >> 5, lane = pt & 31;
   constexpr int NW = NPRO_T / 32;
   constexpr int KV_ROW_ELEMS = 512;      // a cache row's bf16 values: k 256 | v 256
-  constexpr int QUAD_ROWS = 12;          // query rows per TMEM lane quadrant at most (ATT_ROWS / 4)
+  constexpr int QUAD_ROWS = (ATT_ROWS + 3) / 4;  // query rows per TMEM lane quadrant at most
+  constexpr int KV_PAIRS = (2 * ATT_NT + NW - 1) / NW;  // (token, k or v) pairs per warp at most
   constexpr int BAR_PAIR = 3;            // the softmax warp pair (q, q + 4)'s named barrier: BAR_PAIR + q
   constexpr int PAIR_THREADS = 64;       // its threads
   // the desc's fields this item uses after the dependency, and the cache rows of the step's (token t, k or v) pairs
-  // wp, wp + NW that lie in this item's pages (reshape_and_cache)
+  // wp, wp + NW, .. that lie in this item's pages (reshape_and_cache; token t's row: P + t, tree node t's too)
   const float eps = g.eps;
   const uint32_t kbs = g.kb_shift;
   __nv_bfloat16* const kvc = reinterpret_cast<__nv_bfloat16*>(g.kv);
   uint8_t* const pob = reinterpret_cast<uint8_t*>(g.po);
   float* const mlb = reinterpret_cast<float*>(g.ml);
-  bool in_pages[2];
-  uint32_t kvrow[2];
+  bool in_pages[KV_PAIRS];
+  uint32_t kvrow[KV_PAIRS];
 #pragma unroll
-  for (int m = 0; m < 2; m++) {
+  for (int m = 0; m < KV_PAIRS; m++) {
     const int pr = wp + m * NW;
     const int32_t p = st.P + (pr >> 1);
     in_pages[m] = pr < 2 * T && p >= (int32_t)(pg0 * ATT_PAGE) && p < (int32_t)(pg1 * ATT_PAGE);
@@ -530,7 +556,7 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
   const bool has_row = lane < QUAD_ROWS && r < R;
   const uint32_t tl = tmem + ((uint32_t)(32 * q) << 16);
   float* xm = reinterpret_cast<float*>(stg + ATT_XM_OFF);  // [2 page parities][4 quadrants][2 halves][32 lanes]
-  const int32_t lim = st.P + (has_row ? r / ATT_G : 0);  // keys visible to the row: <= lim
+  const uint32_t anc = attn_anc(attn_tree(rec), has_row ? r / ATT_G : 0);  // the row's tree keys (attn_mask)
   const float sc = g.scale_log2;
   float m_run = -INFINITY, l_run = 0.f;  // (l_run: this half's keys)
   // the start's code run twice from one instance: first dry, before the dependency wait while the qkv projection
@@ -554,10 +580,10 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
           cp_async_16(slot + 16, src + 4);
         }
         // the step's k, v in this item's pages: loads first, then the cache rows
-        float4 xa[2][2];
+        float4 xa[KV_PAIRS][2];
         const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
-        for (int m = 0; m < 2; m++) {
+        for (int m = 0; m < KV_PAIRS; m++) {
           const int pr = wp + m * NW, t = pr >> 1, is_v = pr & 1;
           const float4* src = reinterpret_cast<const float4*>(qkv_acc + (size_t)(in_pages[m] ? t : 0) * ATT_QKV +
                                                               (is_v ? ATT_VOFF : ATT_KOFF) + h * ATT_D);
@@ -565,7 +591,7 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
           xa[m][1] = in_pages[m] ? __ldcg(src + lane * 2 + 1) : z4;
         }
 #pragma unroll
-        for (int m = 0; m < 2; m++) {
+        for (int m = 0; m < KV_PAIRS; m++) {
           if (!in_pages[m]) continue;
           const int pr = wp + m * NW, t = pr >> 1;
           const bool is_v = pr & 1;
@@ -643,14 +669,14 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
       const int32_t tok0 = (int32_t)((pg0 + j) * ATT_PAGE) + 32 * hk;  // this half's first key
       const bool all_visible = tok0 + 32 <= st.P;  // keys before the step's tokens: visible to every row
       const uint32_t ts = tl + ATT_T_S + 64 * b + 32 * hk;
-      // pass 1: the half's max (S in base 2, the causal mask: key <= lim), the pair's max from the partner's half
+      // pass 1: the half's max (S in base 2, the mask), the pair's max from the partner's half
       float mx = -INFINITY;
       {
         uint32_t sv[32];
         tc_ld_x32(ts, sv);
         tc_wait_ld();
         float mx4[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-        if (!all_visible) attn_mask(sv, lim - tok0);
+        if (!all_visible) attn_mask(sv, st.P - tok0, anc);
         // the raw scores' max, scaled once (sc > 0: the same value as the scaled scores' max)
 #pragma unroll
         for (int c = 0; c < 32; c++) mx4[c & 3] = fmaxf(mx4[c & 3], __uint_as_float(sv[c]));
@@ -691,7 +717,7 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
         uint32_t sv[32], pk[16];
         tc_ld_x32(ts, sv);
         tc_wait_ld();
-        if (!all_visible) attn_mask(sv, lim - tok0);
+        if (!all_visible) attn_mask(sv, st.P - tok0, anc);
         // (a row with no finite max yet: 2^(x - inf) = 0; a masked key: 2^(-inf) = 0)
         const float mz = has_max ? m_run : INFINITY;
 #pragma unroll
@@ -781,23 +807,28 @@ __device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_
   }
 }
 
-// ---- OP_ATTN_COMBINE: item (query head, 64-dim quarter), every token. Its partial blocks (one per split, 1 KB,
-// contiguous) by one bulk copy into stg, the splits' m, l loaded meanwhile (lane i: splits i, i + 32; the weights
-// through smem); thread: token t = warp, dims 2 lane, 2 lane + 1 of the quarter; the merge in split order ----
+// ---- OP_ATTN_COMBINE: item (query head, 64-dim quarter), every token. Its partial blocks (one per split, ATT_PO_BLOCK,
+// contiguous) by one bulk copy into smem whose 4-split groups end at stg + ATT_STG_BYTES (into the B buffers' region
+// past 40 KB),
+// the splits' m, l loaded meanwhile (lane i: splits i, i + 32; the weights through smem at xb); thread: tokens
+// t = warp + 8 k, dims 2 lane, 2 lane + 1 of the quarter; the merge in split order ----
 static_assert(ATT_MAX_SPLITS <= 64 && ATT_MAX_SPLITS % 4 == 0, "the splits' m, l in two registers per lane; groups of 4");
+static_assert(ATT_NT * ATT_MAX_SPLITS * 4 + ATT_MAX_SPLITS * ATT_PO_BLOCK <= ATT_XB_BYTES + ATT_STG_BYTES,
+              "the combine's weights and partial blocks");
 template <int NPRO_T>
 __device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qkv_acc, float qkv_alpha, const uint32_t* counters,
                              uint32_t dep_target, uint8_t* stg, uint8_t* xb, int pt, int T) {
+  constexpr int NWC = NPRO_T / 32, TPW = (ATT_NT + NWC - 1) / NWC;  // warps, tokens per warp
   const uint32_t qh = in.r0 >> 2, qd = in.r0 & 3;
-  const int t = pt >> 5, lane = pt & 31;
+  const int wp = pt >> 5, lane = pt & 31;
   const uint32_t dim = qd * 64 + 2 * lane, ns = g.n_splits;
-  const bool has_token = t < T;
   // the desc's fields, before the dependency wait (attn_kb_row's comment)
   uint8_t* const po = attn_po(reinterpret_cast<uint8_t*>(g.po), ns, qh, qd, 0);
   float* const mlb = reinterpret_cast<float*>(g.ml);
   const float inv_s = div_full(1.0f, g.s_in);
   constexpr float E4M3_MAX = 448.f;  // the FP8 operand's largest magnitude
   uint8_t* const act = reinterpret_cast<uint8_t*>(g.act);
+  uint8_t* const pc = stg + ATT_STG_BYTES - ((ns + 3) & ~3u) * ATT_PO_BLOCK;  // the copied blocks (groups of 4 below)
   // is_dry_run (Instr::aux's AUX_DRY, schedule.py add_attn): a copy of the item before the split on this SM, while the
   // prologue warps wait for the qkv projection: no dependency, copy, global load or store, no weights stored (its smem
   // loads read whatever is there), so that the real item runs from the instruction cache (the weight stream evicts it)
@@ -805,11 +836,16 @@ __device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qk
   const bool is_dry_run = in.aux & AUX_DRY;
   // the gate, independent of the splits (its producer is the qkv projection, which this SM's split already waited for):
   // loaded before the wait
-  float g0 = 0.f, g1 = 0.f;
-  if (has_token && !is_dry_run) {
-    const float2 gg = __ldcg(reinterpret_cast<const float2*>(qkv_acc + (size_t)t * ATT_QKV + qh * 2 * ATT_D + ATT_D + dim));
-    g0 = bf16_round(qkv_alpha * gg.x);
-    g1 = bf16_round(qkv_alpha * gg.y);
+  float g0[TPW], g1[TPW];
+#pragma unroll
+  for (int k = 0; k < TPW; k++) {
+    const int t = wp + k * NWC;
+    g0[k] = 0.f, g1[k] = 0.f;
+    if (t < T && !is_dry_run) {
+      const float2 gg = __ldcg(reinterpret_cast<const float2*>(qkv_acc + (size_t)t * ATT_QKV + qh * 2 * ATT_D + ATT_D + dim));
+      g0[k] = bf16_round(qkv_alpha * gg.x);
+      g1[k] = bf16_round(qkv_alpha * gg.y);
+    }
   }
   const uint32_t cn = att_cnt[AC_PRO_COMBINES];  // this SM's combine copies so far (the copy barrier's phase)
   if (in.dep != INSTR_NO_CTR) {  // (a dry copy has none)
@@ -817,15 +853,20 @@ __device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qk
       wait_counter(counters + in.dep, dep_target);
       asm volatile("fence.proxy.async.global;" ::: "memory");  // the acquired blocks, for the bulk copy
       mbar_expect_tx(&att_bar[AB_C], ns * ATT_PO_BLOCK);
-      bulk_g2s(stg, po, ns * ATT_PO_BLOCK, &att_bar[AB_C]);
+      bulk_g2s(pc, po, ns * ATT_PO_BLOCK, &att_bar[AB_C]);
     }
     named_sync(ATT_BAR_PRO, NPRO_T);
   }
-  float Ls = 0.f, O0 = 0.f, O1 = 0.f;
-  if (has_token) {
-    // lane i: the m, l of splits i, i + 32 for this warp's token; the token's max M over the splits, the weights
-    // w = 2^(m - M) (0 for an empty split) and L = sum of w l, in parallel over the lanes; then the merge, independent
-    // FMAs over the splits (the weights broadcast by shuffles)
+  if (wp >= T && !is_dry_run) mbar_wait(&att_bar[AB_C], cn & 1);  // (no token: every thread waits on the barrier's phase)
+  float Ls[TPW], O0[TPW], O1[TPW];
+#pragma unroll
+  for (int k = 0; k < TPW; k++) {
+    const int t = wp + k * NWC;
+    Ls[k] = 0.f, O0[k] = 0.f, O1[k] = 0.f;
+    if (t >= T) continue;
+    // lane i: the m, l of splits i, i + 32 for token t; the token's max M over the splits, the weights w = 2^(m - M)
+    // (0 for an empty split) and L = sum of w l, in parallel over the lanes; then the merge, independent FMAs over the
+    // splits (the weights broadcast by shuffles)
     float ma = -INFINITY, la = 0.f, mb = -INFINITY, lb = 0.f;
     if ((uint32_t)lane < ns && !is_dry_run) {
       const float2 v = __ldcg(reinterpret_cast<const float2*>(attn_ml(mlb, ns, qh, lane, t)));
@@ -841,10 +882,10 @@ __device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qk
     // (an empty split's weight 0, not exp2(-inf - M), NaN when M is -inf too: masks, not selects)
     const float wa = __uint_as_float(__float_as_uint(exp2_approx(ma - M)) & ne_mask(ma, -INFINITY));
     const float wb = __uint_as_float(__float_as_uint(exp2_approx(mb - M)) & ne_mask(mb, -INFINITY));
-    Ls = warp_sum(wa * la + wb * lb);
-    // the warp's weights in smem (the B buffers' region: no operand there between the split and o_proj's prologue; the
-    // dry copy before the split leaves it alone), split p at ws[p], 0 past ns (those lanes' m is -inf): read four per
-    // broadcast load
+    Ls[k] = warp_sum(wa * la + wb * lb);
+    // the token's weights in smem (the B buffers' region: no operand there between the split and o_proj's prologue;
+    // the dry copy before the split leaves it alone), split p at ws[p], 0 past ns (those lanes' m is -inf): read four
+    // per broadcast load
     float* const ws = reinterpret_cast<float*>(xb) + t * ATT_MAX_SPLITS;
     if (!is_dry_run) {
       ws[lane] = wa;
@@ -853,44 +894,84 @@ __device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qk
     __syncwarp();
     if (!is_dry_run) mbar_wait(&att_bar[AB_C], cn & 1);
     // this thread's bf16 pair of split p: block p, token t, 16-byte piece lane / 4 (at (piece ^ t) % 8), word lane % 4
-    const uint8_t* src = stg + t * 128 + (((lane >> 2) ^ t) & 7) * 16 + (lane & 3) * 4;
+    const uint8_t* src = pc + t * 128 + (((lane >> 2) ^ t) & 7) * 16 + (lane & 3) * 4;
     float P0 = 0.f, P1 = 0.f;  // (two accumulators per value: even / odd splits)
-    // groups of 4 splits up to ns rounded up, each group's loads first (the blocks past ns: within stg, not used)
+    // groups of 4 splits up to ns rounded up, each group's loads first (the blocks past ns: within smem, not used)
 #pragma unroll 1
     for (uint32_t p0 = 0; p0 < ns; p0 += 4) {
       const float4 w4 = *reinterpret_cast<const float4*>(ws + p0);
       const float w[4] = {w4.x, w4.y, w4.z, w4.w};
       uint32_t ow[4];
 #pragma unroll
-      for (int k = 0; k < 4; k++) ow[k] = *reinterpret_cast<const uint32_t*>(src + (p0 + k) * ATT_PO_BLOCK);
+      for (int q = 0; q < 4; q++) ow[q] = *reinterpret_cast<const uint32_t*>(src + (p0 + q) * ATT_PO_BLOCK);
 #pragma unroll
-      for (int k = 0; k < 4; k++) {
-        if (w[k] == 0.f) continue;  // (an empty split's blocks are not written)
-        if (k & 1) {
-          P0 = fmaf(w[k], bf16lo(ow[k]), P0);
-          P1 = fmaf(w[k], bf16hi(ow[k]), P1);
+      for (int q = 0; q < 4; q++) {
+        if (w[q] == 0.f) continue;  // (an empty split's blocks are not written)
+        if (q & 1) {
+          P0 = fmaf(w[q], bf16lo(ow[q]), P0);
+          P1 = fmaf(w[q], bf16hi(ow[q]), P1);
         } else {
-          O0 = fmaf(w[k], bf16lo(ow[k]), O0);
-          O1 = fmaf(w[k], bf16hi(ow[k]), O1);
+          O0[k] = fmaf(w[q], bf16lo(ow[q]), O0[k]);
+          O1[k] = fmaf(w[q], bf16hi(ow[q]), O1[k]);
         }
       }
     }
-    O0 += P0;
-    O1 += P1;
-  } else if (!is_dry_run) {
-    mbar_wait(&att_bar[AB_C], cn & 1);  // (every thread: the barrier's phase)
+    O0[k] += P0;
+    O1[k] += P1;
   }
   if (pt == 0 && !is_dry_run) att_cnt[AC_PRO_COMBINES] = cn + 1;
-  if (has_token && !is_dry_run) {
+#pragma unroll
+  for (int k = 0; k < TPW; k++) {
+    const int t = wp + k * NWC;
+    if (t >= T || is_dry_run) continue;
     // the o_proj's operand, 2 dims per 16-bit store, in its B layout by absolute chunk (megakernel.cu PRO_ACT): value
     // D of row t at chunk D / 128 ([16-byte group][B_NT rows][16 bytes])
-    const float v0 = fminf(fmaxf(bf16_round(O0 / Ls) * sigmoid_triton(g0) * inv_s, -E4M3_MAX), E4M3_MAX);
-    const float v1 = fminf(fmaxf(bf16_round(O1 / Ls) * sigmoid_triton(g1) * inv_s, -E4M3_MAX), E4M3_MAX);
+    const float v0 = fminf(fmaxf(bf16_round(O0[k] / Ls[k]) * sigmoid_triton(g0[k]) * inv_s, -E4M3_MAX), E4M3_MAX);
+    const float v1 = fminf(fmaxf(bf16_round(O1[k] / Ls[k]) * sigmoid_triton(g1[k]) * inv_s, -E4M3_MAX), E4M3_MAX);
     const uint32_t D = qh * ATT_D + dim, b = D % 128;
     *reinterpret_cast<uint16_t*>(act + (D / 128) * (B_NT * 128) + (b / 16) * B_GS + t * 16 + b % 16) =
         (uint16_t)f32x2_to_e4m3x2(v0, v1);
   }
   named_sync(ATT_BAR_PRO, NPRO_T);
+}
+
+// ---- OP_KVC (the prologue warps; item: kv head in.r0 of the layer this AttnDesc is), in a tree step after the spec
+// sampler (in.dep, its last counter): the accepted path's k, v moved to their committed rows, cache row P + path[j] to
+// P + j for 1 <= j < ns with path[j] != j (path: ring slot `slot` of g.path, g.num_sampled; P = rec_pos). Every
+// source row is loaded before any store: a row can be one copy's source and a later one's destination (path 0, 2, 3).
+// K was rotated at P + depth = P + j: moved as it is. Chain mode (SR_TREE = 0): nothing ----
+template <int NPRO_T>
+__device__ void attn_kv_compact(const Instr& in, const AttnDesc& g, const uint32_t* counters, uint32_t dep_target, int slot,
+                                int pt) {
+  const int32_t* rec = reinterpret_cast<const int32_t*>(g.rec);
+  if (!rec_i32(rec, SR_TREE)) return;
+  constexpr int ROW_U4 = 2 * ATT_D * 2 / 16;                        // a cache row's 16-byte pieces: k 256 | v 256 bf16
+  constexpr int PER = ((ATT_NT - 1) * ROW_U4 + NPRO_T - 1) / NPRO_T;  // pieces per thread at most
+  const uint32_t h = in.r0, kbs = g.kb_shift, kbm = g.kb_per_mb, grp = g.group;
+  const int32_t P = rec_pos(rec);
+  uint4* const kv = reinterpret_cast<uint4*>(g.kv);
+  if (in.dep != INSTR_NO_CTR && pt == 0) wait_counter(counters + in.dep, dep_target);
+  named_sync(ATT_BAR_PRO, NPRO_T);
+  const int32_t* path = reinterpret_cast<const int32_t*>(g.path) + (size_t)slot * TREE_MAX;
+  const int ns = min(__ldcg(reinterpret_cast<const int32_t*>(g.num_sampled) + slot), ATT_NT);
+  uint4 v[PER];
+  size_t dst[PER];  // the destination piece + 1 (0: none)
+#pragma unroll
+  for (int i = 0; i < PER; i++) {
+    const int idx = pt + i * NPRO_T, j = 1 + idx / ROW_U4, c = idx % ROW_U4;
+    const int nj = j < ns ? __ldcg(path + j) : j;
+    dst[i] = 0;
+    if (nj != j) {
+      const uint32_t sp = (uint32_t)(P + nj), dp = (uint32_t)(P + j), m = (1u << kbs) - 1u;
+      const uint32_t sr = attn_kb_row(kbm, grp, rec, sp >> kbs, h, kbs) + (sp & m);
+      v[i] = __ldcg(kv + (size_t)sr * ROW_U4 + c);
+      dst[i] = (size_t)(attn_kb_row(kbm, grp, rec, dp >> kbs, h, kbs) + (dp & m)) * ROW_U4 + c + 1;
+    }
+  }
+  named_sync(ATT_BAR_PRO, NPRO_T);
+#pragma unroll
+  for (int i = 0; i < PER; i++)
+    if (dst[i]) kv[dst[i] - 1] = v[i];
 }
 
 }  // namespace mk
