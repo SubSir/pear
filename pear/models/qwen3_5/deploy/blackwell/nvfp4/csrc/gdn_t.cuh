@@ -832,6 +832,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       }
     }
   }
+  if constexpr (TREE && REP) named_sync(bar, GT_NT);  // (the tree's taps, ancestors: no state_rows barrier before)
   // the conv over [window, inputs]: raw q / k (V: keys at slots t, queries at 8 + t) and v (VV) of the T tokens, the
   // q / k sums of squares per warp; this block's record: [window, inputs] of the q / k channels by one of the 9 items
   // of the key head, of v by its owner (copy parity: no reader in this step); direct: the window after the token only
@@ -850,24 +851,45 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     const float wv[4] = {bf16lo(wvp.x), bf16hi(wvp.x), bf16lo(wvp.y), bf16hi(wvp.y)};
     float sq[NM];
     const int slot0 = is_q ? NM : 0;
-    // TREE: node t's conv over its 3 nearest ancestors' inputs (the taps ms->cidx index [window, inputs])
-    float xs[3 + NM], us[3 + NM];
     if constexpr (TREE) {
-      xs[0] = w0, xs[1] = w1, xs[2] = w2, us[0] = u0, us[1] = u1, us[2] = u2;
+      // node t's conv over its 3 nearest ancestors' inputs (ms->cidx: entry c of [window, inputs]): the raw inputs
+      // staged in this thread's column of V / VV (bf16: exact), then the nodes last to first, node t's output over its
+      // own slot after every descendant read it (an ancestor's index is lower: still raw); no barrier (own column)
+      const int c = pt & (GT_Q_THREADS - 1);
 #pragma unroll
-      for (int t = 0; t < NM; t++) xs[3 + t] = xq[t], us[3 + t] = xv[t];
-    }
-    auto taps = [&](int t, const float (&x)[3 + NM], float& s0, float& s1, float& s2) {
-      if constexpr (TREE) {
-        const uint32_t c = *reinterpret_cast<const uint32_t*>(ms->cidx[t]);
-        s0 = x[c & 0xff], s1 = x[(c >> 8) & 0xff], s2 = x[(c >> 16) & 0xff];
+      for (int t = 0; t < NM; t++) {
+        if (t < T) {
+          V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(xq[t]));
+          if (has_v) VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(xv[t]));
+          if (wq_rec) so[(size_t)(3 + t) * GT_CONV + ch] = __float2bfloat16(xq[t]);
+          if (wv_rec) so[(size_t)(3 + t) * GT_CONV + chv] = __float2bfloat16(xv[t]);
+        }
       }
-    };
+      // tap entry e: the window's (e < 3) or node e - 3's raw input from this thread's V / VV column
+      auto tap_q = [&](uint32_t e) { return e < 3 ? (e == 0 ? w0 : e == 1 ? w1 : w2) : gt_bfu(V[gt_v(slot0 + e - 3, c)]); };
+      auto tap_v = [&](uint32_t e) { return e < 3 ? (e == 0 ? u0 : e == 1 ? u1 : u2) : gt_bfu(VV[(e - 3) * GT_MAXR + pt]); };
+#pragma unroll
+      for (int t = NM - 1; t >= 0; t--) {
+        sq[t] = 0.f;
+        if (t < T) {
+          const uint32_t e = *reinterpret_cast<const uint32_t*>(ms->cidx[t]);
+          const uint32_t e0 = e & 0xff, e1 = (e >> 8) & 0xff, e2 = (e >> 16) & 0xff;
+          const float s0 = tap_q(e0), s1 = tap_q(e1), s2 = tap_q(e2);
+          const float y = gt_conv(s0, s1, s2, xq[t], wq);
+          V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(y));
+          sq[t] = y * y;
+          if (has_v) {
+            const float r0 = tap_v(e0), r1 = tap_v(e1), r2 = tap_v(e2);
+            VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(gt_conv(r0, r1, r2, xv[t], wv)));
+          }
+        }
+      }
+      gt_warp_sums_n(sq, T, (is_q ? ms->red_q : ms->red_k)[wp & 3], lane);
+    } else {
 #pragma unroll
     for (int t = 0; t < NM; t++) {
       sq[t] = 0.f;
       if (t < T) {
-        taps(t, xs, w0, w1, w2);
         const float y = gt_conv(w0, w1, w2, xq[t], wq);
         V[gt_v(slot0 + t, pt & (GT_Q_THREADS - 1))] = __bfloat16_as_ushort(__float2bfloat16(y));
         sq[t] = y * y;
@@ -882,12 +904,12 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         if (t < T) {
           // (no select on it.has_work: a branch around each token's conv kept the tokens apart; an item without work
           // has zero weights and inputs, whose conv is 0)
-          taps(t, us, u0, u1, u2);
           VV[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(gt_conv(u0, u1, u2, xv[t], wv)));
           u0 = u1, u1 = u2, u2 = xv[t];
           if (wv_rec && !is_direct) so[(size_t)(3 + t) * GT_CONV + chv] = __float2bfloat16(xv[t]);
         }
       }
+    }
     }
   }
   store_params();
@@ -1187,10 +1209,12 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
 
 // A tree step's core, out of line: its 16-token register arrays stay out of mk_main's allocation (inlined, they raised
 // the kernel's spills for every role)
+// TT: the nodes at compile time (16, 8; 0: any), REP: the split mode's (gdn_t_core_any's rep)
+template <int TT, int REP>
 __device__ __noinline__ void gdn_t_core_tree(uint32_t item, const GdnTDesc& g, uint8_t* stg, uint64_t* stg_full,
                                              uint32_t& stg_phase, uint32_t epoch, int pt, int bar, int bar2,
                                              const GtDep& dep, GtCarry& cy) {
-  gdn_t_core<0, 0, 0, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+  gdn_t_core<TT, 0, 0, REP, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
 }
 
 // The core at the step's T: compiled for T = 8 (verify steps of 7 drafts) and T = 4 (3 drafts), any other T <= 8 by
@@ -1211,7 +1235,9 @@ __device__ __forceinline__ void gdn_t_core_any(uint32_t item, const GdnTDesc& g,
   const bool tree = *reinterpret_cast<const volatile int32_t*>(rec_sh + SR_TREE) != 0;
   if (tree || T > GT_MAXT) {  // (a chain step of T > 8 tokens: the tree core on the chain)
     if (!(GT_INSTANCES & GT_INST_TREE) || T > GTT_N || T > B_NT) __trap();
-    gdn_t_core_tree(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+    if (rep && T == GTT_N) gdn_t_core_tree<GTT_N, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+    else if (rep && T == GT_MAXT) gdn_t_core_tree<GT_MAXT, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+    else gdn_t_core_tree<0, 0>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
   } else if ((GT_INSTANCES & GT_INST_DIR) && dir)
     gdn_t_core<1, 0, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
   else if ((GT_INSTANCES & GT_INST_REP) && rep && T == 8)
