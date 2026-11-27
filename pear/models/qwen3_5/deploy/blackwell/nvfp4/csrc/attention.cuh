@@ -11,7 +11,7 @@
 namespace mk {
 
 constexpr int ATT_HQ = 24, ATT_HKV = 4, ATT_D = 256, ATT_G = ATT_HQ / ATT_HKV;
-constexpr int ATT_NT = 8;                              // tokens per step at most
+constexpr int ATT_NT = B_NT;                           // tokens per step at most: the GEMV width (8 or 16)
 constexpr int ATT_ROWS = ATT_G * ATT_NT;               // query rows per kv head at most
 // (one M = 128 tile of query rows; the tree's ancestor bits in 32; the combine's o_proj operand has the GEMV's B_NT rows,
 // its token loop 8 warps' multiples)

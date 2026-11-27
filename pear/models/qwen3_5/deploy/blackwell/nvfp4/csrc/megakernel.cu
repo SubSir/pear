@@ -195,6 +195,7 @@ enum Op : uint16_t {
   OP_BOOK = 16,  // the step's inputs into the V2 runner's buffers (step.cuh BookDesc), first on SM 0
   OP_PREV = 17,  // the previous launched step's outputs into the host ring, its post_update's rest (PrevDesc), last SM
   OP_PUB = 18,   // RMSNorm(the embedding rows) encoded in a PRO_NORM_IN op's B layout, chunks [r0, r1) (op_pub)
+  OP_KVC = 19,   // a tree step's accepted path moved to its committed cache rows: an attention layer's kv head r0
 };
 // GEMV epilogue: added into the op's output / bf16 logits (whole M tiles) / the consumer's NVFP4 operand (EPI_SILU)
 enum Epi : uint32_t { EPI_RED = 0, EPI_LOGITS = 1, EPI_SILU = 2 };
@@ -2717,8 +2718,9 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         static_assert(ATT_ROWS * ATT_QSLOT <= 2 * B_SLOT_BYTES + ATT_RT_OFF && ATT_XS * ATT_SLOT <= 2 * B_SLOT_BYTES + ATT_RT_OFF &&
                       (NSTAGE * STAGE_BYTES) % 1024 == 0 && (2 * B_SLOT_BYTES) % 1024 == 0,
                       "the query rows' slots, the extension stages (SW128-aligned)");
-        static_assert(ATT_XM_OFF + ATT_XM_FLOATS * 4 <= STG_BYTES && ATT_MAX_SPLITS * ATT_PO_BLOCK <= STG_BYTES,
-                      "attention scratch");
+        static_assert(ATT_XM_OFF + ATT_XM_FLOATS * 4 <= STG_BYTES && (uint32_t)(2 * B_SLOT_BYTES) >= ATT_XB_BYTES &&
+                          (uint32_t)STG_BYTES >= ATT_STG_BYTES,
+                      "attention scratch (attention.cuh: the B buffers' region and the staging buffer it assumes)");
         attn_split<NSTAGE, NPRO>(in, g, reinterpret_cast<const float*>(acc_copy(sd, epoch)), sd.alpha, a.counters,
                                  dep_target(in), zero_target, sm.stages, STAGE_BYTES, sm.full, sm.empty, sm.stg, sm.xb, pt, cc,
                                  sm.tmem);
@@ -2797,6 +2799,12 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         }
         release(in);
         gdn_t_finish(in.tile, g, sm.stg, pt, BAR_PRO, dep, cy);
+        continue;
+      }
+      if (in.op == OP_KVC) {  // after the spec sampler (attention.cuh attn_kv_compact; chain mode: nothing)
+        const AttnDesc& g = reinterpret_cast<const AttnDesc&>(a.descs[in.desc]);
+        attn_kv_compact<NPRO>(in, g, a.counters, dep_target(in), rec_i32(a.rec, SR_SS + SS_SLOT), pt);
+        release(in);
         continue;
       }
       if (in.op == OP_PREV) {  // the previous launched step's outputs and the rest of its post_update (spec_sample.cuh)

@@ -12,7 +12,7 @@ DESC = struct.Struct("<14Q4f20I2Q2I3Q")
 # megakernel.cu SharedBExt: ssq, xs, rin, res_in, nw, aux, b, xn, gs, eps, kind, res_bf16, x_bf16, aux_ctr, b_stride,
 # mtiles, outs, erstd, ssq_prev, cs, baw
 SHARED_B_EXT = struct.Struct("<8Q2f8I3Q")
-ATTN = struct.Struct("<8Q4f6IQQI132x")  # AttnDesc (attention.cuh): ... trace (0), ml, kb_shift
+ATTN = struct.Struct("<8Q4f6IQQI4xQQ112x")  # AttnDesc (attention.cuh): ... trace (0), ml, kb_shift, path, num_sampled
 GDNT = struct.Struct("<13Q2f12I4Q2f2I48x")  # GdnTDesc (gdn_t.cuh)
 SSD = struct.Struct("<12Q4I144x")  # SsDesc (spec_sample.cuh)
 BOOK = struct.Struct("<15Q4I120x")  # BookDesc (step.cuh)
@@ -52,7 +52,7 @@ ATT_Q_HEADS = 24  # the full attention's query heads
 ATT_QKV_ROWS = 14336  # the attention's qkv projection: the queries and their gates, the keys, the values
 ATT_PAGE = 64  # tokens per attention page (attention.cuh ATT_PAGE): one kernel block of the cache, or two of 32 tokens
 ATT_ROW_BYTES = 1024  # one token's k | v of a kv head (bf16 256 + 256)
-ATT_NT = 8  # tokens per step at most (attention.cuh ATT_NT)
+ATT_NT = B_NT  # tokens per step at most (attention.cuh ATT_NT: the GEMV width)
 ATT_PO_BLOCK = ATT_NT * 64  # bf16 values per partial block: [tokens][64 dims] (attention.cuh ATT_PO_BLOCK)
 ATT_MAX_SPLITS = 40  # splits per kv head at most (attention.cuh: the combine's blocks fill the staging buffer)
 ATT_COMBINE_ITEMS = 96  # the combine's items: (query head, quarter of its dims)
@@ -108,6 +108,7 @@ class Op(IntEnum):
     BOOK = 16  # the step's inputs into the V2 runner's buffers (step.cuh BookDesc)
     PREV = 17  # the previous launched step's outputs into the host ring, V2's post_update (spec_sample.cuh PrevDesc)
     PUB = 18  # RMSNorm(the embedding rows) published in the first layer's B layouts (megakernel.cu op_pub)
+    KVC = 19  # a tree step's accepted path moved to its committed cache rows (attention.cuh attn_kv_compact)
 
 
 class Kind(IntEnum):
@@ -252,6 +253,7 @@ class Schedule:
         self.keep: list[torch.Tensor] = []  # the tensors the descriptors point to
         self.acc: dict[int, dict] = {}  # desc index -> the op's output (format, ranges, buffers)
         self.act_of_ctr: dict[int, torch.Tensor] = {}  # a combine's counter -> the o_proj operand it publishes
+        self.attn_descs: list[int] = []  # the attention layers' AttnDescs (add_kv_compact)
         self.gn_out: set[int] = set()  # out_proj's desc under GT_GNORM (PRO_ACT on the core's operand: still out_proj)
         self.polled_epi_descs: set[int] = set()  # the GEMVs whose epilogue writes only polled tagged words
 
@@ -721,11 +723,12 @@ class Schedule:
             ATTN.pack(
                 kv_cache.data_ptr(), tmap.data_ptr(), q_norm_w.data_ptr(), k_norm_w.data_ptr(), cos_sin.data_ptr(),
                 po.data_ptr(), act.data_ptr(), rec, scale * LOG2E, eps, o_s_in, 0.0, src, n_splits, kb_per_mb,
-                sections[1], sections[2], att_group, 0, ml.data_ptr(), block_tokens.bit_length() - 1,
+                sections[1], sections[2], att_group, 0, ml.data_ptr(), block_tokens.bit_length() - 1, 0, 0,
             )
         )  # fmt: skip
 
         desc = len(self.descs) - 1
+        self.attn_descs.append(desc)
         n = ATT_KV_HEADS * n_splits
         c_split = self.new_counter(2 * n)
         zero_aux = zero_ctr + 1 if zero_ctr is not None else 0  # the cache write waits for the step's block zeroing
@@ -745,6 +748,21 @@ class Schedule:
             self.sm_instrs[sm].append(INSTR.pack(Op.ATTN_COMBINE, desc, c_split, c_comb, i, 0, i, 0, 0, 0))
 
         return c_comb
+
+    def add_kv_compact(self, *, sampler_ctr: int, path: torch.Tensor, num_sampled: torch.Tensor) -> None:
+        """OP_KVC after the spec sampler (its last counter): per attention layer and kv head, a tree step's accepted path
+        (path: the ring's int32 [RING][TREE_MAX], num_sampled: int32 [RING]) moved to its committed cache rows; chain
+        steps return at once. No counter: the next launch reads the cache."""
+        assert path.dtype == num_sampled.dtype == torch.int32 and path.shape[1] == 16
+        self.keep += [path, num_sampled]
+        i = 0
+        for desc in self.attn_descs:
+            fields = list(ATTN.unpack(self.descs[desc]))
+            fields[-2:] = [path.data_ptr(), num_sampled.data_ptr()]
+            self.descs[desc] = ATTN.pack(*fields)
+            for h in range(ATT_KV_HEADS):  # (from the last SM down: SS_C runs on SM 0)
+                self.sm_instrs[self.nsm - 1 - i % self.nsm].append(INSTR.pack(Op.KVC, desc, sampler_ctr, NO_CTR, h, 0, i, 0, 0, 0))
+                i += 1
 
     def add_spec_sample(self, *, lm_ctr: int, logits: torch.Tensor, ring: dict, rec: int) -> int:
         """The spec sampler's phases A to C after the LM head (its counter lm_ctr, its logits [NT, V]) on the prologue
