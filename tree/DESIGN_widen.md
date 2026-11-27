@@ -71,3 +71,18 @@ extra L2 bytes per stage vs A ~0.56x at N=64 (gate_up ~56 MB from L2 vs ~100 MB 
 | M3 | N=32/64: SFB TMEM copy for N>32 (unit GEMV first), attention row tiles, GDN 8 chunks, ring 7 slots | prefix checks vs M2 | high (B traffic, finisher tails, GDN chunks) |
 | M4 | N=128 | prefix checks | high |
 | M5 | trees: attention ancestor mask + depth positions, GDN masked solve, ancestor conv windows, KV compaction, path replay, tree sampler (target-only verify: sample p per node, continue iff a child) | chain-shaped tree == M3/M4 | - |
+
+## Revised order (2026-11-27)
+
+Accept measurements (sglang real runs, gsm8k T=1: chain 5.47, sampled tree + RRS B16 5.82, B32 6.16, B64 6.25,
+B128 6.42; deterministic tree + target-only is 9-17% lower at B16-64) say the sampled tree + RRS (sglang's
+`build_selector_tree_sampled` + `dflash_tree_rrs`) is the T=1 design, and that it pays most where the budget is small.
+So the tree comes right after N=16:
+
+1. M1 streamed B at N=8 (bit-exact).
+2. M2 N=16 chain (bit-exact prefix checks).
+3. **M2-tree at N=16**: tree build in the draft phase (deterministic shape by rank from the selector lattice, Gumbel
+   draws per node at T>0, per-node q stored), attention ancestor mask + depth positions, GDN ancestor solve (fits stg
+   at N=16), ancestor conv windows, KV compaction of the accepted path, path replay, sampler: per-node RRS over the
+   drawn children (q on 16 candidates: residual updates touch 16 entries) and greedy tree verify at T=0.
+4. M3 widen to 32/64 only if the N=16 step-time measurement says the extra budget pays.
