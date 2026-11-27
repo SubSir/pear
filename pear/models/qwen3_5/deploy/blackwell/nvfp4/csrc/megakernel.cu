@@ -133,7 +133,9 @@ constexpr int SS_ARGS_BYTES = (int)((sizeof(SsArgs) + 15) / 16 * 16);
 // and the draft's scratch otherwise (never while a GEMV's B is in flight)
 constexpr int B_REGION = 71680;
 static_assert(B_REGION % 1024 == 0, "the B region: SW128 stages, 1024-aligned");
-static_assert(SS_ARGS_BYTES + sizeof(SsSmem<NPRO>) <= B_REGION, "the spec sampler's scratch");
+// (a real run's scratch may reach into the staging buffer, sm.stg = sm.xb + B_REGION: the sampler waits for the LM
+// head's counter, past every GEMV prologue's use of it; B_NT = 16's 64 KB chunk)
+static_assert(SS_ARGS_BYTES + sizeof(SsSmem<NPRO>) <= B_REGION + STG_BYTES, "the spec sampler's scratch");
 static_assert(SS_ARGS_BYTES + offsetof(SsSmem<NPRO>, x) + LP_VEC_BYTES <= STG_BYTES, "a dry run's scratch");
 constexpr int SMEM_BYTES = NSTAGE * STAGE_BYTES + B_REGION + STG_BYTES;
 // The B ring (streamed B): NB slots at the B region's start (sm.xb, B_REGION bytes that the attention, the spec
