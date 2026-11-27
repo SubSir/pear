@@ -658,6 +658,7 @@ class DecodeStep:
         in_norm = layer.in_norm
         gemv_args = dict(eps=in_norm.eps, nw=in_norm.weight, K=K_NORM, is_aligned=True, **pro)
         if isinstance(layer.core, AttentionCore):
+            assert pro["pro"] != Pro.NORM_IN, "the first layer is a Gated DeltaNet layer (OP_PUB's operands)"
             qkv = layer.core.qkv
             proj_ctr, proj_desc = schedule.add_gemv(
                 w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, **gemv_args
@@ -667,11 +668,21 @@ class DecodeStep:
         core = layer.core
         qkvz, ba_weight = core.in_proj, core.ba_weight
         if pro["pro"] == Pro.NORM_IN:
-            # the first layer, on the embedding: in_proj_qkvz and in_proj_ba as ops (the core reads both outputs)
+            # the first layer, on the embedding: in_proj_qkvz and in_proj_ba as ops (the core reads both outputs), their
+            # B operands published by OP_PUB (the RMSNorm once, not in every instruction's prologue)
+            dep, (qkvz_act, ba_act) = schedule.add_norm_pub(
+                dep=dep,
+                x=pro["in0"],
+                nw=in_norm.weight,
+                eps=in_norm.eps,
+                outs=[(Kind.FP8, qkvz.input_scale), (Kind.BF16, 1.0)],
+            )
+            gemv_args["in0"] = qkvz_act
             proj_ctr, proj_desc = schedule.add_gemv(
                 w=qkvz.weight, kind=Kind.FP8, dep=dep, alpha=qkvz.alpha, gs=qkvz.input_scale, **gemv_args
             )
             gemv_args.pop("is_aligned")
+            gemv_args["in0"] = ba_act
             ba_bytes = ba_weight.view(torch.uint8).view(ba_weight.shape[0], -1)
             ba_ctr, ba_desc = schedule.add_gemv(
                 w=ba_bytes, kind=Kind.BF16, dep=dep, alpha=1.0, gs=1.0, is_exact=True, **gemv_args

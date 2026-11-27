@@ -180,6 +180,7 @@ enum Op : uint16_t {
   OP_SS_A = 12, OP_SS_B = 13, OP_SS_C = 14,  // the spec sampler's phases (spec_sample.cuh SsDesc)
   OP_BOOK = 16,  // the step's inputs into the V2 runner's buffers (step.cuh BookDesc), first on SM 0
   OP_PREV = 17,  // the previous launched step's outputs into the host ring, its post_update's rest (PrevDesc), last SM
+  OP_PUB = 18,   // RMSNorm(the embedding rows) encoded in a PRO_NORM_IN op's B layout, chunks [r0, r1) (op_pub)
 };
 // GEMV epilogue: added into the op's output / bf16 logits (whole M tiles) / the consumer's NVFP4 operand (EPI_SILU)
 enum Epi : uint32_t { EPI_RED = 0, EPI_LOGITS = 1, EPI_SILU = 2 };
@@ -188,7 +189,8 @@ enum Kind : uint32_t { KIND_NVFP4 = 0, KIND_FP8 = 1, KIND_BF16 = 2 };
 // quantization of bf16(v); FP8: e4m3(clamp(v / s_in)) of the fp32 v; BF16: bf16(v)). PRO_NORM_*: v = RMSNorm(x).
 // Every activation has NT rows (the step's T tokens, then unused rows): row t of a [rows] vector at + t * rows.
 enum Pro : uint32_t {
-  PRO_NORM_IN = 0,     // x = in0 (bf16, the embedding rows)
+  PRO_NORM_IN = 0,     // the first layer's B: RMSNorm(the embedding rows) as OP_PUB published it at in0, in the B
+                       // layout by absolute chunk (acquired: the publisher's counter is the dependency)
   PRO_NORM_RESID = 1,  // x = bf16(producing op's output) + res_in (fp32, or bf16 if res_bf16); slices of x stored to
                        // x_out (fp32) and r_out (bf16) when set
   PRO_GDN_NORM = 2,    // v = bf16(gated RMSNorm per 128-value head of a GDN core's output with gate z: in_proj_z's
@@ -209,7 +211,7 @@ struct OpDesc {  // 256 bytes (schedule.py DESC)
   uint64_t w;       // weights [rows, K bytes] (vLLM layout); OP_EMBED: the table; OP_ZERO: the segments' addresses
   uint64_t tmap;    // CUtensorMap over w: uint8, box 128 B x 128 rows (paired: 64 rows), SWIZZLE_128B
   uint64_t sf;      // NVFP4 weight scales in vLLM's swizzled layout ([rows/128][K/64][32][4][4] bytes)
-  uint64_t in0;     // PRO_NORM_IN: the bf16 input [NT][K]; PRO_GDN_NORM: the core's tagged words; PRO_ACT: the
+  uint64_t in0;     // PRO_NORM_IN: OP_PUB's B; OP_PUB: the bf16 input [NT][K]; PRO_GDN_NORM: the core's tagged words; PRO_ACT: the
                     // published operand; OP_EMBED: the output rows; OP_ZERO: the segments' strides (4-byte units)
   uint64_t res_in;  // PRO_NORM_RESID: the residual [NT][K]; PRO_GDN_NORM (gate_ll): in_proj_z's words; OP_ZERO: segment
                     // sizes
@@ -2298,14 +2300,30 @@ __device__ __forceinline__ void prologue(const Instr& in, const OpDesc& d, const
         pro_norm_rows<KIND_FP8, true, false, false, false>(in, d, sm, pt, wv, src, xb, sfb, cr2, xb2, bw, T, stg_phase,
                                                            is_dry, pb, t0, t1);
     }
-  } else if (d.pro == PRO_NORM_IN) {
-    if (d.kind == KIND_FP8)
-      pro_norm_rows<KIND_FP8, false, true, false, false>(in, d, sm, pt, wv, src, xb, sfb, cr2, xb2, bw, T, stg_phase,
-                                                         is_dry, pb, t0, t1);
-    else
-      pro_norm_rows<KIND_BF16, false, true, false, false>(in, d, sm, pt, wv, src, xb, sfb, cr2, xb2, bw, T, stg_phase,
-                                                          is_dry, pb, t0, t1);
   }
+}
+// OP_PUB: RMSNorm(the bf16 rows at d.in0) encoded as PRO_NORM_IN's B (d.kind: FP8 or BF16) for the instruction's chunks
+// [r0, r1) into the staging buffer by pro_norm_rows, then stored to d.x_out by absolute chunk (all B_NT rows: those
+// past T are read by no epilogue)
+__device__ __forceinline__ void op_pub(const Instr& in, const OpDesc& d, const Smem& sm, int pt, uint32_t T,
+                                       uint32_t& stg_phase) {
+  uint2 wv[NG5];
+#pragma unroll
+  for (int i = 0; i < NG5; i++) wv[i] = __ldg(reinterpret_cast<const uint2*>(d.nw) + pt + i * NPRO);
+  const SrcAcc src{nullptr, 0.f, 0u};
+  const ChunkRange none{1u, 0u, 0u, 0u};
+  const PeerB pb{0u, 0u, none};
+  if (d.kind == KIND_FP8)
+    pro_norm_rows<KIND_FP8, false, true, false, false>(in, d, sm, pt, wv, src, sm.stg, sm.stg, none, nullptr, nullptr, T,
+                                                       stg_phase, false, pb, 0u, T);
+  else
+    pro_norm_rows<KIND_BF16, false, true, false, false>(in, d, sm, pt, wv, src, sm.stg, sm.stg, none, nullptr, nullptr,
+                                                        T, stg_phase, false, pb, 0u, T);
+  named_sync(BAR_PRO, NPRO);
+  const ChunkRange cr = chunk_range(in, d);
+  const uint4* s = reinterpret_cast<const uint4*>(sm.stg);
+  uint4* g = reinterpret_cast<uint4*>(d.x_out + (size_t)cr.kc0 * CHUNK_B);
+  for (uint32_t i = pt; i < cr.nck * (CHUNK_B / 16); i += NPRO) g[i] = s[i];
 }
 
 
@@ -2884,6 +2902,16 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         release(in);
         continue;
       }
+      if (in.op == OP_PUB) {  // the first layer's B operands from the embedding rows (OP_PUB)
+        if (pt < (int)(sizeof(OpDesc) / 16))
+          reinterpret_cast<uint4*>(&pdesc_sh)[pt] = reinterpret_cast<const uint4*>(a.descs + in.desc)[pt];
+        if (in.dep != NO_CTR && pt == 0) wait_counter(a.counters + in.dep, dep_target(in));
+        named_sync(BAR_PRO, NPRO);
+        MK_ROWS;
+        op_pub(in, pdesc_sh, sm, pt, T, stg_phase);
+        release(in);
+        continue;
+      }
       if (in.op == OP_BOOK) {  // before the embedding (this SM's next instruction) reads the input ids
         const BookDesc& bd = reinterpret_cast<const BookDesc&>(a.descs[in.desc]);
         if (rec_i32(reinterpret_cast<const int32_t*>(bd.rec), SR_BK + BK_ON)) {
@@ -2958,7 +2986,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       // what can be loaded before the dependency is met: the norm weights, in_proj_ba's rows (BA), the producing op's
       // output location
       const bool has_stages = in.r0 < in.r1;
-      const bool is_norm = has_stages && (d.pro == PRO_NORM_IN || d.pro == PRO_NORM_RESID);
+      const bool is_norm = has_stages && d.pro == PRO_NORM_RESID;
       SrcAcc src{nullptr, 0.f, 0u};
       if (has_stages && d.pro != PRO_NORM_IN && d.src != NO_CTR) src = src_acc(a.descs[d.src], epoch);
       uint2 wv[NG5];
@@ -3050,7 +3078,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
               Instr nx = a.instrs[ii + 1];
               stage_pub(nx, d, pt, xb2, nullptr, epoch, T);
             }
-          } else if (has_stages && d.pro == PRO_ACT) {
+          } else if (has_stages && (d.pro == PRO_ACT || d.pro == PRO_NORM_IN)) {
             stage_inputs(in, d, sm, pt, stg_phase, xb, sfb, epoch, T);
           }
           if (pt == 0) stg_count = ii - i0 + 1;

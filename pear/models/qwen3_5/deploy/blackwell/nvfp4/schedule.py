@@ -107,6 +107,7 @@ class Op(IntEnum):
     SS_C = 14
     BOOK = 16  # the step's inputs into the V2 runner's buffers (step.cuh BookDesc)
     PREV = 17  # the previous launched step's outputs into the host ring, V2's post_update (spec_sample.cuh PrevDesc)
+    PUB = 18  # RMSNorm(the embedding rows) published in the first layer's B layouts (megakernel.cu op_pub)
 
 
 class Kind(IntEnum):
@@ -239,6 +240,7 @@ class Schedule:
     GDN_HEAD_ITEMS = 3  # the Gated DeltaNet core's items per value head (gdn_t.cuh GT_ITEMS)
     GDN_V_DIM = 128  # a value head's dims (gdn_t.cuh GT_V)
     ATT_HEAD_QUARTERS = 4  # a query head's quarters of its dims: the partial o's blocks (and the combine's items)
+    PUB_CHUNKS = 4  # OP_PUB: the K chunks an instruction encodes (each instruction normalizes every row)
     COST_SLACK = 1e-9  # split_last's float slack when it checks the last range's cost against the bound
 
     def __init__(self, nsm: int, device: torch.device) -> None:
@@ -376,6 +378,41 @@ class Schedule:
         self.sm_instrs[0].append(INSTR.pack(Op.EMBED, desc, NO_CTR, ctr, 0, 0, 0, 0, 0, 0))
 
         return ctr
+
+    def add_norm_pub(
+        self, *, dep: int, x: torch.Tensor, nw: torch.Tensor, eps: float, outs: list[tuple[Kind, float]]
+    ) -> tuple[int, list[torch.Tensor]]:
+        """OP_PUB: RMSNorm(x) (bf16 [NT][K_NORM], the embedding rows) encoded in the B layout of each (kind, gs) of outs
+        (FP8 / BF16 PRO_NORM_IN ops), PUB_CHUNKS chunks an instruction on SMs 1..; returns its counter and the published
+        operands (by absolute chunk: codes [chunks][CHUNK_B]), each a PRO_NORM_IN op's in0."""
+        self.keep += [x, nw]
+        acts, instrs = [], []
+        for kind, gs in outs:
+            assert kind in (Kind.FP8, Kind.BF16)
+            spm = (K_NORM if kind == Kind.FP8 else 2 * K_NORM) // STAGE_BYTES
+            act = torch.zeros(spm * CHUNK_B, dtype=torch.uint8, device=self.device)
+            self.keep.append(act)
+            acts.append(act)
+            ranges = [(c, min(c + self.PUB_CHUNKS, spm)) for c in range(0, spm, self.PUB_CHUNKS)]
+            self.descs.append(self.plain_desc(w=0, in0=x.data_ptr(), rec=0, n_inst=len(ranges), K=K_NORM))
+            desc = len(self.descs) - 1
+            for field, value in (
+                (OpDescField.NW, nw.data_ptr()),
+                (OpDescField.X_OUT, act.data_ptr()),
+                (OpDescField.GS, gs),
+                (OpDescField.EPS, eps),
+                (OpDescField.KIND, kind),
+                (OpDescField.PRO, Pro.NORM_IN),
+            ):
+                self.set_field(desc, field, value)
+            instrs += [(desc, r0, r1, tile) for tile, (r0, r1) in enumerate(ranges)]
+
+        assert len(instrs) <= self.nsm - 2, "OP_PUB: an instruction per SM, past SM 0 (OP_BOOK, the embedding)"
+        ctr = self.new_counter(2 * len(instrs))  # (a prologue-warp op: its release and the epilogue's count)
+        for j, (desc, r0, r1, tile) in enumerate(instrs):
+            self.sm_instrs[1 + j].append(INSTR.pack(Op.PUB, desc, dep, ctr, r0, r1, tile, 0, 0, 0))
+
+        return ctr, acts
 
     def add_gemv(
         self,
