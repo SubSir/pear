@@ -361,20 +361,33 @@ def main():
                                        add_generation_prompt=True)
         inp = tok(text, return_tensors="pt").input_ids.to(dev)
         n_in = inp.shape[1]
+        # the draft's context features exactly as the run feeds them (each step's newly committed tokens, from the
+        # incremental verify forwards): a teacher-forced re-forward of the whole sequence drifts from them (GDN state)
+        recorded = []
+        draft_forward = draft.forward
+
+        def spy(*args, **kwargs):
+            if kwargs.get("target_hidden") is not None:
+                recorded.append(kwargs["target_hidden"])
+            return draft_forward(*args, **kwargs)
+
+        draft.forward = spy
         res = dflash_generate(draft, target, inp, a.max_new, stop, temperature=a.temperature, top_p=a.top_p,
                               return_stats=True)
+        draft.forward = draft_forward
         ids = res.output_ids[0]
         real_chain.append(sum(res.acceptance_lengths) / len(res.acceptance_lengths))
-        out = target(ids[None, :-1], output_hidden_states=True)  # hidden of tokens 0..L-2
-        feats = extract_context_feature(out.hidden_states, draft.target_layer_ids)[0]
-        # the target's sampling distribution after each position (row j: of token j + 1)
-        prows = _sampling_probs(out.logits[0].float(), a.temperature, a.top_p) if shapes else None
-        del out
+        feats = torch.cat(recorded, dim=1)[0]  # context features of tokens 0..len-1
+        prows = None
+        if shapes or sbs_budgets:  # the target's sampling distribution after each position (row j: of token j + 1)
+            out = target(ids[None, :-1])
+            prows = _sampling_probs(out.logits[0].float(), a.temperature, a.top_p)
+            del out
         rrs, sbs = {}, {}
         L = ids.shape[0]
         D = draft.block_size - 1
         tables = {b: {} for b in per_b}
-        for s in range(n_in, L - 1):
+        for s in range(n_in, min(L - 1, feats.shape[0] + 1)):
             lp0, lpt, cand = lattice(draft, target, feats, ids, s, a.temperature)
             truth = ids[s + 1 : s + 1 + D].tolist()
             truth += [-1] * (D - len(truth))
