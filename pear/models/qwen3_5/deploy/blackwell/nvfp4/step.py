@@ -43,13 +43,18 @@ SR_NTOK = 15
 SR_GDNT = 32  # OP_GDNT's step words (csrc/gdn_t.cuh GdnStepWord)
 SR_POS_PTR = 80  # the step's first position on the device (uint64 address of an int32)
 SR_ATT_BT = 82  # per attention KV cache group its block-table row on the device (uint64 addresses)
+SR_TREE = 92  # a tree step's nodes (0: a chain step), its flags, its TreeBuf (uint64 address; tree/TREE_IFACE.md)
+SR_TREE_FLAGS = 93
+SR_TREE_PTR = 94
+TREE_GREEDY = 1  # SR_TREE_FLAGS: temperature 0
+TREE_MAX, TREE_FRAME, TREE_BYTES = 16, 8, 2256  # common/csrc/tree.cuh
 SR_SS = 96  # the spec sampler's step words (spec_sample.cuh SsStepWord)
 SR_BK = 108  # the step's inputs written by the launch (step.cuh BookWord)
 # BookWord: the request's row, whether OP_BOOK writes the step's inputs, the previous launched step, its host flag value
 BK_REQ, BK_ON, BK_PREV, BK_SEQ = 0, 1, 2, 3
 PREV_OUT, PREV_POST = 1, 2  # BK_PREV's bits: the previous launched step's outputs into the host ring, its post_update
 PREV_SLOT_SHIFT, PREV_T_SHIFT, PREV_REQ_SHIFT = 2, 4, 12  # BK_PREV's fields: its ring slot, rows, request row
-MAX_ATT_GROUPS = (SR_SS - SR_ATT_BT) // 2
+MAX_ATT_GROUPS = (SR_TREE - SR_ATT_BT) // 2
 # SsStepWord: the inputs' device addresses (uint64), the output ring slot, the request's top_p (fp32 bits; 0: the launch
 # leaves the sampling to vLLM)
 SS_DRAFT, SS_LIDX, SS_SEED, SS_IDS, SS_POSV, SS_SLOT, SS_TOP_P = 0, 2, 4, 6, 8, 10, 11
@@ -462,7 +467,7 @@ class DecodeStep:
 
         # the position and the attention groups' block-table rows on the device
         words[SR_FLAGS] |= POS_ON_DEVICE
-        addresses = words[SR_POS_PTR:SR_SS].view(np.int64)
+        addresses = words[SR_POS_PTR:SR_TREE].view(np.int64)
         addresses[0] = self.num_computed.data_ptr() + self.INT32_BYTES * req_idx
         for group_index, group in enumerate(self.attn_groups):
             block_table = self.block_tables[group]
