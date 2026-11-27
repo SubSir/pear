@@ -28,7 +28,9 @@ through INT.
 | 94-95 | `SR_TREE_PTR` | uint64: the TreeBuf (section 2) |
 
 (Taken from the tail of SR_ATT_BT: `MAX_ATT_GROUPS` becomes 5; the model has 1 attention group.)
-Read with `rec_i32(rec, SR_TREE)` / `rec_u64(SR_TREE_PTR)` (header words: launch parameter, in `rec_sh`).
+**Definitions are committed (INT, on mk-tree-int): `common/csrc/tree.cuh` (TreeNode, ChildRow, TreeBuf, TREE_MAX,
+TREE_FRAME, TREE_BYTES, TREE_SHAPE_*) and the words above + `TREE_GREEDY` in `common/csrc/step.cuh` (which includes
+tree.cuh). Merge that commit; do not define them again.** Read with `rec_i32(rec, SR_TREE)` / `rec_u64(SR_TREE_PTR)` (header words: launch parameter, in `rec_sh`).
 Every tree code path is guarded by `SR_TREE != 0`; with 0 the kernel must be bit-identical to today.
 
 ## 2. TreeBuf: the tree of the step (device, global, one copy; C writes, everyone reads)
@@ -143,7 +145,8 @@ holds candidate `cidx` of step `d - 1`; its children come from step d's 16 candi
   was the kernel's (so TreeBuf matches the anchor). Otherwise a chain step (SR_TREE = 0, T = F, drafts from
   `draft_tokens`): e.g. the first step after prefill (vLLM's propose).
 - Tree step: `n_tok = SR_TREE = N`, vLLM frame T = F for InputBatch / outputs / PREV.
-- KV slots: the scheduler must allocate `nc + N` slots: INT patches the scheduler's lookahead to >= N - 1.
+- KV slots: vLLM allocates `nc + F + lookahead` with DFlash's lookahead `num_speculative_tokens + 1 = F`, i.e.
+  `nc + 16` slots: N <= 16 fits without a scheduler patch.
 - Schedule: each owner adds its ops in its own function in SC (`add_kv_compact` D, sampler changes C, GDN B); INT wires
   them in PY `DecodeStep.build`. OP_KVC goes after `add_spec_sample` with dep = the sampler's counter.
 - A vLLM (non-launch) step of the request right after a tree step: KV, ring and committed counts are chain-equivalent;
