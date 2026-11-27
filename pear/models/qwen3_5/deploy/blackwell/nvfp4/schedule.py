@@ -445,6 +445,7 @@ class Schedule:
         is_aligned: bool = False,  # order-independent sums: a split with at most two parts per M tile (0 + a + b)
         val: bool = False,  # ACC_CNT: the validated hand-off (its consumers are RMSNorm prologues)
         balance: int | None = None,  # exact ops: a split evening out each SM's stages of this op and of op balance
+        lighten: int | None = None,  # a FIN op whose finisher SMs (its M tiles' first parts) get this op's lighter shares
         has_ll_out: bool = False,  # ACC_CNT: each output also as a tagged word {bf16, launch token & 0xffff}
         has_ll_parts: bool = False,  # ACC_F32: each part's sums as tagged words {fp32, token} a GDN core polls
         act_stride: int = 0,  # PRO_ACT: the operand validated, 2 copies act_stride bytes apart (GT_GNORM), dep NO_CTR
@@ -495,6 +496,13 @@ class Schedule:
             self.keep.append(logits)
         else:
             load = None if balance is None else [r1 - r0 for r0, r1 in self.acc[balance]["ranges"]]
+            fin_load = self.fin_load(lighten) if lighten is not None else None
+            if load is not None and fin_load is not None:
+                load_f = [a + b for a, b in zip(load, fin_load)]
+                ranges = self.split_balanced(stages, load_f)
+                # (PRO_COPY_B: no empty range behind an active twin, see below)
+                if not (pro == Pro.COPY_B and any(r0 == r1 for r0, r1 in ranges)):
+                    load = load_f
             ranges = self.split(stages, n_inst) if load is None else self.split_balanced(stages, load)
             assert balance is None or is_exact, "balance: an uneven split needs order-independent sums"
             parts = max(self.parts_per_tile(ranges, spm, mtiles))
@@ -510,6 +518,8 @@ class Schedule:
                     ranges = self.split(stages, n_inst)
                 parts = max(self.parts_per_tile(ranges, spm, mtiles))
                 assert parts > 2
+            if fin_load is not None and balance is None:  # the shortest ranges to the most loaded SMs
+                ranges = self.lighter_on(ranges, fin_load)
             fmt = AccFmt.CNT if is_exact and parts > 2 else AccFmt.F32
             fin = fin and fmt == AccFmt.CNT
             # (FIN: no accumulator, nothing to zero; ACC_F32: 4-byte sums, ACC_CNT: 8-byte counted words)
@@ -1501,6 +1511,28 @@ class Schedule:
     def split(stages: int, n_ranges: int) -> list[tuple[int, int]]:
         """Stream-K ranges: [stages * i / n_ranges, stages * (i + 1) / n_ranges) for i in [0, n_ranges)."""
         return [(stages * i // n_ranges, stages * (i + 1) // n_ranges) for i in range(n_ranges)]
+
+    FIN_PEN = 12  # lighten: a FIN op's finisher tile on an SM as stages of the next op (its FIN + tail)
+
+    def fin_load(self, desc: int) -> list[int]:
+        """Each SM's finisher tiles of FIN op desc (the tiles whose first stage its range holds) x FIN_PEN."""
+        acc = self.acc[desc]
+        spm, mtiles = acc["spm"], -(-max(r1 for _, r1 in acc["ranges"]) // acc["spm"])
+        return [self.FIN_PEN * sum(1 for mt in range(mtiles) if r0 <= mt * spm < r1) for r0, r1 in acc["ranges"]]
+
+    @staticmethod
+    def lighter_on(ranges: list[tuple[int, int]], load: list[int]) -> list[tuple[int, int]]:
+        """The same ranges over the SMs, the shorter ones to the SMs of higher load (stable: ties keep their order)."""
+        by_len = sorted(range(len(ranges)), key=lambda i: ranges[i][1] - ranges[i][0])
+        by_load = sorted(range(len(load)), key=lambda i: -load[i])
+        out = list(ranges)
+        moved = {sm: ranges[r] for sm, r in zip(by_load, by_len)}
+        # (only the SMs that carry load trade ranges; equal-length ranges keep their SMs)
+        if all(ranges[r][1] - ranges[r][0] == ranges[sm][1] - ranges[sm][0] for sm, r in zip(by_load, by_len)):
+            return out
+        for sm, r in moved.items():
+            out[sm] = r
+        return out
 
     @staticmethod
     def split_balanced(stages: int, load: list[int]) -> list[tuple[int, int]]:

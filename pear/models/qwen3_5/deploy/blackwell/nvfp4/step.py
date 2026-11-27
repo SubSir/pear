@@ -691,7 +691,8 @@ class DecodeStep:
             assert pro["pro"] != Pro.NORM_IN, "the first layer is a Gated DeltaNet layer (OP_PUB's operands)"
             qkv = layer.core.qkv
             proj_ctr, proj_desc = schedule.add_gemv(
-                w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, **gemv_args
+                w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, lighten=pro.get("src"),
+                **gemv_args,
             )
             return proj_ctr, [proj_desc]
 
@@ -731,6 +732,7 @@ class DecodeStep:
             alpha=qkvz.alpha,
             gs=qkvz.input_scale,
             has_ll_parts=True,
+            lighten=pro.get("src"),
             **gemv_args,
         )
         _, z_desc = schedule.add_gemv(
@@ -743,6 +745,7 @@ class DecodeStep:
             pro=Pro.COPY_B,
             is_exact=True,
             balance=proj_desc,
+            lighten=pro.get("src"),
             has_ll_out=True,
         )
 
