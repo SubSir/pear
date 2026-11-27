@@ -578,15 +578,17 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     }
   };
 
-  if constexpr (TREE) {  // the tree (TreeBuf, the previous launch's draft): node t's ancestors, conv taps (thread t)
-    const TreeNode* nodes = reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR))->node;
+  if constexpr (TREE) {  // the tree (TreeBuf, the previous launch's draft): node t's ancestors, conv taps (thread t);
+    // a chain step of T > GT_MAXT tokens (SR_TREE = 0): the chain's (parent t - 1)
+    const bool is_tree = *reinterpret_cast<const volatile int32_t*>(rec_sh + SR_TREE) != 0;
+    const TreeNode* nodes = is_tree ? reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR))->node : nullptr;
     if (pt < T) {
-      ms->anc[pt] = nodes[pt].mask;
-      const int d = nodes[pt].depth;
+      ms->anc[pt] = is_tree ? nodes[pt].mask : (2u << pt) - 1;
+      const int d = is_tree ? nodes[pt].depth : pt;
       int a = pt;
 #pragma unroll
       for (int up = 1; up <= 3; up++) {  // (an ancestor at depth < 0: the window's entry 3 + depth)
-        if (a >= 0) a = nodes[a].parent;
+        if (a >= 0) a = is_tree ? nodes[a].parent : a - 1;
         ms->cidx[pt][3 - up] = a >= 0 ? 3 + a : 3 + d - up;
       }
     }
@@ -1206,7 +1208,7 @@ __device__ __forceinline__ void gdn_t_core_any(uint32_t item, const GdnTDesc& g,
                    g.in_mode == GT_IN_LL && g.ba_mode == GT_BA_SMEM && g.zw != 0 && g.qw_t > 1;
   // a tree step (SR_TREE: its nodes, T of them, at most the GEMVs' rows): the ancestor-masked core
   const bool tree = *reinterpret_cast<const volatile int32_t*>(rec_sh + SR_TREE) != 0;
-  if (tree) {
+  if (tree || T > GT_MAXT) {  // (a chain step of T > 8 tokens: the tree core on the chain)
     if (!(GT_INSTANCES & GT_INST_TREE) || T > GTT_N || T > B_NT) __trap();
     gdn_t_core_tree(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
   } else if ((GT_INSTANCES & GT_INST_DIR) && dir)
