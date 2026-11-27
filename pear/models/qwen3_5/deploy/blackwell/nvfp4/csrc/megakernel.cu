@@ -1301,64 +1301,10 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
   const float w1 = __uint_as_float(w1b << 16) + 1.0f;
   const uint32_t red = smem_u32(shared_b_sm(sm)) + SHARED_B_SSQ_OFF;
   const uint32_t kc = mt >> 1, h = mt & 1u;
-  float x[NT], v[NT];
+  // x first (its copies and the tile's sums of squares), then v over x: few rows' values live at once
+  float x[NT];
 #pragma unroll
-  for (int t = 0; t < NT; t++) {
-    x[t] = t < (int)T ? __fadd_rn(__uint_as_float(ob[t] << 16), __uint_as_float(rb[t])) : 0.f;
-    float ctt;
-    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(ctt) : "r"(ct + t * 4));
-    v[t] = __fmul_rn(__fmul_rn(x[t], w1), ctt);
-  }
-  if (KIND == KIND_FP8) {  // (staged [2 groups][NT rows][16 B])
-    const float inv_s = div_full(1.0f, e.gs);
-#pragma unroll
-    for (int t = 0; t < NT; t++) {
-      if (t < (int)T) {
-        const uint32_t cb = f32x2_to_e4m3x2(__fmul_rn(v[t], inv_s), 0.f) & 0xffu;
-        sts_u8(wsm + (lane >> 4) * (NT * 16) + t * 16 + (lane & 15), cb == 0xffu ? 0x7fu : cb);
-      }
-    }
-  } else {  // (staged [NT rows][16 B]; the block scales stored by their lanes: lane l of a half holds row l & 15's)
-    const float gs = e.gs, rgs = rcp_approx_ftz(gs), r6 = rcp_approx_ftz(6.0f);
-    const uint32_t blk = h * 8 + 2 * q + (lane >> 4);
-    float vb[NT], ab[NT];
-#pragma unroll
-    for (int t = 0; t < NT; t++) {
-      vb[t] = bf16_round(v[t]);
-      ab[t] = fabsf(vb[t]);
-    }
-    const int tr = lane & 15;
-    const float am = rs_max16(ab, lane);
-    const __nv_fp8_e4m3 qs(gs * (am * r6));
-    const float sfq = float(qs);
-    const float om = sfq != 0.f ? rcp_approx_ftz(sfq * rgs) : 0.f;
-    if (tr < (int)T) {
-      const uint32_t sv = *reinterpret_cast<const uint8_t*>(&qs);
-      bp[(size_t)(K / 256) * CHUNK_B + sfb_pos(kc, blk, tr)] = (uint8_t)(sv == 0xffu ? 0x7fu : sv);
-    }
-#pragma unroll
-    for (int t = 0; t < NT; t++) {
-      if (t < (int)T) {
-        const float vo = __fmul_rn(vb[t], __shfl_sync(0xffffffffu, om, (lane & 16) | t));
-        const float vn = __shfl_xor_sync(0xffffffffu, vo, 1);
-        if (!(lane & 1)) {
-          uint32_t cb = f32x2_to_e2m1x2(vo, vn) & 0xffu;
-          cb ^= cb & ~((cb & 0x77u) + 0x77u) & 0x88u;  // (-0 as +0: the nibble 0x8 is the sentinel)
-          sts_u8(wsm + t * 16 + (lane >> 1), cb);
-        }
-      }
-    }
-  }
-  if (XN && !e.baw) {  // bf16(v): in_proj_ba's input
-    uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)par * NT * K + c;
-#pragma unroll
-    for (int t = 0; t < NT; t++) {
-      if (t < (int)T) {
-        const uint16_t hv = __bfloat16_as_ushort(__float2bfloat16(v[t]));
-        xn[t * K] = hv == 0xffffu ? (uint16_t)0x7fffu : hv;
-      }
-    }
-  }
+  for (int t = 0; t < NT; t++) x[t] = t < (int)T ? __fadd_rn(__uint_as_float(ob[t] << 16), __uint_as_float(rb[t])) : 0.f;
   // x for the next finisher's residual (validated copies) and the aux layers' draft rows
   if (XS == 2) {
     uint16_t* const xs = reinterpret_cast<uint16_t*>(e.xs) + (size_t)par * NT * K + c;
@@ -1387,6 +1333,63 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     for (int t = 0; t < NT; t++) sq[t] = __fmul_rn(x[t], x[t]);
     const float sw = rs_sum16(sq, lane);
     if (!(lane & 1)) sts_f32(red + (q * NT + ((lane >> 1) & 15)) * 4, sw);
+  }
+  float (&v)[NT] = x;
+#pragma unroll
+  for (int t = 0; t < NT; t++) {
+    float ctt;
+    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(ctt) : "r"(ct + t * 4));
+    v[t] = __fmul_rn(__fmul_rn(x[t], w1), ctt);
+  }
+  if (KIND == KIND_FP8) {  // (staged [2 groups][NT rows][16 B])
+    const float inv_s = div_full(1.0f, e.gs);
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const uint32_t cb = f32x2_to_e4m3x2(__fmul_rn(v[t], inv_s), 0.f) & 0xffu;
+        sts_u8(wsm + (lane >> 4) * (NT * 16) + t * 16 + (lane & 15), cb == 0xffu ? 0x7fu : cb);
+      }
+    }
+  } else {  // (staged [NT rows][16 B]; the block scales stored by their lanes: lane l of a half holds row l & 15's)
+    const float gs = e.gs, rgs = rcp_approx_ftz(gs), r6 = rcp_approx_ftz(6.0f);
+    const uint32_t blk = h * 8 + 2 * q + (lane >> 4);
+    float ab[NT];  // (v rounded to bf16 in place: its later bf16(v) the same)
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      v[t] = bf16_round(v[t]);
+      ab[t] = fabsf(v[t]);
+    }
+    const int tr = lane & 15;
+    const float am = rs_max16(ab, lane);
+    const __nv_fp8_e4m3 qs(gs * (am * r6));
+    const float sfq = float(qs);
+    const float om = sfq != 0.f ? rcp_approx_ftz(sfq * rgs) : 0.f;
+    if (tr < (int)T) {
+      const uint32_t sv = *reinterpret_cast<const uint8_t*>(&qs);
+      bp[(size_t)(K / 256) * CHUNK_B + sfb_pos(kc, blk, tr)] = (uint8_t)(sv == 0xffu ? 0x7fu : sv);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const float vo = __fmul_rn(v[t], __shfl_sync(0xffffffffu, om, (lane & 16) | t));
+        const float vn = __shfl_xor_sync(0xffffffffu, vo, 1);
+        if (!(lane & 1)) {
+          uint32_t cb = f32x2_to_e2m1x2(vo, vn) & 0xffu;
+          cb ^= cb & ~((cb & 0x77u) + 0x77u) & 0x88u;  // (-0 as +0: the nibble 0x8 is the sentinel)
+          sts_u8(wsm + t * 16 + (lane >> 1), cb);
+        }
+      }
+    }
+  }
+  if (XN && !e.baw) {  // bf16(v): in_proj_ba's input
+    uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)par * NT * K + c;
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      if (t < (int)T) {
+        const uint16_t hv = __bfloat16_as_ushort(__float2bfloat16(v[t]));
+        xn[t * K] = hv == 0xffffu ? (uint16_t)0x7fffu : hv;
+      }
+    }
   }
   // the staged B words to the consumer's B
   __syncwarp();
@@ -1427,7 +1430,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     named_sync(BAR_EPI, 128);  // (the buffers read before the next instruction's copies)
   }
 }
-constexpr int FIN_PC16 = 2;  // (FIN, T > SB) the later parts whose words (FIN_W each: all NT rows) are in flight at once
+constexpr int FIN_PC16 = 1;  // (FIN, T > SB) the later parts whose words (FIN_W each: all NT rows) are in flight at once
 // epilogue_fin's segments at T > SB (the instruction's preamble done by the caller)
 __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& seg, int q, int lane,
                                             uint32_t epoch, uint32_t T, bool builds_b, bool stores_outputs) {
