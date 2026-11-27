@@ -133,9 +133,9 @@ constexpr int SMEM_BYTES = NSTAGE * STAGE_BYTES + 2 * B_SLOT_BYTES + STG_BYTES;
 // sampler and the draft also use as scratch, never while a GEMV's B is in flight), each one K chunk of a stage's B:
 // CHUNK_B codes, then an NVFP4 chunk's scales (SFB_CHUNK, the second half's 32-row tcgen05.cp reaching 512 bytes past
 // its start), bulk-copied by the B issuer from the operand published in global memory
-constexpr int NB = 16;
+constexpr int NB = 16;  // (a power of 2: a position's slot and phase by its bits)
 constexpr int BR_SLOT = (CHUNK_B + SFB_HALF + 512 + 127) / 128 * 128;
-static_assert(NB * BR_SLOT <= 2 * B_SLOT_BYTES, "the B ring in the B region");
+static_assert(NB * BR_SLOT <= 2 * B_SLOT_BYTES && (NB & (NB - 1)) == 0, "the B ring in the B region");
 // (M2: the B region's size still follows B_CHUNKS resident chunks of B_NT rows; past B_NT = 8 it no longer fits next
 // to the weight ring: size it by the ring and its other users)
 static_assert(B_NT == 8, "the B region: two B_SLOT_BYTES");
@@ -464,12 +464,13 @@ __device__ __noinline__ void b_sentinel_check(const uint8_t* slot, int kind, uin
 }
 #endif
 // Warp W_MMA: one elected lane issues the whole instruction in one run (the segment and stage loops, their waits, every
-// tcgen05 op); the other lanes advance cc (ring stages), seg (M-tile segments: the two accumulator buffers) and br (B
-// ring slots: a stage's B chunk, codes then an NVFP4 chunk's scales, streamed by the B issuer in stage order) past it.
+// tcgen05 op); the other lanes advance cc (ring stages), seg (M-tile segments: the two accumulator buffers) and bn (B
+// ring positions: a stage's B chunk, codes then an NVFP4 chunk's scales, streamed by the B issuer in stage order; slot
+// bn % NB, phase (bn / NB) & 1: one register) past it.
 // np, t_park, pk0: its parked stages; bbar: B-ready's barrier (phase bph); T, bval (MK_DEBUG_BSENT): rows, validated
 template <int KIND>
 __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& cc, RingPos& seg,
-                                          RingPos& br, uint32_t np = 0, uint32_t t_park = 0, uint32_t pk0 = 0,
+                                          uint32_t& bn, uint32_t np = 0, uint32_t t_park = 0, uint32_t pk0 = 0,
                                           uint64_t* bbar = nullptr, uint32_t bph = 0, uint32_t T = 0, bool bval = false) {
   const uint32_t spm = stages_per_mtile(d), kc0 = in.r0 % spm, nst = in.r1 - in.r0;
   constexpr uint32_t PCOLS = KIND == KIND_NVFP4 ? PARK_NV_COLS : PARK_F8_COLS;
@@ -483,13 +484,14 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
     const uint32_t s_hi = (128 >> 4) | (1u << 14), sb_lo0 = (smem_u32(sm.bring + CHUNK_B) >> 4) & 0x3FFF;
     const uint32_t sa_lo0 = (smem_u32(sm.stages + A_BYTES) >> 4) & 0x3FFF;
     constexpr uint32_t B_KSTEP = (2 * B_GS) >> 4, SB16 = STAGE_BYTES >> 4;  // (a k-step: 32 bytes of K, two groups)
-    RingPos r = cc, sg = seg, b = br;
+    RingPos r = cc, sg = seg;
+    uint32_t b = bn;
     r.advance(np, NSTAGE);  // (the parked stages' ring positions)
     // the stage's B: ring slot b, landed on bfull (every stage, the parked ones too), released by a commit on bempty
     auto b_wait = [&]() {
-      mbar_wait(&sm.bfull[b.slot], b.phase);
+      mbar_wait(&sm.bfull[b % NB], (b / NB) & 1);
 #ifdef MK_DEBUG_BSENT
-      if (bval) b_sentinel_check(sm.bring + b.slot * BR_SLOT, KIND, T);
+      if (bval) b_sentinel_check(sm.bring + (b % NB) * BR_SLOT, KIND, T);
 #endif
     };
     uint32_t sc = 0;        // the stage's NVFP4 scale slot ((instruction stage) & 1)
@@ -514,11 +516,11 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
           for (uint32_t j = 0; j < m; j++) {
             b_wait();
             tc_fence_after();
-            const uint32_t b_lo = b_lo0 + b.slot * (BR_SLOT >> 4);
+            const uint32_t b_lo = b_lo0 + (b % NB) * (BR_SLOT >> 4);
             uint32_t ss = 0, sfa = 0;
             if (KIND == KIND_NVFP4) {
               ss = sm.tmem + T_SC + sc * SC_COLS;
-              const uint32_t sb = sb_lo0 + b.slot * (BR_SLOT >> 4);
+              const uint32_t sb = sb_lo0 + (b % NB) * (BR_SLOT >> 4);
               // the B scales: k-steps 0, 1 at columns 16, 18, k-steps 2, 3 at columns 20, 22
               tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | sb);
               tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (sb + (SFB_HALF >> 4)));
@@ -531,8 +533,8 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
               if (KIND == KIND_NVFP4) tc_mma_nvf4_ts(t_d, ta + 8 * q, bd, IDESC_NVF4, acc, sfa + 4 * q, ss + 16 + 2 * q);
               else tc_mma_f8_ts(t_d, ta + 8 * q, bd, IDESC_F8, acc);
             }
-            tc_commit(&sm.bempty[b.slot]);
-            b.next(NB);
+            tc_commit(&sm.bempty[b % NB]);
+            b++;
             p++;
             ta += PCOLS;
             sc ^= 1u;
@@ -551,13 +553,13 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
         do {
           b_wait();
           tc_fence_after();
-          const uint32_t a_lo = a_lo0 + r.slot * SB16, b_lo = b_lo0 + b.slot * (BR_SLOT >> 4);
+          const uint32_t a_lo = a_lo0 + r.slot * SB16, b_lo = b_lo0 + (b % NB) * (BR_SLOT >> 4);
           uint32_t ss = 0;
           // NVFP4: the stage's scales into its scale slot right before its MMAs (tcgen05.cp of the ring slot's
           // weight-scale atoms and the chunk's B scales), executed in order with the MMAs: the slots need no barrier
           if (KIND == KIND_NVFP4) {
             ss = sm.tmem + T_SC + sc * SC_COLS;
-            const uint32_t sb = sb_lo0 + b.slot * (BR_SLOT >> 4), sa = sa_lo0 + r.slot * SB16;
+            const uint32_t sb = sb_lo0 + (b % NB) * (BR_SLOT >> 4), sa = sa_lo0 + r.slot * SB16;
             tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | sb);
             tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (sb + (SFB_HALF >> 4)));
 #pragma unroll
@@ -573,9 +575,9 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
             else tc_mma_bf16(t_d, ad, bd, IDESC_BF16, acc);
           }
           tc_commit(&sm.empty[r.slot]);
-          tc_commit(&sm.bempty[b.slot]);
+          tc_commit(&sm.bempty[b % NB]);
           r.next(NSTAGE);
-          b.next(NB);
+          b++;
           sc ^= 1u;
           i++;
         } while (i < lim && mbar_test(&sm.full[r.slot], r.phase));
@@ -592,7 +594,7 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
   const uint32_t nseg = nst == 0 ? 0u : 1u + (nst - n0 + spm - 1) / spm;
   cc.advance(nst, NSTAGE);
   seg.advance(nseg, 2);
-  br.advance(nst, NB);
+  bn += nst;
 }
 
 // ------------------------------------------------------------------------------------------------ epilogue
@@ -2359,7 +2361,8 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);           \
   const uint32_t d_epoch = *reinterpret_cast<const volatile uint32_t*>(&dho.epoch)
   // ring positions, replayed identically by each role: stages, NVFP4 stages, segments, GEMV instructions (B buffers)
-  RingPos cc, seg, xg, br;
+  RingPos cc, seg, xg;
+  uint32_t bn = 0;  // B ring positions (slot bn % NB, phase (bn / NB) & 1)
   // (each warpgroup's setmaxnreg dominates its roles' code: ptxas allocates a region by the setmaxnreg dominating it)
   if (warp >= W_PROD && warp < W_PRO0) {  // warpgroup 1: the TMA / MMA / TMEM roles
   asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(REG_LO));
@@ -2456,9 +2459,9 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       constexpr uint32_t T = 0;
       constexpr bool bval = false;
 #endif
-      if (d.kind == KIND_NVFP4) mma_gemv2<KIND_NVFP4>(in, d, sm, cc, seg, br, np, t_park, pk0, bbar, xg.phase, T, bval);
-      else if (d.kind == KIND_FP8) mma_gemv2<KIND_FP8>(in, d, sm, cc, seg, br, np, t_park, pk0, bbar, xg.phase, T, bval);
-      else mma_gemv2<KIND_BF16>(in, d, sm, cc, seg, br);
+      if (d.kind == KIND_NVFP4) mma_gemv2<KIND_NVFP4>(in, d, sm, cc, seg, bn, np, t_park, pk0, bbar, xg.phase, T, bval);
+      else if (d.kind == KIND_FP8) mma_gemv2<KIND_FP8>(in, d, sm, cc, seg, bn, np, t_park, pk0, bbar, xg.phase, T, bval);
+      else mma_gemv2<KIND_BF16>(in, d, sm, cc, seg, bn);
       if (elect_one()) tc_commit(&sm.xempty[xg.slot]);  // the next prologue's B-ready on this barrier may arrive
       __syncwarp();
       xg.next(2);
@@ -2501,14 +2504,14 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       const ChunkRange cr = chunk_range(in, d);
       uint32_t kc = cr.kc0;
       for (uint32_t k = 0; k < in.r1 - in.r0; k++) {
-        if (br.n >= NB) mbar_wait(&sm.bempty[br.slot], br.phase ^ 1);
-        uint8_t* dst = sm.bring + br.slot * BR_SLOT;
-        uint64_t* bar = &sm.bfull[br.slot];
+        if (bn >= NB) mbar_wait(&sm.bempty[bn % NB], ((bn / NB) & 1) ^ 1);
+        uint8_t* dst = sm.bring + (bn % NB) * BR_SLOT;
+        uint64_t* bar = &sm.bfull[bn % NB];
         mbar_expect_tx(bar, nv ? CHUNK_B + SFB_CHUNK : CHUNK_B);
         bulk_g2s(dst, act + (size_t)kc * CHUNK_B, CHUNK_B, bar);
         if (nv) bulk_g2s(dst + CHUNK_B, sc + (size_t)kc * SFB_CHUNK, SFB_CHUNK, bar);
         if (++kc == cr.spm) kc = 0;
-        br.next(NB);
+        bn++;
       }
     }
   }
