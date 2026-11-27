@@ -758,7 +758,7 @@ __device__ void ss_phase_a(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a
   if (chunk == 0 && tid == 0 && !is_dry_run) {
     // (a tree's rows, no draft logits: no draft token, no test; tree_sample.cuh)
     const int64_t dtok = a.draft ? ss_draft_token(a, row) : -1, t = max(dtok, (int64_t)0);
-    a.facts[row] = SsFact{dtok, a.positions[a.logits_indices[row]], ss_target(a, row, t),
+    a.facts[row] = SsFact{dtok, a.draft ? a.positions[a.logits_indices[row]] : 0, ss_target(a, row, t),
                           a.draft ? ss_draft(a, min(row, K - 1), t) : 0.f, {0.f, 0.f}};
   }
   g.sync();  // (sh.bar initialized)
