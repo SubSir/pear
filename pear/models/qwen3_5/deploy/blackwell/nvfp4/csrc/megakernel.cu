@@ -35,12 +35,13 @@ constexpr int W_EPI0 = 0, W_PROD = 4, W_MMA = 5, W_PRO0 = 8;
 constexpr int NPRO = (NW - W_PRO0) * 32;  // prologue threads
 // the epilogue warpgroup takes the budget's remainder in a setmaxnreg region of its own: below REG_EPI its instruction
 // loop, FIN's poll buffer and the consumers' epilogue code spill to local memory (its NT accumulator columns need 96)
-constexpr int REG_LAUNCH = 128, REG_LO = 56, REG_EPI = 120, REG_HI = 168;
+// (N = 16: 136, past the launch's 128 by setmaxnreg.inc, from the prologue's 168 -> 160: the 16-row epilogues spill less)
+constexpr int REG_LAUNCH = 128, REG_LO = 56, REG_EPI = 136, REG_HI = 160;
 static_assert(4 * 32 * REG_LO + 4 * 32 * REG_EPI + NPRO * REG_HI <= NTHREADS * REG_LAUNCH, "register budget");
 // the draft's phase after the step (DREG_*): the prologue warps give registers back (setmaxnreg.dec), then the
 // epilogue's finishers take DREG_EPI from the pool (setmaxnreg.inc waits for it); warpgroup 1 keeps REG_LO (an .inc
 // there hangs the launch: its idle warps reach it at the start); the step keeps a split of its own
-constexpr int DREG_EPI = 120, DREG_HI = 160;
+constexpr int DREG_EPI = 136, DREG_HI = 160;
 static_assert(4 * 32 * REG_LO + 4 * 32 * DREG_EPI + NPRO * DREG_HI <= NTHREADS * REG_LAUNCH, "the draft's budget");
 static_assert(DREG_HI <= REG_HI && DREG_EPI >= REG_EPI && NPRO * (REG_HI - DREG_HI) >= 4 * 32 * (DREG_EPI - REG_EPI),
               "the transition: the prologue warps' release covers the epilogue's increase");
@@ -3315,7 +3316,8 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     }
   }
   } else if (warp < W_PROD) {  // warpgroup 0: the epilogue
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(REG_EPI));
+    if constexpr (REG_EPI > REG_LAUNCH) asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(REG_EPI));
+    else asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(REG_EPI));
     const int ept = threadIdx.x - W_EPI0 * 32;
     MK_ROLE_RANGE;
     // the instruction's done, op and aux words kept in shared memory for the count after the epilogue (in registers
@@ -3350,7 +3352,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       }
     }
     if (a_param.draft) {  // the draft's phase: the finishers' registers, once the prologue warps have released theirs
-      asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(DREG_EPI));
+      if constexpr (DREG_EPI > REG_EPI) asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(DREG_EPI));
       draft_sync();
       draft_sync();
       const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, &epi_count);
@@ -3697,7 +3699,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       }
     }
     if (a_param.draft) {  // the draft's phase: the workers' registers, the rest back to the pool (before any wait)
-      asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(DREG_HI));
+      if constexpr (DREG_HI < REG_HI) asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(DREG_HI));
       draft_sync();
       draft_sync();
       const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, &epi_count);
