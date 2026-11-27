@@ -28,6 +28,8 @@ def main():
     import os
 
     B.POS = int(os.environ.get("INT_POS", B.POS))  # (a position whose step rows cross a KV page / block boundary)
+    if os.environ.get("INT_CHAIN16"):  # (a 16-node chain: depth 15, the T = 16 chain's rows)
+        PARENT[:] = list(range(-1, 15))
     import types
 
     BlackwellNvfp4Extension.load()
