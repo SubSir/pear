@@ -93,7 +93,7 @@ def norm_rope(x, w, cs):
 class Case:
     def __init__(self, ext, P, T, par, ns, kbs, seed, dev, nt, b_nt, b_gs):
         g = torch.Generator(device=dev).manual_seed(seed)
-        self.P, self.T, self.par, self.ns, self.kbs, self.nt = P, T, par, ns, kbs, nt
+        self.P, self.T, self.par, self.ns, self.kbs, self.nt, self.seed = P, T, par, ns, kbs, nt, seed
         bt, kbm = 1 << kbs, MB >> kbs
         L = P + T
         nmb = (L + MB - 1) // MB
@@ -212,21 +212,24 @@ class Case:
         assert err < 2e-2, f"attention output: rel err {err}"
         return err
 
+    def act_codes(self):
+        """The FP8 operand's codes [T][HQ * D] (from the B layout of B_NT rows)."""
+        Dn = torch.arange(HQ * D, device=self.act.device)
+        t = torch.arange(self.T, device=self.act.device)[:, None]
+        return self.act[(Dn // 128) * (self.b_nt * 128) + ((Dn % 128) // 16) * self.b_gs + t * 16 + Dn % 16]
+
     def check_combine(self):
         """The FP8 operand against the kernel's own partials merged (bf16, the gate, 1 / s_in, e4m3)."""
         T = self.T
         o = self.merged().to(torch.bfloat16).float()  # [T][HQ][D]
         gate = torch.stack([self.qkv[:, qh * 2 * D + D : qh * 2 * D + 2 * D] for qh in range(HQ)], 1)
         ref = (o * torch.sigmoid(gate) / S_IN).clamp(-448, 448).reshape(T, HQ * D)
-        Dn = torch.arange(HQ * D, device=o.device)
-        t = torch.arange(T, device=o.device)[:, None]
-        off = (Dn // 128) * (self.b_nt * 128) + ((Dn % 128) // 16) * self.b_gs + t * 16 + Dn % 16
-        got = self.act[off].view(torch.float8_e4m3fn).float()
+        got = self.act_codes().view(torch.float8_e4m3fn).float()
         exp = ref.to(torch.float8_e4m3fn)
-        codes = (got.to(torch.float8_e4m3fn).view(torch.uint8).int() - exp.view(torch.uint8).int()).abs()
-        bad = (codes > 1).sum().item()
-        assert bad == 0, f"combine: {bad} values off by more than one e4m3 code"
-        return (codes > 0).float().mean().item()
+        # (one e4m3 step either way: the gate's sigmoid and the division round differently; near 0 a sign flip)
+        bad = (got - ref).abs() > torch.maximum(ref.abs() * 0.13, torch.full_like(ref, 2.0**-8))
+        assert not bad.any(), f"combine: off by more than one e4m3 step: got {got[bad][:8]} ref {ref[bad][:8]}"
+        return (got != exp.float()).float().mean().item()
 
 
 def check_kvc(ext, c, rng):
@@ -268,19 +271,43 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", help="an older checkout's pear/models/qwen3_5/deploy/blackwell: chain mode bit-exact vs it")
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--nt16", action="store_true", help="the headers at ATT_NT = B_NT = 16 (a patched copy)")
     ap.add_argument("--random", type=int, default=0, help="random (P, T, splits, kernel block) cases after the fixed ones")
     ap.add_argument("--inc", default=str(BLACKWELL), help="(debug) the checkout tested")
     args = ap.parse_args()
     dev = torch.device("cuda")
-    ext = build("attn_tree_harness" if args.inc == str(BLACKWELL) else "attn_tree_harness_inc", args.inc,
-                base=args.inc != str(BLACKWELL))
+    if args.nt16:  # (until the megakernel's N = 16: a copy of the checkout's headers at B_NT = 16)
+        import shutil
+        import tempfile
+
+        inc = Path(tempfile.mkdtemp(prefix="attn16_")) / "blackwell"
+        shutil.copytree(BLACKWELL, inc, ignore=shutil.ignore_patterns("__pycache__", "draft"))
+        for f, a, b in (("nvfp4/csrc/common.cuh", "B_NT = 8;", "B_NT = 16;"),):  # (attention.cuh: ATT_NT = B_NT)
+            text = (inc / f).read_text()
+            assert text.count(a) == 1, (f, a)
+            (inc / f).write_text(text.replace(a, b))
+        ext = build("attn_tree_harness16", inc)
+    else:
+        ext = build("attn_tree_harness" if args.inc == str(BLACKWELL) else "attn_tree_harness_inc", args.inc,
+                    base=args.inc != str(BLACKWELL))
     nt, b_nt, b_gs, _, _ = ext.consts()
     print(f"ATT_NT={nt} B_NT={b_nt}")
     rng = random.Random(0)
     base = build("attn_tree_harness_base", args.base, base=True) if args.base else None
+    # --nt16: steps of T <= 8 also by the ATT_NT = 8 build, the same kv rows and o_proj operand bit for bit
+    e8 = build("attn_tree_harness", BLACKWELL) if args.nt16 else None
+
+    def vs8(c):
+        if e8 is None or c.T > 8:
+            return ""
+        c8 = Case(e8, c.P, c.T, c.par, c.ns, c.kbs, c.seed, dev, 8, 8, 128)
+        c8.run(e8)
+        assert torch.equal(c.kv.view(torch.int16), c8.kv.view(torch.int16)), "kv rows != the ATT_NT = 8 build's"
+        assert torch.equal(c.act_codes(), c8.act_codes()), "o_proj operand != the ATT_NT = 8 build's"
+        return " ==nt8"
 
     cases = []  # (P, T, ns, kbs)
-    for T in sorted({1, 3, min(5, nt), nt}):
+    for T in sorted({1, 3, min(5, nt), 8, nt}):
         for P, ns, kbs in ((0, 1, 6), (17, 2, 6), (120, 4, 5), (900, 8, 6), (5000, 37, 5), (2000, 40, 6), (63, 3, 6)):
             cases.append((P, T, ns, kbs))
     if args.quick:
@@ -294,6 +321,7 @@ def main():
         c0.run(ext)
         e_kv, e_at, f_cb = c0.check_kv(), c0.check_attn(), c0.check_combine()
         msg = f"P={P:5d} T={T:2d} ns={ns:2d} kb={1 << kbs}: chain kv {e_kv:.1e} attn {e_at:.1e} fp8-diff {f_cb:.3f}"
+        msg += vs8(c0)
         if base is not None:
             cb = Case(base, P, T, None, ns, kbs, seed, dev, nt, b_nt, b_gs)
             cb.run(base)
@@ -308,6 +336,7 @@ def main():
                 ct = Case(ext, P, T, tree_random(T, rng), ns, kbs, seed + 7 * k, dev, nt, b_nt, b_gs)
                 ct.run(ext)
                 e_kv, e_at, f_cb = ct.check_kv(), ct.check_attn(), ct.check_combine()
+                msg += vs8(ct)
                 path = check_kvc(ext, ct, rng)
                 msg += f" | tree{ct.par} kv {e_kv:.1e} attn {e_at:.1e} kvc{path}"
         print(msg, flush=True)
