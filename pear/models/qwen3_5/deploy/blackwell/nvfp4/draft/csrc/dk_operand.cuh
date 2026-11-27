@@ -111,7 +111,7 @@ __device__ __forceinline__ void load_x16(const GemvDesc& d, const DkArgs& a, con
 template <int SRC>
 __device__ __forceinline__ int row_token(const DkArgs& a, int t) {
   if constexpr (SRC == B_FINAL) return t + 1 < QB ? t + 1 : -1;
-  if constexpr (SRC == B_AUX) return (uint32_t)t < a.step.n_ctx ? t : -1;
+  if constexpr (SRC == B_AUX) return (uint32_t)t < a.step.n_ctx ? (a.step.path ? __ldcg(a.step.path + t) : t) : -1;
   return t;
 }
 
