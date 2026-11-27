@@ -337,6 +337,8 @@ def main():
     maxb = max(a.budgets)
     per_b = {b: [] for b in a.budgets}
     per_b["chain_greedy8"] = []
+    per_b["ceiling_top16"] = []  # every path through the selector's 16 candidates per depth (unlimited budget)
+    per_b["ceiling_top64"] = []  # every path through the draft logits' top 64 per depth
     real_chain = []
     shapes = [tuple(int(x) for x in sh.split(",")) for sh in a.shapes] if a.temperature > 0 and not a.skip_sampled else []
     per_shape = {sh: [] for sh in shapes}
@@ -380,6 +382,13 @@ def main():
             while m < D and g[m] < math.inf:
                 m += 1
             tables["chain_greedy8"][s] = m
+            for key, cands in (("ceiling_top16", cand), ("ceiling_top64", None)):
+                if cands is None:
+                    cands = lattice_scored(draft, target, feats, ids, s, a.temperature, "marginal", 1.0, 64)[2]
+                m = 0
+                while m < D and truth[m] >= 0 and truth[m] in cands[m].tolist():
+                    m += 1
+                tables[key][s] = m
             if shapes:  # per depth on the trajectory path: continue probabilities by width
                 rows = []
                 for d in range(D):
