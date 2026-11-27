@@ -6,8 +6,18 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "common.cuh"
+#define SS_CHUNK_VECS 4096  // (the megakernel's at B_NT = 16: one item an SM at B = 16)
 #include "../../common/csrc/step.cuh"
 #include "../../common/csrc/logprobs.cuh"
+__device__ uint64_t g_tree_stamps[8];  // (CTA 0's stamps inside the tree phases: TREE_STAMP)
+__device__ __forceinline__ void tree_stamp_dev(int i) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    g_tree_stamps[i] = t;
+  }
+}
+#define TREE_STAMP(i) tree_stamp_dev(i)
 #include "../../common/csrc/tree_sample.cuh"
 
 using namespace mk;
@@ -69,10 +79,10 @@ __global__ void __launch_bounds__(NTH, 1) step_kernel(const __grid_constant__ La
       g.sync();
       ss_phase_a(g, sh, L.a, item, false);
     } else {
-      tree_phase_a(g, sh, L.a, L.ta, item, false);
+      tree_phase_a(g, sh, L.a, L.ta, item, L.n_items, L.nsm, false);
     }
     g.sync();
-    if (L.mode == M_CHAIN && g.tid == 0) mbar_inval(&sh.bar);  // (tree_phase_a's own)
+    if (L.mode == M_CHAIN && g.tid == 0 && item < L.a.T * L.a.chunks) mbar_inval(&sh.bar);  // (tree_phase_a's own)
     g.sync();
   }
   grid_barrier(g, L, 0);
@@ -142,7 +152,8 @@ static Launch make_launch(int64_t mode, torch::Tensor logits, torch::Tensor draf
   L.ta.gmax = reinterpret_cast<unsigned long long*>(scratch[12].data_ptr());
   L.bar = reinterpret_cast<uint32_t*>(scratch[13].data_ptr());
   L.stamps = reinterpret_cast<uint64_t*>(scratch[14].data_ptr());
-  L.mode = (int)mode, L.nsm = (int)nsm, L.n_items = (int)(T * chunks);
+  // (A's items: rounds of nsm, as the schedule's instructions; the items past T * chunks idle)
+  L.mode = (int)mode, L.nsm = (int)nsm, L.n_items = (int)((T * chunks + nsm - 1) / nsm * nsm);
   return L;
 }
 
@@ -222,9 +233,17 @@ std::vector<torch::Tensor> draws(int64_t mode, torch::Tensor scores, torch::Tens
 
 int64_t smem_bytes() { return (int64_t)sizeof(SsSmem<NTH>); }
 
+// the last launch's stamps (ns): 0..3 the phases' (Launch::stamps), 4.. TREE_STAMP's
+std::vector<int64_t> tree_stamps() {
+  uint64_t h[8];
+  TORCH_CHECK(cudaMemcpyFromSymbol(h, g_tree_stamps, sizeof(h)) == cudaSuccess);
+  return std::vector<int64_t>(h, h + 8);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("run", &run);
   m.def("build", &build);
   m.def("draws", &draws);
   m.def("smem_bytes", &smem_bytes);
+  m.def("tree_stamps", &tree_stamps);
 }

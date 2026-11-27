@@ -41,6 +41,7 @@ STG_BYTES = 40960  # the kernel's prologue staging buffer (bytes)
 K_NORM = 5120  # the hidden size: the RMSNorm prologues' length (megakernel.cu K_NORM)
 NVFP4_BLOCK = 16  # values per NVFP4 scale
 B_NT = 8  # the GEMV width: B rows, the MMAs' N (common.cuh B_NT)
+SS_CHUNK_ELEMS = LP_CHUNK_ELEMS * (2 if B_NT >= 16 else 1)  # megakernel.cu SS_CHUNK_VECS: the spec sampler's chunk
 NT = 8  # token rows of every activation (megakernel.cu NT): the step's T <= NT tokens, then unused rows
 assert NT <= B_NT and B_NT % 8 == 0
 CHUNK_B = B_NT * STAGE_BYTES  # one 128-byte K chunk of the B operand (all B_NT rows)
@@ -754,9 +755,9 @@ class Schedule:
         # done its nucleus and test; B: a slice of the vocabulary per SM; C: the resampled token on SM 0. A tree step
         # (tree_sample.cuh) of nt rows: a_items items of A, a pass of nsm per instruction of each SM (B = 16: two)
         nt, V = logits.shape
-        passes = math.ceil(nt * math.ceil(V / LP_CHUNK_ELEMS) / self.nsm)
+        passes = math.ceil(nt * math.ceil(V / SS_CHUNK_ELEMS) / self.nsm)
         a_items = passes * self.nsm
-        assert (a_items // nt) * LP_CHUNK_ELEMS >= V and self.nsm * SS_SLICE_ELEMS >= V and V < SS_MAX_VOCAB
+        assert (a_items // nt) * SS_CHUNK_ELEMS >= V and self.nsm * SS_SLICE_ELEMS >= V and V < SS_MAX_VOCAB
 
         device = self.device
         scratch = [
