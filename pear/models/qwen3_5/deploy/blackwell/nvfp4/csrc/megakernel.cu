@@ -1671,15 +1671,18 @@ __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint
 __device__ __noinline__ void stage_pub(const uint8_t* act, uint32_t nv, uint32_t K, uint32_t nck, uint32_t kc0, uint32_t n1,
                                        int pt, uint32_t T, bool is_dry, const BHead& h) {
   static_assert(NPRO % B_NT == 0, "one row per thread");
-  const ChunkRange cr{0u, nck, kc0, n1};
-  if (B_NT == 16 && T == 8) {  // (a chain step on the 16-row build: the 8 rows' words over every thread)
-    if (nv) shared_b_words_nv<8>(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
-    else shared_b_words<false, 8>(act, cr, pt, is_dry, h);
-    return;
-  }
   if ((uint32_t)pt % B_NT >= T) return;
+  const ChunkRange cr{0u, nck, kc0, n1};
   if (nv) shared_b_words_nv(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
   else shared_b_words<false>(act, cr, pt, is_dry, h);
+}
+// a T = 8 step on the 16-row build: the 8 rows' words over every prologue thread (a function of its own, laid out
+// after the others: the T = 16 path's code unchanged; its mangled name sorts last)
+__device__ __noinline__ void zstagepub(const uint8_t* act, uint32_t nv, uint32_t K, uint32_t nck, uint32_t kc0, uint32_t n1,
+                                       int pt, bool is_dry, const BHead& h) {
+  const ChunkRange cr{0u, nck, kc0, n1};
+  if (nv) shared_b_words_nv<8>(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
+  else shared_b_words<false, 8>(act, cr, pt, is_dry, h);
 }
 // the head's stages of an instruction (prologue, MMA issuer and B issuer agree): a validated PRO_ACT operand's first
 // chunks (stage k < H: chunk slot k)
@@ -1691,8 +1694,9 @@ __device__ __forceinline__ uint32_t head_stages(const Instr& in, const OpDesc& d
 __device__ __forceinline__ void stage_pub(const Instr& in, const OpDesc& d, int pt, uint32_t epoch, uint32_t T,
                                           bool is_dry = false, const BHead& h = BHead{nullptr, 0u}) {
   const ChunkRange cr = chunk_range(in, d);
-  stage_pub(reinterpret_cast<const uint8_t*>(d.in0) + (epoch & 1) * d.act_stride, d.kind == KIND_NVFP4, d.K, cr.nck,
-            cr.kc0, cr.n1, pt, T, is_dry, h);
+  const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0) + (epoch & 1) * d.act_stride;
+  if (B_NT == 16 && T == 8) zstagepub(act, d.kind == KIND_NVFP4, d.K, cr.nck, cr.kc0, cr.n1, pt, is_dry, h);
+  else stage_pub(act, d.kind == KIND_NVFP4, d.K, cr.nck, cr.kc0, cr.n1, pt, T, is_dry, h);
 }
 
 // ---- the RMSNorm prologues (K = K_NORM): per token row, groups of 4 consecutive values per thread
