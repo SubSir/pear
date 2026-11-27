@@ -941,16 +941,16 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
   const int XS = e.xs ? (e.x_bf16 ? 2 : 1) : 0;
   cp_async_wait_all();  // (this lane's residual copies)
   __syncwarp();
-  uint32_t rb[NT];
   const uint32_t bpv = RB16 ? 2u : 4u;
   const uint8_t* const rsrc = (e.rin ? reinterpret_cast<const uint8_t*>(e.rin) + (size_t)par * NT * K * bpv
                                      : reinterpret_cast<const uint8_t*>(e.res_in)) + (size_t)c * bpv;
-  auto read_res = [&]() {
+  // a sub-block's residual values (rows t0 + t): sub-block 0 staged (rows < SB), the others from L2
+  auto read_res = [&](int t0, uint32_t (&rb)[SB]) {
 #pragma unroll
-    for (int t = 0; t < NT; t++) {
-      if (t >= SB) {  // (rows past the staged sub-block: T > SB, from L2; a validated copy re-polled below)
-        if (t < (int)T) {
-          const uint8_t* const p = rsrc + (size_t)t * K * bpv;
+    for (int t = 0; t < SB; t++) {
+      if (t0 > 0) {  // (T > SB: from L2; a validated copy re-polled by the caller)
+        if (t0 + t < (int)T) {
+          const uint8_t* const p = rsrc + (size_t)(t0 + t) * K * bpv;
           if (RB16) {
             const uint32_t w = ld_relaxed(reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p) & ~(uintptr_t)3));
             rb[t] = ((reinterpret_cast<uintptr_t>(p) & 2) ? (w >> 16) : (w & 0xffffu)) << 16;
@@ -967,20 +967,13 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
       }
     }
   };
-  read_res();
-  if (e.rin) {  // (validated copies: the values still at the sentinel re-polled, out of line)
-    auto has_stale = [&]() {
-      bool stale = false;
+  // (validated copies: the values still at the sentinel re-polled, out of line for the staged rows)
+  auto has_stale = [&](int t0, const uint32_t (&rb)[SB]) {
+    bool stale = false;
 #pragma unroll
-      for (int t = 0; t < NT; t++) stale |= t < (int)T && (RB16 ? (rb[t] >> 16) == 0xffffu : rb[t] == ~0u);
-      return stale;
-    };
-    while (__builtin_expect(has_stale(), 0)) {
-      xs_repoll(wsm, rsrc, K * bpv, T, RB16, lane);
-      read_res();
-    }
-  }
-  __syncwarp();  // (the residual rows read before the B words take the buffer)
+    for (int t = 0; t < SB; t++) stale |= t0 + t < (int)T && (RB16 ? (rb[t] >> 16) == 0xffffu : rb[t] == ~0u);
+    return e.rin && stale;
+  };
   uint8_t* const bp = reinterpret_cast<uint8_t*>(e.b) + (size_t)par * e.b_stride;
   const uint32_t ct = smem_u32(shared_b_sm(sm)) + SHARED_B_CT_OFF + q * NT * 4;
   uint32_t w1b;  // (this channel's norm weight, bf16, copied with the residual rows)
@@ -994,10 +987,17 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
   for (int sb = 0; sb < NSB; sb++) {
     const int t0 = sb * SB;
     if (t0 >= (int)T) break;
+    uint32_t rb[SB];
+    read_res(t0, rb);
+    while (__builtin_expect(has_stale(t0, rb), 0)) {
+      if (t0 == 0) xs_repoll(wsm, rsrc, K * bpv, T, RB16, lane);
+      read_res(t0, rb);
+    }
+    if (t0 == 0) __syncwarp();  // (the staged residual rows read before the B words take the buffer)
     float x[SB], v[SB];
 #pragma unroll
     for (int t = 0; t < SB; t++) {
-      x[t] = t0 + t < (int)T ? __fadd_rn(__uint_as_float(ob[t0 + t] << 16), __uint_as_float(rb[t0 + t])) : 0.f;
+      x[t] = t0 + t < (int)T ? __fadd_rn(__uint_as_float(ob[t0 + t] << 16), __uint_as_float(rb[t])) : 0.f;
       float ctt;
       asm volatile("ld.shared.f32 %0, [%1];" : "=f"(ctt) : "r"(ct + (t0 + t) * 4));
       v[t] = __fmul_rn(__fmul_rn(x[t], w1), ctt);
