@@ -7,9 +7,10 @@ replay commits the accepted part (ns tokens) of the step under test. Checks:
     running states of the GDN layers before the first attention layer (0..2: attention is not tree-masked here)
     bit-identical, and their record windows (the conv windows after the path).
 
-  PYTHONPATH=<checkout> TORCH_EXTENSIONS_DIR=<own dir> python tree/debug/gdn_tree_e2e.py
+  PYTHONPATH=<checkout> TORCH_EXTENSIONS_DIR=<own dir> python tree/debug/gdn_tree_e2e.py [--T 16]  (T <= B_NT)
 """
 
+import argparse
 import sys
 import types
 from pathlib import Path
@@ -24,7 +25,6 @@ from pear.models.qwen3_5.deploy.blackwell.nvfp4 import schedule as SC  # noqa: E
 from pear.models.qwen3_5.deploy.blackwell.nvfp4 import step as S  # noqa: E402
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension  # noqa: E402
 
-T = 8
 GDN_PRE_ATT = (0, 1, 2)  # the GDN layers before the first attention layer (mk_bench.ATT_EVERY)
 
 
@@ -45,7 +45,26 @@ def tree_buf(parent, dev):
     return torch.from_numpy(buf).to(dev)
 
 
+TREES = {  # (parents, an accepted root path), BFS order, depth <= 7
+    8: [([-1, 0, 0, 1, 1, 2, 3, 5], [0, 2, 5, 7]), ([-1, 0, 0, 1, 1, 2, 3, 5], [0, 1, 3, 6]),
+        ([-1, 0, 0, 0, 1, 2, 3, 4], [0, 3, 6]), ([-1, 0, 1, 1, 2, 3, 4, 6], [0, 1, 2, 4, 6, 7]),
+        ([-1, 0, 1, 1, 2, 3, 4, 6], [0, 1, 3, 5])],
+    16: [([-1, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [0, 1, 4, 8, 12]),
+         ([-1, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [0, 3, 7, 11, 15]),
+         ([-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13], [0, 2, 6, 10]),
+         ([-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13], [0, 1, 4, 8, 12]),
+         ([-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13], [0, 2, 5, 9, 13, 15]),
+         ([-1, 0, 1, 2, 3, 4, 5, 6, 6, 5, 4, 3, 2, 1, 0, 14], [0, 1, 2, 3, 4, 5, 6, 7]),
+         ([-1, 0, 1, 2, 3, 4, 5, 6, 6, 5, 4, 3, 2, 1, 0, 14], [0, 1, 2, 3, 4, 5, 9]),
+         ([-1, 0, 1, 2, 3, 4, 5, 6, 6, 5, 4, 3, 2, 1, 0, 14], [0, 14, 15])],
+}
+
+
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--T", type=int, default=8)
+    T = ap.parse_args().T
+    C0 = min(T, 8)  # the prefix's committed tokens (a path has <= 8 nodes: TREE_FRAME)
     BlackwellNvfp4Extension.load()
     dev = torch.device("cuda", 0)
     # the GDN layers' running states and records, in build order
@@ -89,7 +108,7 @@ def main():
         for r, rec in gdn:
             r.zero_()
             rec.zero_()
-        committed = torch.tensor([T], dtype=torch.int32, device=dev)
+        committed = torch.tensor([C0], dtype=torch.int32, device=dev)
         path_t = torch.tensor(path + [0] * (16 - len(path)), dtype=torch.int32, device=dev)
         tb = tree_buf(parent, dev) if parent else None
         out = []
@@ -117,16 +136,15 @@ def main():
     # 1. the chain-shaped tree: the whole step bit-identical to the chain step
     toks = rand_tok(T)
     chain = list(range(-1, T - 1))
-    lc, sc, wc = scenario(toks, None, list(range(T)), T)
-    lt, st, wt = scenario(toks, chain, list(range(T)), T)
+    lc, sc, wc = scenario(toks, None, list(range(C0)), C0)
+    lt, st, wt = scenario(toks, chain, list(range(C0)), C0)
     same = [torch.equal(a.view(torch.int16), b.view(torch.int16)) for a, b in zip(lc, lt)]
     print(f"chain-shaped tree vs chain: logits identical per launch {same}, "
           f"states {[torch.equal(a, b) for a, b in zip(sc, st)]}")
     ok &= all(same)
 
     # 2. branching trees: the committed path's states vs a chain of its tokens
-    for parent, path in (([-1, 0, 0, 1, 1, 2, 3, 5], [0, 2, 5, 7]), ([-1, 0, 0, 1, 1, 2, 3, 5], [0, 1, 3, 6]),
-                         ([-1, 0, 0, 0, 1, 2, 3, 4], [0, 3, 6]), ([-1, 0, 1, 1, 2, 3, 4, 6], [0, 1, 2, 4, 6, 7]), ([-1, 0, 1, 1, 2, 3, 4, 6], [0, 1, 3, 5])):
+    for parent, path in TREES[T]:
         assert path[0] == 0 and all(parent[path[j]] == path[j - 1] for j in range(1, len(path))), path
         toks = rand_tok(T)
         ptoks = torch.cat([toks[path], rand_tok(T - len(path))])
