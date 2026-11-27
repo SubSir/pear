@@ -306,7 +306,7 @@ class DraftSchedule:
 
         desc = len(self.descs) - 1
         for i in range(n_items):
-            self.sm_instrs[i].append(INSTR.pack(Op.ATTN, desc, dep, done_ctr, i, i + 1, 0, 0, i, 0, 0, 0, 0))
+            self.sm_instrs[i % self.nsm].append(INSTR.pack(Op.ATTN, desc, dep, done_ctr, i, i + 1, 0, 0, i, 0, 0, 0, 0))
 
         return done_ctr
 
@@ -411,11 +411,16 @@ class DraftSchedule:
     def bands(self, mtiles: int, kchunks: int, max_chunks: int) -> list[tuple[int, int, int, int]]:
         """Per SM (kb0, kbw, r0, r1): its band's chunks [kb0, kb0 + kbw) and its range of the band's (M tile, chunk)
         stages, in the fewest bands (a divisor of the SM count) of at most max_chunks chunks."""
+        fewest = -(-kchunks // max_chunks)
         n_bands = next(
             divisor
             for divisor in range(1, self.nsm + 1)
             if self.nsm % divisor == 0 and -(-kchunks // divisor) <= max_chunks
         )
+        # an SM count with no divisor near the fewest bands (B300's 148 = 4 x 37: 37 bands of 3 chunks, every tile in
+        # 37 parts) takes the fewest: the bands' SMs are shared by largest remainders below anyway
+        if n_bands > 2 * fewest:
+            n_bands = fewest
         edges = [kchunks * band // n_bands for band in range(n_bands + 1)]
 
         # each band's SMs in proportion to its chunks, by largest remainders, so that the SMs of wide and narrow bands

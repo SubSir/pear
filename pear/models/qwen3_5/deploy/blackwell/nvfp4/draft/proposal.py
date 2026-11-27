@@ -67,8 +67,10 @@ class DraftProposal:
         self.num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.n_layers = len(weights.layers)
         # (the attention: one item per SM, a KV head's keys split over n_splits)
-        self.n_splits = self.num_sms // NKVH
         window_left = window - 1
+        # ponytail: an SM count below 8 * ceil(window / ATT_MAXK) (B300: 148) wraps the extra items onto the first SMs,
+        # behind another head's item (a head's items wait only on each other); give an SM two items' smem if it matters
+        self.n_splits = max(self.num_sms // NKVH, math.ceil((window_left + QB) / ATT_MAXK))
         assert self.n_splits <= ATT_MAX_SPLITS and math.ceil((window_left + QB) / self.n_splits) <= ATT_MAXK
 
         self.fp4_weights = weights.quantized()  # the projections in NVFP4

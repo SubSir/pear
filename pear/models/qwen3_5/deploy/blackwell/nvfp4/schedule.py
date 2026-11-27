@@ -455,6 +455,10 @@ class Schedule:
             if is_exact and not is_aligned and not has_ll_parts and parts > 2:  # (ACC_CNT)
                 penalty = self.SEG_PEN if kind == Kind.NVFP4 else self.SEG_PEN_FP8
                 ranges = self.split_seg(stages, spm, penalty, load or [0] * n_inst)
+                # ponytail: a PRO_COPY_B op (in_proj_z) empty on an SM behind its active twin gets no AUX_TWIN and
+                # hangs the launch; 152 SMs never split it so, B300's 148 do (its last 7 SMs): the even split instead
+                if pro == Pro.COPY_B and stages >= n_inst and any(r0 == r1 for r0, r1 in ranges):
+                    ranges = self.split(stages, n_inst)
                 parts = max(self.parts_per_tile(ranges, spm, mtiles))
                 assert parts > 2
             fmt = AccFmt.CNT if is_exact and parts > 2 else AccFmt.F32
