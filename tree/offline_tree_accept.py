@@ -51,12 +51,11 @@ PROMPTS = [
 
 def prompt_messages(prompt_set, i):
     """The chat messages of prompt i of the set."""
-    if prompt_set == "robot":
-        from robot_prompts import episodes
+    if prompt_set == "generic":
+        return [{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}]
+    from bench_prompts import messages
 
-        eps = episodes()
-        return eps[i % len(eps)]
-    return [{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}]
+    return messages(prompt_set, i)
 
 
 @torch.inference_mode()
@@ -309,8 +308,8 @@ def main():
     ap.add_argument("--draft", required=True)
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--offset", type=int, default=0, help="first prompt index (split a run over processes)")
-    ap.add_argument("--prompt-set", choices=["robot", "generic"], default="robot",
-                    help="robot: the repo's environment prompts (tree/robot_prompts.py); generic: PROMPTS")
+    ap.add_argument("--prompt-set", default="robot",
+                    help="robot | gsm8k | math500 | mt-bench (tree/bench_prompts.py) | generic (PROMPTS)")
     ap.add_argument("--max-new", type=int, default=1024)
     ap.add_argument("--budgets", type=int, nargs="+", default=[8, 16, 32, 64, 128])
     ap.add_argument("--temperature", type=float, default=1.0)
