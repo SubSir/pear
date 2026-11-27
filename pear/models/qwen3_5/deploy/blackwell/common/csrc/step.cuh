@@ -2,6 +2,7 @@
 // positions, paged KV cache blocks and Gated DeltaNet state slots), and OP_BOOK, which writes the V2 runner's inputs.
 #pragma once
 // (after the checkpoint format's csrc/common.cuh, which every includer includes first)
+#include "tree.cuh"
 
 namespace mk {
 
@@ -36,6 +37,9 @@ enum StepRecWord : int {
                      // the V2 runner's num_computed_tokens[row] (asynchronous scheduling: SR_POS is an upper bound)
   SR_ATT_BT = 82,    // [82 + 2g, 83 + 2g] uint64: attention KV cache group g's block-table row on the device (int32
                      // kernel-block ids: the V2 runner's block_tables[g].gpu[row])
+  SR_TREE = 92,      // a tree step's nodes N (its rows: SR_NTOK = N; tree.cuh), 0: a chain step (tree/TREE_IFACE.md)
+  SR_TREE_FLAGS = 93,  // TREE_GREEDY: the step's temperature is 0 (greedy verify)
+  SR_TREE_PTR = 94,  // [94, 95] uint64: the step's TreeBuf (tree.cuh)
   SR_SS = 96,        // [96, 108): the spec sampler's step words (spec_sample.cuh SsStepWord)
   SR_BK = 108,       // [108, 112): the step's inputs written by the launch (BookWord)
   SR_BT = 112,       // the attention layers' block table (manager block ids, host-copied: the one-group synthetic step)
@@ -48,6 +52,7 @@ enum BookWord : int { BK_REQ = 0, BK_ON = 1, BK_PREV = 2, BK_SEQ = 3 };
 constexpr uint32_t PREV_OUT = 1u, PREV_POST = 2u;
 constexpr uint32_t PREV_SLOT_SHIFT = 2, PREV_SLOT_MASK = 3u, PREV_T_SHIFT = 4, PREV_T_MASK = 255u, PREV_REQ_SHIFT = 12;
 constexpr int REC_FLAG_TOKEN_ON_DEVICE = 1, REC_FLAG_POS_ON_DEVICE = 2;  // SR_FLAGS bits
+constexpr int TREE_GREEDY = 1;  // SR_TREE_FLAGS bits
 
 // The record's header (words < SR_BT) is a launch argument, copied by mk_main into each CTA's rec_sh before any read:
 // no host-to-device copy (a copy-engine hop between the prior kernel and the launch) precedes the step. The words from
