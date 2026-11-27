@@ -1448,9 +1448,11 @@ __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d,
     const uint32_t npt = reinterpret_cast<const uint8_t*>(d.p[1])[mt];
     uint32_t* const ws = reinterpret_cast<uint32_t*>(d.fslots) + ((size_t)mt * FIN_MAXP * FIN_W * 128 + row) * 4;
     uint32_t p = 1;
-    if (off != 0) {
-      const uint8_t* const fp = reinterpret_cast<const uint8_t*>(d.fparts) + mt * FIN_MAXP;
-      while (p + 1 < npt && fp[p + 1] <= off) p++;
+    if (off != 0) {  // (the tile's FIN_MAXP first stages in one 8-byte load, not a load per step)
+      static_assert(FIN_MAXP == 8, "one uint2");
+      const uint2 f8 = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(d.fparts) + mt * FIN_MAXP));
+      const uint64_t fw = (uint64_t)f8.y << 32 | f8.x;
+      while (p + 1 < npt && ((fw >> (8 * (p + 1))) & 0xffu) <= off) p++;
     }
     const bool has_row = idx < d.n_out;
     const bool is_finisher = has_row && off == 0 && builds_b;
