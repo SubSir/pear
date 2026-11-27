@@ -20,8 +20,8 @@ from vllm.v1.worker.workspace import use_workspace_lane
 
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.speculator import ProposalLaunch
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import NT, SS_HOST
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import DecodeStep, ModelView
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import SS_HOST
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import TREE_FRAME, DecodeStep, ModelView
 from pear.utils.logging_utils import get_logger
 
 if TYPE_CHECKING:  # annotations only
@@ -120,7 +120,7 @@ class SpecSampler:
             return False
         if rejection_sampler.use_block_verification or speculator is None:
             return False
-        if not self.MIN_ROWS <= logits.shape[0] == input_batch.num_draft_tokens + 1 <= NT:
+        if not self.MIN_ROWS <= logits.shape[0] == input_batch.num_draft_tokens + 1 <= TREE_FRAME:
             return False
 
         sampler, req_idx = rejection_sampler.sampler, int(input_batch.idx_mapping_np[0])
@@ -274,10 +274,10 @@ class DecodeLaunch:
                 raise RuntimeError(f"the decode megakernel cannot run this engine: {reason}")
 
             proposal = ProposalLaunch.ensure(runner)
-            # the kernel is built for verify steps of NT rows: NT - 1 drafts
-            if proposal is None or proposal.nstep + 1 != NT:
+            # vLLM's verify steps are the chain frame of TREE_FRAME rows: TREE_FRAME - 1 drafts (the kernel's rows: NT)
+            if proposal is None or proposal.nstep + 1 != TREE_FRAME:
                 raise RuntimeError(
-                    f"the decode megakernel runs the verify steps of a DFlash 2 draft of {NT - 1} tokens"
+                    f"the decode megakernel runs the verify steps of a DFlash 2 draft of {TREE_FRAME - 1} tokens"
                 )
             BlackwellNvfp4Extension.load()
             cls.step = DecodeStep(view, runner.device, proposal)
@@ -387,7 +387,7 @@ class DecodeLaunch:
             return None, "block copies, structured output or a KV connector"
 
         ((req_id, n),) = scheduler_output.num_scheduled_tokens.items()
-        if n != 1 + len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())) or n > NT:
+        if n != 1 + len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())) or n > TREE_FRAME:
             return (
                 None,
                 f"{n} tokens scheduled ({len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))} drafts)",
