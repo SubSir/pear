@@ -1549,10 +1549,16 @@ struct BHead {
 __device__ __forceinline__ void head_store(const BHead& h, uint32_t l, uint32_t off, const uint4& v) {
   if (l < h.H) *reinterpret_cast<uint4*>(h.buf + l * BR_SLOT + off) = v;
 }
-template <bool NV>
+// a validated operand's word r of a chunk (TT rows a 16-byte group: word r is group r / TT's row r % TT) as its byte
+// offset in the chunk ([group][B_NT rows][16 bytes]; TT < B_NT: only the step's rows, every prologue thread busy)
+template <int TT>
+__device__ __forceinline__ uint32_t sbw_off(uint32_t r) {
+  return TT == B_NT ? r * 16 : ((r / TT) * B_NT + r % TT) * 16;
+}
+template <bool NV, int TT = B_NT>
 __device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRange& cr, int pt, bool is_dry,
                                                const BHead& h) {
-  constexpr uint32_t WPC = 8 * B_NT, CB = CHUNK_B;  // words per chunk, chunk bytes
+  constexpr uint32_t WPC = 8 * TT, CB = CHUNK_B;  // words per chunk, chunk bytes
   const uint32_t nw = cr.nck * WPC;
 #pragma unroll 1
   for (uint32_t j0 = pt; j0 < nw; j0 += SHARED_B_LOADS * NPRO) {
@@ -1562,7 +1568,7 @@ __device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRa
       const uint32_t j = j0 + k * NPRO, l = j / WPC;
       v[k] = make_uint4(0u, 0u, 0u, 0u);
       if (j < nw)
-        v[k] = ld_relaxed_v4(reinterpret_cast<const uint32_t*>(src + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CB + (j % WPC) * 16));
+        v[k] = ld_relaxed_v4(reinterpret_cast<const uint32_t*>(src + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CB + sbw_off<TT>(j % WPC)));
     }
     // the words still at the sentinel, re-loaded together in rounds (polled while the finishers write:
     // backoff between the rounds), then every word stored
@@ -1579,7 +1585,7 @@ __device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRa
       for (int k = 0; k < SHARED_B_LOADS; k++) {
         const uint32_t j = j0 + k * NPRO, l = j / WPC;
         if (sm_ & (1u << k))
-          v[k] = ld_relaxed_v4(reinterpret_cast<const uint32_t*>(src + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CB + (j % WPC) * 16));
+          v[k] = ld_relaxed_v4(reinterpret_cast<const uint32_t*>(src + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CB + sbw_off<TT>(j % WPC)));
       }
 #pragma unroll
       for (int k = 0; k < SHARED_B_LOADS; k++)
@@ -1588,25 +1594,26 @@ __device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRa
 #pragma unroll
     for (int k = 0; k < SHARED_B_LOADS; k++) {
       const uint32_t j = j0 + k * NPRO;
-      if (j < nw) head_store(h, j / WPC, (j % WPC) * 16, v[k]);
+      if (j < nw) head_store(h, j / WPC, sbw_off<TT>(j % WPC), v[k]);
     }
   }
 }
 // an NVFP4 operand's codes and block scales validated as one batch: a thread's code words (j = pt + k NPRO,
 // k < 5: <= 20 chunks of 8 B_NT words) and scale words (k < 2: 2 B_NT a chunk) loaded together, the stale ones
 // re-polled in rounds
+template <int TT = B_NT>
 __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint8_t* sc, const ChunkRange& cr, int pt,
                                                   bool is_dry, const BHead& h) {
-  constexpr uint32_t WC = 8 * B_NT, WS = 2 * B_NT;
+  constexpr uint32_t WC = 8 * TT, WS = 2 * TT;
   constexpr int KC = (SFB_CHUNKS * WC + NPRO - 1) / NPRO, KS = (SFB_CHUNKS * WS + NPRO - 1) / NPRO;
   const uint32_t nwc = cr.nck * WC, nws = cr.nck * WS;
   auto gcode = [&](uint32_t j) {
     const uint32_t l = j / WC;
-    return reinterpret_cast<const uint32_t*>(act + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CHUNK_B + (j % WC) * 16);
+    return reinterpret_cast<const uint32_t*>(act + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CHUNK_B + sbw_off<TT>(j % WC));
   };
   auto gscale = [&](uint32_t j) {
     const uint32_t l = j / WS;
-    return reinterpret_cast<const uint32_t*>(sc + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * SFB_CHUNK + (j % WS) * 16);
+    return reinterpret_cast<const uint32_t*>(sc + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * SFB_CHUNK + sbw_off<TT>(j % WS));
   };
   uint4 vc[KC], vs[KS];
 #pragma unroll
@@ -1650,12 +1657,12 @@ __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint
 #pragma unroll
   for (int k = 0; k < KC; k++) {
     const uint32_t j = pt + k * NPRO;
-    if (j < nwc) head_store(h, j / WC, (j % WC) * 16, vc[k]);
+    if (j < nwc) head_store(h, j / WC, sbw_off<TT>(j % WC), vc[k]);
   }
 #pragma unroll
   for (int k = 0; k < KS; k++) {
     const uint32_t j = pt + k * NPRO;
-    if (j < nws) head_store(h, j / WS, CHUNK_B + (j % WS) * 16, vs[k]);
+    if (j < nws) head_store(h, j / WS, CHUNK_B + sbw_off<TT>(j % WS), vs[k]);
   }
 }
 // (not inlined: one copy of its code, outside mk_main's, which the dry run brings into the instruction cache; its name
@@ -1664,8 +1671,13 @@ __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint
 __device__ __noinline__ void stage_pub(const uint8_t* act, uint32_t nv, uint32_t K, uint32_t nck, uint32_t kc0, uint32_t n1,
                                        int pt, uint32_t T, bool is_dry, const BHead& h) {
   static_assert(NPRO % B_NT == 0, "one row per thread");
-  if ((uint32_t)pt % B_NT >= T) return;
   const ChunkRange cr{0u, nck, kc0, n1};
+  if (B_NT == 16 && T == 8) {  // (a chain step on the 16-row build: the 8 rows' words over every thread)
+    if (nv) shared_b_words_nv<8>(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
+    else shared_b_words<false, 8>(act, cr, pt, is_dry, h);
+    return;
+  }
+  if ((uint32_t)pt % B_NT >= T) return;
   if (nv) shared_b_words_nv(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
   else shared_b_words<false>(act, cr, pt, is_dry, h);
 }
@@ -3015,7 +3027,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
             if (has_twin) stage_pub(a.instrs[ii + 1], d, pt, epoch, T);
           }
         } else if (is_val) {  // the dry run: the validation's code (one copy) into the icache
-          stage_pub(in, d, pt, epoch, 1u, true);
+          stage_pub(in, d, pt, epoch, T == 8 ? 8u : 1u, true);  // (the T = 8 path's code: its own copy)
           if (shared_xn) pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, 1u), epoch, true, 0u, 0u, 0u);
         }
       }
