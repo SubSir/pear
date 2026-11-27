@@ -26,6 +26,9 @@ PATHS = ([0, 2, 6], [0, 1, 4, 7, 10, 12, 14], [0, 3], [0, 1, 5, 9], [0])
 
 
 def main():
+    import os
+
+    B.POS = int(os.environ.get("INT_POS", B.POS))  # (a position whose step rows cross a KV page / block boundary)
     BlackwellNvfp4Extension.load()
     dev = torch.device("cuda", 0)
     view = B.model_view(dev)

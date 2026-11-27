@@ -25,6 +25,9 @@ PARENT = [-1, 0, 0, 0, 1, 1, 2, 4, 4, 5, 7, 7, 10, 10, 12, 14]
 
 
 def main():
+    import os
+
+    B.POS = int(os.environ.get("INT_POS", B.POS))  # (a position whose step rows cross a KV page / block boundary)
     import types
 
     BlackwellNvfp4Extension.load()

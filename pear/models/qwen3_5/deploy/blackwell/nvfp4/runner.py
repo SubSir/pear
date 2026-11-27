@@ -497,7 +497,7 @@ class DecodeLaunch:
         )
         ProposalLaunch.is_fused = draft_args is not None
         if is_tree and TREE_CHECK and spec_inputs["temperature"] == 0.0:
-            cls.check_tree_step(runner, slot, tree_in)
+            cls.check_tree_step(runner, slot, tree_in, req_idx)
         cls.launches += 1
         launch_log.info(
             "decode megakernel launch %d: request %s, T %s, position %d, sampler %s, draft %s",
@@ -532,7 +532,7 @@ class DecodeLaunch:
         )
 
     @classmethod
-    def check_tree_step(cls, runner: GPUModelRunner, slot: int, tree_in: torch.Tensor) -> None:
+    def check_tree_step(cls, runner: GPUModelRunner, slot: int, tree_in: torch.Tensor, req_idx: int) -> None:
         """Debug (PEAR_TREE_CHECK=1, synchronizing): a T = 0 tree step's inputs and outputs against the host's greedy
         walk over its logits rows: the node tokens fed, the accepted path, the sampled tokens (tree_in: the TreeBuf
         before the launch, whose draft phase rebuilds it)."""
@@ -562,6 +562,11 @@ class DecodeLaunch:
             bad.append(f"sampled {got} path {got_path}, host walk {want} path {path}")
         if bad:
             launch_log.warning("tree check, launch %d: %s (parents %s)", cls.launches, "; ".join(bad), parents.tolist())
+        # each emitted token's top-1 - top-2 logit margin, by its position (the root at P: the first emitted at P + 1)
+        top2 = step.logits[:n].float().topk(2, dim=-1).values.cpu().numpy()
+        margins = [round(float(top2[r, 0] - top2[r, 1]), 3) for r in path]
+        P = int(step.num_computed[req_idx])
+        launch_log.info("tree margins: P %d tokens %s margins %s", P, want, margins)
 
     @classmethod
     def retire_pending(cls, runner: GPUModelRunner, scheduler_output: SchedulerOutput) -> None:
