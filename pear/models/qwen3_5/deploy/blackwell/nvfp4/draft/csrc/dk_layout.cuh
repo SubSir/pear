@@ -2,6 +2,7 @@
 // per-launch arguments (schedule.py packs the same layouts).
 #pragma once
 #include "dk_common.cuh"
+#include "../../../common/csrc/tree.cuh"
 
 namespace dk {
 
@@ -261,6 +262,9 @@ struct StepArgs {
   float* sel_scores;               // out [max_reqs][nstep][TOPK]: the realized selector rows
   uint32_t bonus_row, pad;         // the anchor: last_sampled[req] (vLLM's request state), or 1: last_sampled is the
                                    // step's sampled row and the anchor its entry num_sampled - 1 (a host's sampler)
+  const int32_t* path;             // a tree step's accepted nodes [n_ctx] (its context row t: aux row path[t]); null:
+                                   // a chain step (row t)
+  TreeBuf* tree;                   // out: the next step's tree (tree/TREE_IFACE.md; null: no tree mode)
 };
 
 struct Tables {  // the model's constant tensors the kernel addresses directly

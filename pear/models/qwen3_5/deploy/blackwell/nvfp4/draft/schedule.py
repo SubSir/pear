@@ -10,7 +10,7 @@ GEMV = struct.Struct("<21Q12I2f8I")
 ATTN = struct.Struct("<8Q2IfI2Q160x")
 SELECT = struct.Struct("<5QI212x")
 DESC_SIZE = 256
-STEP_WORDS = 20  # StepArgs as int64 words
+STEP_WORDS = 22  # StepArgs as int64 words
 TABLE_WORDS = 8  # Tables as int64 words
 ARGS_WORDS = 10 + STEP_WORDS + TABLE_WORDS  # DkArgs: its tables' and buffers' pointers, then StepArgs and Tables
 MAX_REQS = 1  # Tables.max_reqs: the proposal serves one request
@@ -512,6 +512,8 @@ class ArgBlocks:
         cached_cand: torch.Tensor,
         sel_scores: torch.Tensor,
         bonus_row: bool = False,
+        path: torch.Tensor | None = None,
+        tree: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """StepArgs: the step's vLLM device tensors and the proposal's outputs (aux: the target's aux hidden states)."""
         ptr = DraftSchedule.ptr
@@ -520,6 +522,8 @@ class ArgBlocks:
         words = [ptr(tensor) for tensor in aux] + [(aux[0].stride(0) & 0xFFFFFFFF) | (n_ctx << 32)]
         words += [ptr(tensor) for tensor in tensors]
         words.append(int(bonus_row))
+        # a tree step's accepted path (its context rows' aux rows), the TreeBuf the proposal builds (tree/TREE_IFACE.md)
+        words += [ptr(path), ptr(tree)]
         return ArgBlocks.signed(words)
 
     @staticmethod

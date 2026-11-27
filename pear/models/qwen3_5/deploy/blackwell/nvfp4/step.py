@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -48,6 +49,10 @@ SR_TREE_FLAGS = 93
 SR_TREE_PTR = 94
 TREE_GREEDY = 1  # SR_TREE_FLAGS: temperature 0
 TREE_MAX, TREE_FRAME, TREE_BYTES = 16, 8, 2256  # common/csrc/tree.cuh
+TREE_SHAPES = {"best": 0, "chain": 1}  # TreeBuf::shape
+# tree mode: PEAR_TREE=N nodes per verify step (unset / 0: chain steps only, as without the tree), PEAR_TREE_SHAPE
+TREE_N = int(os.environ.get("PEAR_TREE", "0"))
+TREE_SHAPE = TREE_SHAPES[os.environ.get("PEAR_TREE_SHAPE", "best")]
 SR_SS = 96  # the spec sampler's step words (spec_sample.cuh SsStepWord)
 SR_BK = 108  # the step's inputs written by the launch (step.cuh BookWord)
 # BookWord: the request's row, whether OP_BOOK writes the step's inputs, the previous launched step, its host flag value
@@ -63,7 +68,7 @@ TOKEN_ON_DEVICE = 1  # SR_FLAGS: the input tokens are the int32s at SR_TOK_PTR (
 POS_ON_DEVICE = 2  # SR_FLAGS: the step's first position is the int32 at SR_POS_PTR
 # GdnStepWord
 GS_T, GS_FIRST, GS_PARITY, GS_BLOCK, GS_CONV_OFF, GS_DIRECT = 0, 1, 2, 3, 4, 5
-GS_C_PTR, GS_POS_PTR, GS_C_HOST, GS_BT = 6, 8, 10, 16
+GS_C_PTR, GS_POS_PTR, GS_C_HOST, GS_PATH_PTR, GS_BT = 6, 8, 10, 12, 16
 GS_MAX_GROUPS = 16  # gdn_t.cuh: the mamba groups' block-table rows the step words hold
 GS_WORDS = GS_BT + 2 * GS_MAX_GROUPS
 GDNT_REC_BYTES = 227072  # gdn_t.cuh GTR_BYTES: one copy of a layer's replay record
@@ -373,6 +378,10 @@ class DecodeStep:
         assert self.block_tables is not None and self.num_computed is not None
         self.steps = 0
         self.slot = 0
+        # the tree a tree step verifies (common/csrc/tree.cuh TreeBuf): the draft phase of a launch builds the next one
+        assert TREE_N == 0 or TREE_FRAME <= TREE_N <= min(NT, TREE_MAX), f"PEAR_TREE={TREE_N}: 8..{min(NT, TREE_MAX)}"
+        self.tree = torch.zeros(TREE_BYTES, dtype=torch.uint8, device=device)
+        self.tree[:8].view(torch.int32).copy_(torch.tensor([TREE_N, TREE_SHAPE], dtype=torch.int32))
         self.schedule = self.build(view, device)
 
         # the draft's proposal (draft.proposal.DraftProposal) after the step on every SM, the spec sampler's tokens its
@@ -420,12 +429,17 @@ class DecodeStep:
         book_req: int | None = None,
         prev_launch: dict[str, int] | None = None,
         draft_args: Callable[[int], int] | None = None,
+        tree_n: int = 0,
+        tree_greedy: bool = False,
+        prev_path_ptr: int | None = None,
     ) -> tuple[torch.Tensor, ...] | None:
         """Fill the step record's header and launch the step of n_tok tokens at positions pos.., returning with
         spec_inputs the spec sampler's outputs (spec_outputs), else None (the logits in self.logits[:n_tok])."""
         # token_ptr: a device int32 tensor of n_tok; spec_inputs: the spec sampler's inputs (the SS_INPUTS addresses,
         # top_p); book_req: the request's row of V2's request states, whose inputs OP_BOOK writes; prev_launch: the
-        # previous launched step (its ring slot, rows T, request row, out / post / seq), which OP_PREV completes
+        # previous launched step (its ring slot, rows T, request row, out / post / seq), which OP_PREV completes;
+        # tree_n: a tree step of that many nodes (n_tok of them; 0: a chain step); prev_path_ptr: the previous block's
+        # accepted path (its ring slot's, a tree step's; None: the identity) for OP_GDNT's replay
         assert 1 <= n_tok <= NT
         assert spec_inputs is None or n_tok >= self.SPEC_MIN_ROWS
         assert book_req is None or self.has_book_op
@@ -459,6 +473,7 @@ class DecodeStep:
         gdn_addresses = gdn_words.view(np.int64)
         gdn_addresses[GS_C_PTR // 2] = committed_ptr if committed_ptr is not None else self.committed_count.data_ptr()
         gdn_addresses[GS_POS_PTR // 2] = self.num_computed.data_ptr() + self.INT32_BYTES * req_idx
+        gdn_addresses[GS_PATH_PTR // 2] = prev_path_ptr or 0
         for j, group in enumerate(self.mamba_groups):
             block_table = self.block_tables[group]
             gdn_addresses[GS_BT // 2 + j] = (
@@ -475,6 +490,10 @@ class DecodeStep:
                 block_table.data_ptr() + block_table.stride(0) * block_table.element_size() * req_idx
             )
 
+        if tree_n:  # (tree/TREE_IFACE.md: rows = nodes, vLLM's frame of TREE_FRAME rows apart)
+            assert n_tok == tree_n and spec_inputs is not None and book_req is not None
+            words[SR_TREE], words[SR_TREE_FLAGS] = tree_n, TREE_GREEDY * int(tree_greedy)
+            words[SR_TREE_PTR : SR_TREE_PTR + 2].view(np.int64)[0] = self.tree.data_ptr()
         if book_req is not None:
             words[SR_BK + BK_REQ], words[SR_BK + BK_ON] = book_req, 1
         if prev_launch is not None:  # (step.cuh BookWord BK_PREV) the previous launched step for OP_BOOK and OP_PREV
@@ -518,7 +537,7 @@ class DecodeStep:
             *self.draft_launch(draft_args, slot),
         )
 
-        return self.spec_outputs(slot, n_tok) if spec_inputs is not None else None
+        return self.spec_outputs(slot, TREE_FRAME if tree_n else n_tok) if spec_inputs is not None else None
 
     def build(self, view: ModelView, device: torch.device) -> Schedule:
         """The schedule of the whole step."""
@@ -874,6 +893,7 @@ class DecodeStep:
             sampled=torch.zeros(RING, NT, dtype=torch.int64, device=device),
             num_sampled=torch.zeros(RING, dtype=torch.int32, device=device),
             num_rejected=torch.zeros(RING, dtype=torch.int32, device=device),
+            path=torch.zeros(RING, TREE_MAX, dtype=torch.int32, device=device),  # a tree step's accepted nodes
         )
 
     @staticmethod

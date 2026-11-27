@@ -34,6 +34,10 @@ class ProposalLaunch:
     hosted_keys: list[tuple | None] = [None] * RING
     hosted_ptrs: list[int] = [0] * RING
     is_fused: bool = False
+    # tree mode (tree/TREE_IFACE.md): the TreeBuf every kernel proposal builds (DecodeStep.tree; None: chain only), and
+    # whether it holds the tree of the request's current anchor (the last proposal was the kernel's, not vLLM's)
+    tree: torch.Tensor | None = None
+    has_tree: bool = False
 
     @classmethod
     def install(cls) -> None:
@@ -66,7 +70,10 @@ class ProposalLaunch:
         ):
             if cls.is_fused and not dummy_run:  # the step's launch ran the proposal: its drafts are in the buffers
                 cls.is_fused = False
+                cls.has_tree = cls.tree is not None
                 return self.draft_tokens[: input_batch.num_reqs]
+            if not dummy_run:
+                cls.has_tree = False
             if cls.is_eligible(self, input_batch, aux_hidden_states, dummy_run):
                 cls.launch(
                     self,
@@ -79,6 +86,7 @@ class ProposalLaunch:
                     temperature,
                     seeds,
                 )
+                cls.has_tree = cls.tree is not None
                 return self.draft_tokens[: input_batch.num_reqs]
 
             return vllm_propose(
@@ -160,9 +168,11 @@ class ProposalLaunch:
         ring: dict[str, torch.Tensor],
         slot: int,
         step_tensors: dict[str, torch.Tensor],
+        is_tree: bool = False,
     ) -> int:
         """The proposal's DkArgs block's device address in a step launch whose spec sampler writes ring slot `slot`."""
-        # ring: the step's SS_RING outputs; step_tensors: the step's schedule, whose lists hold the draft's instructions
+        # ring: the step's SS_RING outputs; step_tensors: the step's schedule, whose lists hold the draft's instructions;
+        # is_tree: a tree step (the context rows along the slot's accepted path)
         speculator, states = runner.speculator, runner.sampler.sampling_states
         block_table = speculator.block_tables.input_block_tables[speculator.draft_kv_cache_group_id]
         # a slot's block is rewritten only when one of its tensors moved: the key is their base addresses, so that a
@@ -184,6 +194,7 @@ class ProposalLaunch:
             speculator._cached_candidate_ids.data_ptr(),
             speculator._selector_scores.data_ptr(),
             step_tensors["instrs"].data_ptr(),
+            is_tree,
             *[hidden_states.data_ptr() for hidden_states in aux],
         )
         if cls.hosted_keys[slot] == key:
@@ -198,6 +209,7 @@ class ProposalLaunch:
             temperature=states.temperature.gpu, block_table=block_table, draft_tokens=speculator.draft_tokens,
             draft_logits=speculator.draft_logits, cached_cand=speculator._cached_candidate_ids,
             sel_scores=speculator._selector_scores, bonus_row=True,
+            path=ring["path"][slot] if is_tree else None, tree=cls.tree,
         )  # fmt: skip
 
         # the step's instruction lists with the proposal's own descriptors, counters and epoch (those of its own launch)
@@ -276,7 +288,7 @@ class ProposalLaunch:
                 num_sampled=num_sampled, idx_mapping=input_batch.idx_mapping, last_sampled=last_sampled,
                 next_prefill=next_prefill_tokens, seeds=seeds, temperature=temperature, block_table=block_table,
                 draft_tokens=speculator.draft_tokens, draft_logits=speculator.draft_logits,
-                cached_cand=speculator._cached_candidate_ids, sel_scores=speculator._selector_scores,
+                cached_cand=speculator._cached_candidate_ids, sel_scores=speculator._selector_scores, tree=cls.tree,
             )  # fmt: skip
             cls.step_args_key = key
 

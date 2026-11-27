@@ -111,7 +111,8 @@ struct BookDesc {
 static_assert(sizeof(BookDesc) == 256, "BookDesc layout");
 
 // OP_BOOK (the prologue warps of SM 0, nth threads, first; T: the step's rows): what V2's prepare_inputs and
-// gather_block_tables write for one request past its prompt (ids: its last sampled token, then its drafts; positions,
+// gather_block_tables write for one request past its prompt (ids: its last sampled token, then its drafts or a tree
+// step's nodes 1..T-1 (positions stay the token indices nc + t: the draft's context positions); positions,
 // seq_len, no padding, its block-table rows into row 0 of the inputs'); not inlined, so its code stays out of mk_main
 __device__ __noinline__ void book_inputs(const BookDesc& d, uint32_t T, int pt, int nth, int bar) {
   const int32_t* rec = reinterpret_cast<const int32_t*>(d.rec);
@@ -132,9 +133,11 @@ __device__ __noinline__ void book_inputs(const BookDesc& d, uint32_t T, int pt, 
   if (pt == last_row) reinterpret_cast<int32_t*>(d.input_ids)[0] = (int32_t)(ns > 0 ? ring_token : last_token);
   if (pt == 0) {
     reinterpret_cast<int32_t*>(d.seq_lens)[0] = nc + (int32_t)T;
-  } else if (pt < (int)T) {
+  } else if (pt < (int)T) {  // the drafts; a tree step's nodes (tree.cuh: the previous launch's draft phase built it)
     const int64_t* drafts = reinterpret_cast<const int64_t*>(d.draft_tokens) + (int64_t)req * d.draft_stride;
-    reinterpret_cast<int32_t*>(d.input_ids)[pt] = (int32_t)drafts[pt - 1];
+    const TreeBuf* tree = reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR));
+    reinterpret_cast<int32_t*>(d.input_ids)[pt] =
+        rec_i32(rec, SR_TREE) ? __ldcg(&tree->node[pt].token) : (int32_t)drafts[pt - 1];
   }
   if (pt < (int)T) {
     reinterpret_cast<int64_t*>(d.positions)[pt] = (int64_t)nc + pt;
