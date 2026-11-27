@@ -19,6 +19,7 @@ struct Launch {
   SsArgs a;
   TreeArgs ta;
   uint32_t* bar;
+  uint64_t* stamps;  // [4] (CTA 0): the launch's start, A done, B done, C done (globaltimer ns)
   uint32_t base;  // the counter's value at the launch's start
   int mode, nsm, n_items;
 };
@@ -39,15 +40,26 @@ __device__ void mbar_inval(uint64_t* bar) {
   asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(smem_u32(bar)) : "memory");
 }
 
+__device__ __forceinline__ void stamp(const Launch& L, int i) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    L.stamps[i] = t;
+  }
+}
+
 __global__ void __launch_bounds__(NTH, 1) step_kernel(const __grid_constant__ Launch L) {
   extern __shared__ __align__(16) uint8_t smem[];
   SsSmem<NTH>& sh = *reinterpret_cast<SsSmem<NTH>*>(smem);
   const LpGrp<NTH> g{(int)threadIdx.x, 0};
   const int sm = blockIdx.x;
+  stamp(L, 0);
   if (L.mode == M_GREEDY) {
     tree_phase_ga(g, sh, L.a, L.ta, sm, L.nsm);
     grid_barrier(g, L, 0);
+    stamp(L, 1);
     if (sm == 0) tree_phase_gw(g, L.a, L.ta);
+    stamp(L, 2), stamp(L, 3);
     return;
   }
 #pragma unroll 1
@@ -64,13 +76,16 @@ __global__ void __launch_bounds__(NTH, 1) step_kernel(const __grid_constant__ La
     g.sync();
   }
   grid_barrier(g, L, 0);
+  stamp(L, 1);
   if (L.mode == M_CHAIN) ss_phase_b(g, sh, L.a, sm, L.nsm, false);
   else tree_phase_b(g, sh, L.a, L.ta, sm, L.nsm, false);
   grid_barrier(g, L, 1);
+  stamp(L, 2);
   if (sm == 0) {
     if (L.mode == M_CHAIN) ss_phase_c(g, sh, L.a, L.nsm, false);
     else tree_phase_c(g, sh, L.a, L.nsm, false);
   }
+  stamp(L, 3);
 }
 
 // one warp per tree: the walk's noise of each (step, candidate) as dk_select.cuh's (vLLM's gumbel_noised_argmax at the
@@ -126,6 +141,7 @@ static Launch make_launch(int64_t mode, torch::Tensor logits, torch::Tensor draf
   L.ta.pc = scratch[10].data_ptr<float>(), L.ta.path = scratch[11].data_ptr<int32_t>();
   L.ta.gmax = reinterpret_cast<unsigned long long*>(scratch[12].data_ptr());
   L.bar = reinterpret_cast<uint32_t*>(scratch[13].data_ptr());
+  L.stamps = reinterpret_cast<uint64_t*>(scratch[14].data_ptr());
   L.mode = (int)mode, L.nsm = (int)nsm, L.n_items = (int)(T * chunks);
   return L;
 }
