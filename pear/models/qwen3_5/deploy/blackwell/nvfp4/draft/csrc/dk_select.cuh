@@ -240,7 +240,11 @@ constexpr int HEADS_PER_LANE = 5;  // the SMs' list heads a lane takes in the me
 
 // SelectSmem past the LM head's operand in the B buffer, which follows the ring: a host's shorter ring (6 stages)
 // leaves the lists and the rows reaching into the B buffer below it
+#ifdef DK_BBUF_EXTRA
+constexpr uint32_t SEL_SS_OFF = 32768 + DK_BBUF_EXTRA;
+#else
 constexpr uint32_t SEL_SS_OFF = 32768;
+#endif
 constexpr uint32_t SEL_MAX_PARTS = 160;  // the SMs' lists at most
 // scratch: the B buffer (SelectSmem); ring: the stage ring (free: every MMA is done), the SMs' lists, then the codebook
 // rows. is_dry_run: the same code on stale inputs while the LM head streams (it runs once per launch: cold

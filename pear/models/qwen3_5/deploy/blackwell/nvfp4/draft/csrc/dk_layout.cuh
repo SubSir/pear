@@ -94,7 +94,11 @@ static_assert(STAGE_STRIDE >= STAGE_BYTES && STAGE_STRIDE % 1024 == 0, "a stage 
 static_assert(STAGE_BYTES % 1024 == 0, "SW128 stages");
 // the B buffer: a GEMV's B operand for the SM's K band, built once per op: per chunk a tile of codes [n rows][128 B]
 // (SW128) and the rows' scales [n rows][SF_CHUNK]; between GEMVs the workers' scratch (attention, selector)
+#ifdef DK_BBUF_EXTRA
+constexpr int BBUF_BYTES = 67584 + DK_BBUF_EXTRA;
+#else
 constexpr int BBUF_BYTES = 67584;
+#endif
 constexpr int BBUF_CHUNKS = 64;  // B chunk tiles (BSlots' bits)
 constexpr uint32_t PACE_NS = 64;                         // the producer's poll interval on the gate word (epi_rel)
 constexpr uint32_t SMEM_ALIGN = 1024;  // the dynamic shared memory's base (SW128 tiles)

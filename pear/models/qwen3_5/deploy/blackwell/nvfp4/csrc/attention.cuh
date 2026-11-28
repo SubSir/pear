@@ -989,6 +989,9 @@ __device__ void attn_kv_compact(
     const int idx = pt + i * NPRO_T, j = 1 + idx / ROW_U4, c = idx % ROW_U4;
     const int nj = j < ns ? __ldcg(path + j) : j;
     dst[i] = 0;
+#ifdef MK_KV_INIT
+    v[i] = make_uint4(0u, 0u, 0u, 0u);
+#endif
     if (nj != j) {
       const uint32_t sp = (uint32_t)(P + nj), dp = (uint32_t)(P + j), m = (1u << kbs) - 1u;
       const uint32_t sr = attn_kb_row(kbm, grp, rec, sp >> kbs, h, kbs) + (sp & m);
