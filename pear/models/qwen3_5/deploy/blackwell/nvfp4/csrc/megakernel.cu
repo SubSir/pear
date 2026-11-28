@@ -3117,7 +3117,11 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   __syncthreads();
   tc_fence_after();
   cluster_sync();  // (the other CTA's mbarriers initialized before any arrival on them)
-  sm.tmem = tmem_slot;
+// the launch's epoch and the TMEM base re-read from shared memory inside each role (and per instruction where the
+// roles' loops use them): held from here, they are live across the role split and spill there, a stack slot every
+// role reloads (the REG_LO roles' pressure decides it, so whether they spill depends on the build's layout)
+#define MK_EPOCH const uint32_t epoch = *reinterpret_cast<const volatile uint32_t*>(&dho.host_epoch)
+#define MK_TMEM sm.tmem = *reinterpret_cast<const volatile uint32_t*>(&tmem_slot)
 // the instruction range from smem, inside each role (computed before the role split, the values would be live across
 // it and spill in the REG_LO roles)
 #define MK_ROLE_RANGE                                                          \
@@ -3135,6 +3139,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   // (each warpgroup's setmaxnreg dominates its roles' code: ptxas allocates a region by the setmaxnreg dominating it)
   if (warp >= W_PROD && warp < W_PRO0) {  // warpgroup 1: the TMA / MMA / TMEM roles
   asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(REG_LO));
+  MK_TMEM;
   if (warp == W_PROD) {
     MK_ROLE_RANGE;
     constexpr uint32_t GATE_POLL_NS = 64;     // the backoff between two polls of the epilogue's count (the gate)
@@ -3169,6 +3174,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     (void)i1;  // (the loop's end re-read from shared memory: one register fewer held across this REG_LO region)
     constexpr uint32_t PARK_POLL_NS = 32;  // the backoff between two polls of the next stage to park
     for (uint32_t ii = i0; ii < *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]); ii++) {
+      MK_TMEM;
       const Instr in = a.instrs[ii];
       if (in.op == OP_ATTN) {
         // (the TMEM base opaque here: its 16 query-column addresses would be hoisted out of the instruction loop, 16
@@ -3261,6 +3267,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   }
   else if (warp == W_MMA + 1 && lane == 0) {  // the B issuer: each GEMV instruction's B streamed into the B ring
     MK_ROLE_RANGE;
+    MK_EPOCH;
     for (uint32_t ii = i0; ii < i1; ii++) {
       const Instr in = a.instrs[ii];
       if (in.op != OP_GEMV) continue;
@@ -3347,6 +3354,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     constexpr uint32_t EPI_WORDS_OFF = 8;  // (their place in the aux count's 16 bytes, past the count)
     const uint32_t cst = smem_u32(shared_b_sm(sm)) + SHARED_B_DRAFT_ROWS_OFF + EPI_WORDS_OFF;
     for (uint32_t ii = i0; ii < *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]); ii++) {
+      MK_TMEM;
       const Instr in = a.instrs[ii];
       if (ept == 0) {
         sts_u32(cst, (uint32_t)in.done | ((uint32_t)in.op << 16));
@@ -3355,6 +3363,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       if (in.op == OP_GEMV) {
         const OpDesc d = a.descs[in.desc];
         MK_ROWS;
+        MK_EPOCH;
         epilogue_gemv(in, d, sm, seg, warp, lane, epoch, T, ii);
       }
       named_sync(BAR_EPI, 128);
@@ -3404,6 +3413,8 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(REG_HI));
     const int pt = threadIdx.x - W_PRO0 * 32;
     MK_ROLE_RANGE;
+    MK_EPOCH;
+    MK_TMEM;
     uint32_t stg_phase = 0, stg2_phase = 0;
     uint32_t pro_n = 0;  // (pt 0) GEMV prologues whose releasing count warp 7 issues
     // a prologue-warp op's completion: its counter counts the instruction twice (here and in the epilogue warps)
@@ -3743,6 +3754,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   }
   cluster_sync();  // (no CTA exits while the other one may still store into its shared memory)
   if (threadIdx.x == 0 && blockIdx.x == 0) {
+    MK_EPOCH;
     while (ctr_before(ld_relaxed(a.epoch + 1), (epoch + 1) * gridDim.x)) {
     }
     asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(a.epoch), "r"(epoch + 1) : "memory");
@@ -3756,11 +3768,14 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   }
   if (warp == W_MMA) {
     tc_fence_after();
+    MK_TMEM;
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(sm.tmem), "n"(T_COLS));
   }
 #undef MK_ROLE_RANGE
 #undef MK_ROWS
 #undef MK_DRAFT_RANGE
+#undef MK_EPOCH
+#undef MK_TMEM
 }
 
 }  // namespace mk
