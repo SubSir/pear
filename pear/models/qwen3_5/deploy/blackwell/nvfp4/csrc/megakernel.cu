@@ -500,125 +500,104 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
                                           uint32_t H = 0, const uint8_t* hbuf = nullptr) {
   const uint32_t spm = stages_per_mtile(d), kc0 = in.r0 % spm, nst = in.r1 - in.r0;
   constexpr uint32_t PCOLS = KIND == KIND_NVFP4 ? PARK_NV_COLS : PARK_F8_COLS;
+  constexpr uint32_t BRS16 = BR_SLOT >> 4, CB16 = CHUNK_B >> 4, SFH16 = SFB_HALF >> 4;
   if (elect_one()) {
-    // the descriptors carried from stage to stage (B chunk slot, park column, ring slot, scale slot), not rebuilt from
-    // the stage index: they stay in uniform registers (no per-stage R2UR; the catch-up after B-ready is the issuer's
-    // instructions, not the tensor pipe's)
     const uint32_t a_lo0 = (smem_u32(sm.stages) >> 4) & 0x3FFF, a_hi = (1024 >> 4) | (1u << 14) | (2u << 29);
-    // B: LBO B_GS (the K groups), SBO 128 (the 8-row core matrices; B_NT = 8: one, unused)
-    const uint32_t b_lo0 = ((smem_u32(sm.bring) >> 4) & 0x3FFF) | (((uint32_t)B_GS >> 4) << 16), b_hi = (128 >> 4) | (1u << 14);
+    const uint32_t b_lo0 = ((smem_u32(sm.bring) >> 4) & 0x3FFF), b_lbo = ((uint32_t)B_GS >> 4) << 16, b_hi = (128 >> 4) | (1u << 14);
     const uint32_t s_hi = (128 >> 4) | (1u << 14);
     const uint32_t sa_lo0 = (smem_u32(sm.stages + A_BYTES) >> 4) & 0x3FFF;
-    constexpr uint32_t B_KSTEP = (2 * B_GS) >> 4, SB16 = STAGE_BYTES >> 4;  // (a k-step: 32 bytes of K, two groups)
+    constexpr uint32_t B_KSTEP = (2 * B_GS) >> 4, SB16 = STAGE_BYTES >> 4;
+    const uint32_t hb_lo = hbuf ? (smem_u32(hbuf) >> 4) & 0x3FFF : 0u;
     RingPos r = cc, sg = seg;
     uint32_t b = bn;
-    r.advance(np, NSTAGE);  // (the parked stages' ring positions)
-    // instruction stage st's B (its codes' descriptor word blo, its scales' sbv): a head stage (st < H) in the head
-    // buffer hbuf (ready with B-ready), else ring slot b % NB, landed on bfull (the parked stages too), released after
-    // its MMAs by a commit on bempty (b_done)
-    const uint32_t hb_lo = hbuf ? (smem_u32(hbuf) >> 4) & 0x3FFF : 0u;
-    auto b_get = [&](uint32_t st, uint32_t& blo, uint32_t& sbv) {
-      const uint8_t* slot;
-      uint32_t lo;
-      if (st < H) {
-        slot = hbuf + st * BR_SLOT, lo = hb_lo + st * (BR_SLOT >> 4);
-      } else {
-        mbar_wait(&sm.bfull[b % NB], (b / NB) & 1);
-        slot = sm.bring + (b % NB) * BR_SLOT, lo = ((b_lo0 & 0x3FFF) + (b % NB) * (BR_SLOT >> 4));
+    r.advance(np, NSTAGE);
+    uint32_t sc = 0, kc = kc0;
+    // one stage's MMAs (B codes at lo, its scales at lo + CB16; A: parked TMEM ta or ring slot a_lo / sa)
+    auto mmas_park = [&](uint32_t t_d, uint32_t lo, uint32_t ta, uint32_t p, bool first) {
+      uint32_t ss = 0, sfa = 0;
+      if (KIND == KIND_NVFP4) {
+        ss = sm.tmem + T_SC + sc * SC_COLS;
+        tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | (lo + CB16));
+        tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (lo + CB16 + SFH16));
+        sfa = ta + 32 - (p == PARK_NV9 ? PARK9_SF_BACK : 0u);
       }
-#ifdef MK_DEBUG_BSENT
-      if (bval) b_sentinel_check(slot, KIND, T);
-#endif
-      (void)slot;
-      blo = lo | (b_lo0 & ~0x3FFFu), sbv = lo + (CHUNK_B >> 4);
-    };
-    auto b_done = [&](uint32_t st) {
-      if (st >= H) {
-        tc_commit(&sm.bempty[b % NB]);
-        b++;
+#pragma unroll
+      for (uint32_t q = 0; q < 4; q++) {
+        const uint64_t bd = ((uint64_t)b_hi << 32) | ((lo + B_KSTEP * q) | b_lbo);
+        const uint32_t acc = (!first || q > 0) ? 1u : 0u;
+        if (KIND == KIND_NVFP4) tc_mma_nvf4_ts(t_d, ta + 8 * q, bd, IDESC_NVF4, acc, sfa + 4 * q, ss + 16 + 2 * q);
+        else tc_mma_f8_ts(t_d, ta + 8 * q, bd, IDESC_F8, acc);
       }
+      sc ^= 1u;
     };
-    uint32_t sc = 0;        // the stage's NVFP4 scale slot ((instruction stage) & 1)
-    uint32_t kc = kc0;      // the segment's first K chunk
-    for (uint32_t k = 0; k < nst;) {  // k: the segment's first stage's index in the instruction
-      const uint32_t n = min(nst - k, spm - kc);  // stages of this M-tile segment
+    for (uint32_t k = 0; k < nst;) {
+      const uint32_t n = min(nst - k, spm - kc);
       if (sg.n >= 2) mbar_wait(&sm.dempty[sg.slot], sg.phase ^ 1);
       tc_fence_after();
       const uint32_t t_d = sm.tmem + sg.slot * B_NT;
-      for (uint32_t i = 0; i < n;) {  // segment stage i = the instruction's stage k + i
-        if (KIND != KIND_BF16 && k + i >= pk0 && k + i < pk0 + np) {
-          // parked stages pk0..pk0 + np - 1 (no waits): the instruction's first np ring positions, already released
-          // (pk0 = 0, or AUX_PERM's L: perm_stage), in TMEM at t_park + p * PCOLS (A, then an NVFP4 stage's weight
-          // scales); B's wait right before the first MMA
+      uint32_t i = 0;
+      while (i < n) {
+        const uint32_t st = k + i;
+        if (KIND != KIND_BF16 && st >= pk0 && st < pk0 + np) {
           if (bbar) {
             mbar_wait(bbar, bph);
             bbar = nullptr;
             tc_fence_after();
           }
-          const uint32_t m = min(n - i, pk0 + np - k - i);
-          uint32_t p = k + i - pk0, ta = t_park + p * PCOLS;
-          for (uint32_t j = 0; j < m; j++) {
-            uint32_t b_lo, sb;
-            b_get(k + i + j, b_lo, sb);
+          const uint32_t m = min(n - i, pk0 + np - st), mh = st < H ? min(m, H - st) : 0u;
+          uint32_t p = st - pk0, ta = t_park + p * PCOLS, lo = hb_lo + st * BRS16;
+#pragma unroll 1
+          for (uint32_t j = 0; j < mh; j++, p++, ta += PCOLS, lo += BRS16) mmas_park(t_d, lo, ta, p, i + j == 0);
+#pragma unroll 1
+          for (uint32_t j = mh; j < m; j++, p++, ta += PCOLS) {  // (ring B)
+            mbar_wait(&sm.bfull[b % NB], (b / NB) & 1);
             tc_fence_after();
-            uint32_t ss = 0, sfa = 0;
-            if (KIND == KIND_NVFP4) {
-              ss = sm.tmem + T_SC + sc * SC_COLS;
-              // the B scales: k-steps 0, 1 at columns 16, 18, k-steps 2, 3 at columns 20, 22
-              tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | sb);
-              tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (sb + (SFB_HALF >> 4)));
-              sfa = ta + 32 - (p == PARK_NV9 ? PARK9_SF_BACK : 0u);  // (the extra slot's weight scales: park_nv_sf)
-            }
-#pragma unroll
-            for (uint32_t q = 0; q < 4; q++) {
-              const uint64_t bd = ((uint64_t)b_hi << 32) | (b_lo + B_KSTEP * q);
-              const uint32_t acc = (i + j > 0 || q > 0) ? 1u : 0u;
-              if (KIND == KIND_NVFP4) tc_mma_nvf4_ts(t_d, ta + 8 * q, bd, IDESC_NVF4, acc, sfa + 4 * q, ss + 16 + 2 * q);
-              else tc_mma_f8_ts(t_d, ta + 8 * q, bd, IDESC_F8, acc);
-            }
-            b_done(k + i + j);
-            p++;
-            ta += PCOLS;
-            sc ^= 1u;
+            mmas_park(t_d, b_lo0 + (b % NB) * BRS16, ta, p, i + j == 0);
+            tc_commit(&sm.bempty[b % NB]);
+            b++;
           }
           i += m;
           continue;
         }
-        // ring stages, up to the parked block if it starts later in the segment: a wait for the next one, then it and
-        // every following one that has landed already (a non-blocking test per stage)
-        const uint32_t lim = (KIND != KIND_BF16 && np && k + i < pk0) ? min(n, pk0 - k) : n;
+        const uint32_t lim = (KIND != KIND_BF16 && np && st < pk0) ? min(n, pk0 - k) : n;
         mbar_wait(&sm.full[r.slot], r.phase);
         if (bbar) {
           mbar_wait(bbar, bph);
           bbar = nullptr;
         }
         do {
-          uint32_t b_lo, sb;
-          b_get(k + i, b_lo, sb);
+          const uint32_t s2 = k + i;
+          uint32_t lo;
+          if (s2 < H) lo = hb_lo + s2 * BRS16;
+          else {
+            mbar_wait(&sm.bfull[b % NB], (b / NB) & 1);
+            lo = b_lo0 + (b % NB) * BRS16;
+          }
           tc_fence_after();
           const uint32_t a_lo = a_lo0 + r.slot * SB16;
           uint32_t ss = 0;
-          // NVFP4: the stage's scales into its scale slot right before its MMAs (tcgen05.cp of the ring slot's
-          // weight-scale atoms and the chunk's B scales), executed in order with the MMAs: the slots need no barrier
           if (KIND == KIND_NVFP4) {
             ss = sm.tmem + T_SC + sc * SC_COLS;
             const uint32_t sa = sa_lo0 + r.slot * SB16;
-            tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | sb);
-            tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (sb + (SFB_HALF >> 4)));
+            tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | (lo + CB16));
+            tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (lo + CB16 + SFH16));
 #pragma unroll
             for (uint32_t q = 0; q < 4; q++) tc_cp_32x128b_x4(ss + 4 * q, ((uint64_t)s_hi << 32) | (sa + 32 * q));
           }
 #pragma unroll
           for (uint32_t q = 0; q < 4; q++) {
             const uint64_t ad = ((uint64_t)a_hi << 32) | (a_lo + 2 * q);
-            const uint64_t bd = ((uint64_t)b_hi << 32) | (b_lo + B_KSTEP * q);
+            const uint64_t bd = ((uint64_t)b_hi << 32) | ((lo + B_KSTEP * q) | b_lbo);
             const uint32_t acc = (i > 0 || q > 0) ? 1u : 0u;
             if (KIND == KIND_NVFP4) tc_mma_nvf4(t_d, ad, bd, IDESC_NVF4, acc, ss + 4 * q, ss + 16 + 2 * q);
             else if (KIND == KIND_FP8) tc_mma_f8(t_d, ad, bd, IDESC_F8, acc);
             else tc_mma_bf16(t_d, ad, bd, IDESC_BF16, acc);
           }
           tc_commit(&sm.empty[r.slot]);
-          b_done(k + i);
+          if (s2 >= H) {
+            tc_commit(&sm.bempty[b % NB]);
+            b++;
+          }
           r.next(NSTAGE);
           sc ^= 1u;
           i++;
@@ -631,12 +610,11 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
     }
   }
   __syncwarp();
-  // every lane: the instruction's ring positions (np parked + nst - np in the ring) and its M-tile segments
   const uint32_t n0 = min(nst, spm - kc0);
   const uint32_t nseg = nst == 0 ? 0u : 1u + (nst - n0 + spm - 1) / spm;
   cc.advance(nst, NSTAGE);
   seg.advance(nseg, 2);
-  bn += nst - min(H, nst);  // (the head's stages: no ring position)
+  bn += nst - min(H, nst);
 }
 
 // ------------------------------------------------------------------------------------------------ epilogue
