@@ -2133,7 +2133,9 @@ __device__ __forceinline__ bool has_8nib(uint32_t x) {
 // a validated published operand (shared B: PRO_ACT with OpDesc::nw; GT_GNORM's): its 16-byte words of rows < T (one
 // row per thread) loaded by the prologue threads and re-polled until none is at the sentinel, up to SHARED_B_LOADS
 // words in flight; the B issuer then bulk-copies the operand (nothing stored here)
-constexpr int SHARED_B_LOADS = 12;
+// (8, not 12: a batch's early chunks are validated and stored while the finishers still write the later ones, and each
+// re-poll round re-loads fewer stale words through L2; T = 16 tree -71 us, 4 and 6 lose some of it, 14 and 16 lose)
+constexpr int SHARED_B_LOADS = 8;
 template <bool NV>
 __device__ __forceinline__ bool shared_b_stale(const uint4& v) {
   return NV ? (has_8nib(v.x) || has_8nib(v.y) || has_8nib(v.z) || has_8nib(v.w))
