@@ -131,10 +131,14 @@ __device__ __forceinline__ void gtt_coeffs(int T, const uint16_t* V, GtMisc16* m
       }
     }
   }
-  named_sync(bar2, GT_PAIR_THREADS);
-#pragma unroll
-  for (int k = 0; k < GTT_N * GTT_N / GT_PAIR_THREADS; k++) {  // entry (t, i) by thread (16 t + i) % 64
-    const int e = wt + k * GT_PAIR_THREADS, t = e / GTT_N, i = e % GTT_N;
+}
+// M, N scaled and masked to the ancestors (gtt_coeffs' raw products, its norm factors and gate prefixes): entry (t, i)
+// by prologue thread 16 t + i, every thread past the rows' / coefficients' barrier (on warps 6-7 alone, 4 entries a
+// thread, they ended after the rows' MMAs)
+__device__ __forceinline__ void gtt_coeffs_scale(int T, GtMisc16* ms, int pt) {
+  static_assert(GTT_N * GTT_N == GT_NT, "one entry per prologue thread");
+  {
+    const int t = pt / GTT_N, i = pt % GTT_N;
     if (t < T && i <= t) {
       if ((ms->anc[t] >> i) & 1) {
         const float f = exp_tri(ms->G[t] - ms->G[i]);

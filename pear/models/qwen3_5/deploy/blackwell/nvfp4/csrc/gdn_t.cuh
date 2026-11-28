@@ -345,6 +345,40 @@ struct GtCarry {
   int T, P, bnd, parity, first, direct, tree;
 };
 
+// (TREE) one channel's tagged in_proj_qkv words, polled 8 tokens at a time (the core's GT_IN_LL poll: value 0 + p0
+// (+ p1), bf16(q_alpha v)): v's, after the tree core's q / k conv
+template <int NM>
+__device__ __forceinline__ void gt_poll_v(const uint64_t* p, uint32_t qpart, uint32_t qwt, float qalpha, uint32_t tok, int T,
+                                          float (&x)[NM]) {
+#pragma unroll
+  for (int h0 = 0; h0 < NM; h0 += GT_MAXT) {
+    if (h0 < T) {
+      for (;;) {
+        uint64_t a[GT_MAXT], b[GT_MAXT];
+#pragma unroll
+        for (int u = 0; u < GT_MAXT; u++) {
+          const int t = h0 + u;
+          a[u] = b[u] = (uint64_t)tok << 32;
+          if (t < T) a[u] = ld_relaxed_b64(p + (size_t)t * qwt), b[u] = ld_relaxed_b64(p + qpart + (size_t)t * qwt);
+        }
+        bool all_current = true;
+#pragma unroll
+        for (int u = 0; u < GT_MAXT; u++) {
+          const int t = h0 + u;
+          if (t < T) {
+            const uint32_t ta = (uint32_t)(a[u] >> 32);
+            const bool has_two_parts = ta & 1;
+            all_current &= ((ta & ~1u) == tok) & (!has_two_parts | ((uint32_t)(b[u] >> 32) == tok));
+            float v = 0.f + __uint_as_float((uint32_t)a[u]);
+            if (has_two_parts) v += __uint_as_float((uint32_t)b[u]);
+            x[t] = bf16_round(qalpha * v);
+          }
+        }
+        if (all_current) break;
+      }
+    }
+  }
+}
 // The coefficients of this block (warps 6-7, wt = pt - GT_COEF_PT0, named barrier bar2), from the raw vectors in V:
 // warp 6's 16 MMAs give the raw key-key (rows 0..7 of [keys; queries] x keys^T) and query-key (rows 8..15) products,
 // warp 7 the norm factors and the prefix sums G of the log decays; then M, N scaled (the rows solve with them)
@@ -814,10 +848,10 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
 #pragma unroll
             for (int u = 0; u < GT_MAXT; u++) aq[u] = bq[u] = av[u] = bv[u] = 0;
             load(q0, aq, bq, h0);
-            if (has_v) load(v0, av, bv, h0);
+            if (has_v && !TREE) load(v0, av, bv, h0);  // (TREE: v after the q / k conv, gt_poll_v)
             bool all_current = true;
             check(aq, bq, xq, all_current, h0);
-            if (has_v) check(av, bv, xv, all_current, h0);
+            if (has_v && !TREE) check(av, bv, xv, all_current, h0);
             if (all_current) break;
           }
         }
@@ -862,26 +896,36 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       uint8_t* rsb = stg + GTT_RS_OFF;
       // the raw inputs: q / k in this thread's column of V (their outputs stored over them), v in RS (GTT_CRV); the
       // windows in RS; the record
+      // (v: polled after the q / k conv when its words are tagged (LL): the q / k conv runs while v's tiles finish)
+      const bool defer_v = REP || g.in_mode == GT_IN_LL;
+      auto v_stores = [&]() {
+#pragma unroll
+        for (int t = 0; t < NM; t++) {
+          if (t < T) {
+            if (has_v)
+              reinterpret_cast<uint16_t*>(rsb + GTT_CRV)[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(xv[t]));
+            if (wv_rec) so[(size_t)(3 + t) * GT_CONV + chv] = __float2bfloat16(xv[t]);
+          }
+        }
+        if (has_v) {
+          uint16_t* wvr = reinterpret_cast<uint16_t*>(rsb + GTT_CW_V) + pt;
+          wvr[0] = __bfloat16_as_ushort(__float2bfloat16(u0)), wvr[GT_MAXR] = __bfloat16_as_ushort(__float2bfloat16(u1));
+          wvr[2 * GT_MAXR] = __bfloat16_as_ushort(__float2bfloat16(u2));
+        }
+      };
 #pragma unroll
       for (int t = 0; t < NM; t++) {
         if (t < T) {
           V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(xq[t]));
-          if (has_v)
-            reinterpret_cast<uint16_t*>(rsb + GTT_CRV)[t * GT_MAXR + pt] = __bfloat16_as_ushort(__float2bfloat16(xv[t]));
           if (wq_rec) so[(size_t)(3 + t) * GT_CONV + ch] = __float2bfloat16(xq[t]);
-          if (wv_rec) so[(size_t)(3 + t) * GT_CONV + chv] = __float2bfloat16(xv[t]);
         }
       }
       {
         uint16_t* wqr = reinterpret_cast<uint16_t*>(rsb + (is_q ? GTT_CW_Q : 0)) + c;
         wqr[0] = __bfloat16_as_ushort(__float2bfloat16(w0)), wqr[GT_K] = __bfloat16_as_ushort(__float2bfloat16(w1));
         wqr[2 * GT_K] = __bfloat16_as_ushort(__float2bfloat16(w2));
-        if (has_v) {
-          uint16_t* wvr = reinterpret_cast<uint16_t*>(rsb + GTT_CW_V) + pt;
-          wvr[0] = __bfloat16_as_ushort(__float2bfloat16(u0)), wvr[GT_MAXR] = __bfloat16_as_ushort(__float2bfloat16(u1));
-          wvr[2 * GT_MAXR] = __bfloat16_as_ushort(__float2bfloat16(u2));
-        }
       }
+      if (!defer_v) v_stores();
       // node pt's taps as byte offsets from stg (every node: past T the window's, never stored): tap e of the k
       // channel of column 0 (a thread adds its own column, XOR the slot's swizzle, and GTT_CW_Q for a q channel), its
       // swizzle, the v row 0's
@@ -899,7 +943,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         tab[0] = make_uint4(ka[0], ka[1], ka[2], 0u), tab[1] = make_uint4(sw[0], sw[1], sw[2], 0u);
         tab[2] = make_uint4(va[0], va[1], va[2], 0u);
       }
-      named_sync(bar, GT_NT);  // (the v pairs read other threads' rows; the table)
+      named_sync(bar, GT_NT);  // (the table; without defer_v also the v pairs' rows)
       const uint4* tab = reinterpret_cast<const uint4*>(rsb + GTT_CTAB);
       auto tap = [&](uint32_t off) { return gt_bfu(*reinterpret_cast<const uint16_t*>(stg + off)); };
       // q / k: every node's conv into registers (all taps loaded before the first output is stored over them)
@@ -917,6 +961,12 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           V[gt_v(slot0 + t, c)] = __bfloat16_as_ushort(__float2bfloat16(y[t]));
           sq[t] = y[t] * y[t];
         }
+      }
+      if (defer_v) {  // v's words (this thread's row), then its raw inputs and window for the pairs
+        if (it.has_work && has_v) gt_poll_v<NM>(reinterpret_cast<const uint64_t*>(g.qw) + (size_t)chv * g.qw_ch, g.qw_part,
+                                                g.qw_t, g.q_alpha, (epoch + 1) << 1, T, xv);
+        v_stores();
+        named_sync(bar, GT_NT);  // (the v pairs read other threads' rows)
       }
       // v: the (node, row) pairs over 5 threads a row (thread p: row p % 44, nodes p / 44 + 5 i), into VV
       constexpr int VLANES = 5;
@@ -1049,6 +1099,8 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   if constexpr (TREE) {
     if (wp >= GT_ROW_WARPS) gtt_coeffs(T, V, ms, g.scale, pt - GT_COEF_PT0, bar2);
     else gtt_rows_mma(T, H, V, RS, wp, lane);
+    named_sync(bar, GT_NT);
+    gtt_coeffs_scale(T, ms, pt);
   } else if (wp >= GT_ROW_WARPS) {
     gt_coeffs(T, V, ms, g.scale, pt - GT_COEF_PT0, bar2);
   } else {
@@ -1199,20 +1251,23 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         }
         if (ptk < T) px[pk * GTT_N + ptk] = __uint_as_float((uint32_t)w);
         named_sync(bar2, GT_PAIR_THREADS);
+        // the codes over every prologue thread (gtt_gnorm_codes, past the 256 threads' barrier below): x and z of the
+        // (row, token) pairs and each token's rstd staged in H's space (dead past the rows' MMAs)
+        float* const gx = H;                    // [64 rows][GTT_N]
+        float* const gzz = H + 64 * GTT_N;      // [64][GTT_N]
+        float* const grs = H + 2 * 64 * GTT_N;  // [GTT_N]
 #pragma unroll
         for (int t = 0; t < NM; t++) {
-          if (t < T) {
-            // the head's sum of squares in the order rb 0, 1, 2 on every item (one rstd per token)
-            const float own_sum = ms->gn[0][t] + ms->gn[1][t];
-            const float v1 = px[t], v2 = px[GTT_N + t];
-            const float p0 = it.rb == 0 ? own_sum : v1, p1 = it.rb == 0 ? v1 : it.rb == 1 ? own_sum : v2,
-                        p2 = it.rb == 2 ? own_sum : v2;
-            const float rstd = rsqrt_tri(((p0 + p1) + p2) / GNORM_N + eps);
-            const float zz = (REP || zw) ? bf16lo(zr[t]) : z_[t];
-            const float y = bf16_round(((x_[t] * rstd) * wn) * (zz * sigmoid_triton(zz)));
-            const float q = fminf(fmaxf(y * inv_s, -E4M3_MAX), E4M3_MAX);
-            cw[t >> 2] |= (f32x2_to_e4m3x2(q, 0.f) & 0xffu) << (8 * (t & 3));
-          }
+          gx[row * GTT_N + t] = x_[t];
+          gzz[row * GTT_N + t] = (REP || zw) ? bf16lo(zr[t]) : z_[t];
+        }
+        if (row < T) {  // (token row's rstd: the head's sum of squares in the order rb 0, 1, 2 on every item)
+          const int t = row;
+          const float own_sum = ms->gn[0][t] + ms->gn[1][t];
+          const float v1 = px[t], v2 = px[GTT_N + t];
+          const float p0 = it.rb == 0 ? own_sum : v1, p1 = it.rb == 0 ? v1 : it.rb == 1 ? own_sum : v2,
+                      p2 = it.rb == 2 ? own_sum : v2;
+          grs[t] = rsqrt_tri(((p0 + p1) + p2) / GNORM_N + eps);
         }
       } else {
       // (8 tokens at a time: a tree step's 16 polled pairs of words would not fit the registers)
@@ -1259,7 +1314,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         }
       }
       }
-      if (has_row) {
+      if (!TREE && has_row) {  // (TREE: gtt_gnorm_codes)
 #pragma unroll
         for (int t = 0; t < NM; t++)
           if (t < T) ac[t * 16] = (uint8_t)(cw[t >> 2] >> (8 * (t & 3)));
@@ -1297,6 +1352,12 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         if (t < T) er[t] = e[t];
     }
   }
+  if constexpr (TREE) {
+    if (REP || (g.flags & GT_GNORM)) {  // (CTA-uniform) the codes of every (row, token) pair, 3 a thread
+      named_sync(bar, GT_NT);
+      if (it.has_work) gtt_gnorm_codes(T, it.R, it.v0, it.hv, pt, H, ms, epoch);
+    }
+  }
   }
   cy.T = T, cy.P = ms->prm[GP_POS], cy.parity = parity, cy.first = sp.first, cy.bnd = ms->prm[GP_BND],
       cy.direct = is_direct, cy.tree = TREE;
@@ -1310,6 +1371,27 @@ __device__ __noinline__ void gdn_t_core_tree(uint32_t item, const GdnTDesc& g, u
                                              uint32_t& stg_phase, uint32_t epoch, int pt, int bar, int bar2,
                                              const GtDep& dep, GtCarry& cy) {
   gdn_t_core<TT, 0, 0, REP, 1>(item, g, stg, stg_full, stg_phase, epoch, pt, bar, bar2, dep, cy);
+}
+
+// (TREE, GT_GNORM) out_proj's FP8 codes y = bf16((x rstd) w (z sigmoid z)) of the item's (row, token) pairs, over the
+// 256 threads, from the x, z and rstd the rows' threads staged in H (gdn_t_core's per-token arithmetic: bit-identical)
+__device__ __forceinline__ void gtt_gnorm_codes(int T, int R, int v0, int hv, int pt, const float* H, const GtMisc16* ms,
+                                                uint32_t epoch) {
+  constexpr float E4M3_MAX = 448.f;
+  const float eps = ms->go_eps, inv_s = ms->go_inv_s;
+  (void)eps;
+  uint8_t* const act = reinterpret_cast<uint8_t*>(ms->go_act) + (size_t)hv * GT_CHUNK_B + (epoch & 1) * ms->go_act_stride;
+#pragma unroll
+  for (int k = 0; k < 64 * GTT_N / GT_NT; k++) {
+    const int j = pt + k * GT_NT, row = j / GTT_N, t = j % GTT_N;
+    if (row < R && t < T) {
+      const float x = H[row * GTT_N + t], zz = H[64 * GTT_N + row * GTT_N + t], rstd = H[2 * 64 * GTT_N + t];
+      const float y = bf16_round(((x * rstd) * ms->go_wn[row]) * (zz * sigmoid_triton(zz)));
+      const float q = fminf(fmaxf(y * inv_s, -E4M3_MAX), E4M3_MAX);
+      const int b = v0 + row;
+      act[(b >> 4) * B_GS + (b & 15) + t * 16] = (uint8_t)(f32x2_to_e4m3x2(q, 0.f) & 0xffu);
+    }
+  }
 }
 
 // The core at the step's T: compiled for T = 8 (verify steps of 7 drafts) and T = 4 (3 drafts), any other T <= 8 by
