@@ -20,7 +20,10 @@ from vllm.v1.worker.gpu.spec_decode import rejection_sampler as vllm_rejection
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.speculator import ProposalLaunch
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import (
+    BlackwellNvfp4Extension,
+    BlackwellNvfp4T16Extension,
+)
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import ATT_PAGE, NT, SS_HOST
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import TREE_FRAME, TREE_N, DecodeStep, ModelView
 from pear.utils.logging_utils import get_logger
@@ -288,6 +291,8 @@ class DecodeLaunch:
                     f"the decode megakernel runs the verify steps of a DFlash 2 draft of {TREE_FRAME - 1} tokens"
                 )
             BlackwellNvfp4Extension.load()
+            if TREE_N == NT:
+                BlackwellNvfp4T16Extension.load()
             cls.step = DecodeStep(view, runner.device, proposal)
             ProposalLaunch.tree = cls.step.tree if TREE_N else None
             cls.topk = TopKLogProbs(runner.device)

@@ -14,7 +14,7 @@ DESC = struct.Struct("<14Q4f20I2Q2I3Q")
 # mtiles, outs, erstd, ssq_prev, cs, baw
 SHARED_B_EXT = struct.Struct("<8Q2f8I3Q")
 ATTN = struct.Struct("<8Q4f6IQQI4xQQ112x")  # AttnDesc (attention.cuh): ... trace (0), ml, kb_shift, path, num_sampled
-GDNT = struct.Struct("<13Q2f12I4Q2f2I48x")  # GdnTDesc (gdn_t.cuh)
+GDNT = struct.Struct("<13Q2f12I4Q2f2IQ40x")  # GdnTDesc (gdn_t.cuh)
 SSD = struct.Struct("<12Q4I3QI116x")  # SsDesc (spec_sample.cuh)
 BOOK = struct.Struct("<15Q4I120x")  # BookDesc (step.cuh)
 PREV = struct.Struct("<9Q2q2I160x")  # PrevDesc (spec_sample.cuh)
@@ -92,10 +92,11 @@ AUX_DEP_EARLY_SHIFT = 24
 # TMEM park slots of an FP8 / NVFP4 instruction at most (megakernel.cu MAX_PARK_F8 / _NV): 512 columns, the two
 # accumulators' 2 B_NT, the scale slots, FP8 slots of 32 columns, NVFP4 of 48 and the extra one
 _T_PARK_F8 = (2 * B_NT + 31) // 32 * 32
-_T_SC = (2 * B_NT + 16 + 31) // 32 * 32
-_T_PARK_NV = _T_SC + 2 * 32
-_HAS_PARK_NV9 = _T_PARK_NV + (512 - _T_PARK_NV) // 48 * 48 + 32 <= 512 and 2 * B_NT + 16 <= _T_SC
-MAX_PARK, MAX_PARK_NV = (512 - _T_PARK_F8) // 32, (512 - _T_PARK_NV) // 48 + int(_HAS_PARK_NV9)
+_T_SC = 32 if B_NT <= 16 else (2 * B_NT + 16 + 31) // 32 * 32
+_SC_COLS = 24 if B_NT <= 16 else 32
+_T_PARK_NV = _T_SC + 2 * _SC_COLS
+MAX_PARK = (512 - _T_PARK_F8) // 32
+MAX_PARK_NV = (512 - _T_PARK_NV) // 48
 
 
 class Op(IntEnum):
@@ -668,6 +669,9 @@ class Schedule:
         assert gnorm["act"].numel() >= GDN_V_HEADS * CHUNK_B + gnorm["act_stride"]
         assert gnorm["ssx"].dtype == torch.int64 and gnorm["ssx"].numel() >= GDN_V_HEADS * self.GDN_HEAD_ITEMS * NT
         self.keep += [gnorm["act"], gnorm["nw"], gnorm["ssx"]] + ([gnorm["zw"]] if gnorm["zw"] is not None else [])
+        # (MK_GDN_KH) epoch-tagged q / k conv outputs [16][256][16] int32 {bf16, tok16} (0-initialized, no parity reset)
+        kh = torch.zeros((GDN_V_HEADS // 3, 2 * 128, NT), dtype=torch.int32, device=self.device)
+        self.keep.append(kh)
 
         self.descs.append(
             GDNT.pack(
@@ -677,7 +681,7 @@ class Schedule:
                 conv_state.stride(0), ssm_state.stride(0), conv_state.shape[1], qw_part, 1, group, in_mode, ba_mode,
                 (GT_REPLAYED if pre_at is not None else 0) | GT_GNORM, ba_stride, 0, qw_t,
                 self.ptr(gnorm["zw"]), self.ptr(gnorm["act"]), self.ptr(gnorm["nw"]), self.ptr(gnorm["ssx"]),
-                float(gnorm["eps"]), 1.0 / gnorm["s_in"], int(gnorm["zrs"]), int(gnorm["act_stride"]),
+                float(gnorm["eps"]), 1.0 / gnorm["s_in"], int(gnorm["zrs"]), int(gnorm["act_stride"]), kh.data_ptr(),
             )
         )  # fmt: skip
 

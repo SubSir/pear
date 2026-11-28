@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4T16Extension
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import (
     ATT_KV_HEADS,
     ATT_PAGE,
@@ -523,7 +524,12 @@ class DecodeStep:
             sampler_words[SS_TOP_P : SS_TOP_P + 1].view(np.float32)[0] = spec_inputs["top_p"]
 
         tensors = self.tensors
-        torch.ops.pear_deploy_blackwell_nvfp4.run(
+        ops = (
+            torch.ops.pear_deploy_blackwell_nvfp4_t16
+            if n_tok == NT and tree_n == NT and BlackwellNvfp4T16Extension.is_loaded
+            else torch.ops.pear_deploy_blackwell_nvfp4
+        )
+        ops.run(
             tensors["instrs"],
             tensors["sm_off"],
             tensors["descs"],

@@ -158,12 +158,29 @@ static_assert(NB * BR_SLOT <= B_REGION && (NB & (NB - 1)) == 0, "the B ring in t
 constexpr uint32_t NB_HEAD = (B_REGION - NB * BR_SLOT) / (2 * BR_SLOT) < 8 ? (B_REGION - NB * BR_SLOT) / (2 * BR_SLOT) : 8;
 static_assert(NB_HEAD >= 1, "a head stage at least");
 constexpr int BH_OFF = NB * BR_SLOT;  // the head buffers: [2][NB_HEAD][BR_SLOT] past the ring
-static_assert(BH_OFF + 2 * NB_HEAD * BR_SLOT <= B_REGION, "the head buffers in the B region");
+#ifdef MK_FP8_HEAD
+constexpr int HEAD_PAR_BYTES = (B_REGION - BH_OFF) / 2;  // 24576 B per parity: 8 NVFP4 (2816 B) or 12 FP8 (2048 B)
+constexpr uint32_t NB_HEAD_F8 = HEAD_PAR_BYTES / CHUNK_B;
+constexpr uint32_t NB_HEAD_NV = HEAD_PAR_BYTES / BR_SLOT;
+static_assert(BH_OFF + 2 * HEAD_PAR_BYTES <= B_REGION && NB_HEAD_F8 >= NB_HEAD && NB_HEAD_NV >= NB_HEAD, "fp8 head fit");
+#else
+constexpr int HEAD_PAR_BYTES = (int)NB_HEAD * BR_SLOT;
+constexpr uint32_t NB_HEAD_F8 = NB_HEAD, NB_HEAD_NV = NB_HEAD;
+#endif
+static_assert(BH_OFF + 2 * HEAD_PAR_BYTES <= B_REGION, "the head buffers in the B region");
 // TMEM (every column past the accumulators is written by the MMA issuer's tcgen05.cp only, so a later instruction's
 // copies and parked stages execute after an earlier one's MMAs that read the same columns: no other ordering needed)
 constexpr uint32_t T_COLS = 512;           // TMEM: accumulators in columns 0..2 B_NT - 1 (two segments of B_NT)
 // NVFP4 scale slots (stage k of an instruction: slot k % N_SC): SFA (4 k-steps x 4 columns) at +0, SFB (4 x 2) at +16;
 // from the first 32-column boundary past the accumulators and the extra park slot's 16 weight-scale columns
+#ifdef MK_PARK9
+// Pack N_SC=2 NVFP4 scale slots (24 cols each: 16 SFA + 8 SFB) into cols 32..79 -> T_PARK_NV=80 -> 9 full park slots (80 + 9*48 = 512)!
+constexpr uint32_t T_SC = 32, SC_COLS = 24, N_SC = 2;
+constexpr uint32_t T_PARK_F8 = (2 * B_NT + 31) / 32 * 32, PARK_F8_COLS = 32, T_PARK_NV = T_SC + N_SC * SC_COLS,
+                   PARK_NV_COLS = 48;
+constexpr uint32_t PARK_NV9 = 99;  // (unused: all 9 slots are regular)
+constexpr bool HAS_PARK_NV9 = false;
+#else
 constexpr uint32_t T_SC = (2 * B_NT + 16 + 31) / 32 * 32, SC_COLS = 32, N_SC = 2;
 // park slots: FP8 32 columns (A) from the first 32-column boundary past the accumulators (column 32: up to 15); NVFP4
 // 48 (A, then its SFA) past the scale slots (column 96: up to 8)
@@ -174,6 +191,7 @@ constexpr uint32_t T_PARK_F8 = (2 * B_NT + 31) / 32 * 32, PARK_F8_COLS = 32, T_P
 constexpr uint32_t PARK_NV9 = (T_COLS - T_PARK_NV) / PARK_NV_COLS;  // the extra slot's index
 // (the extra slot: where its A fits past the last regular one, B_NT = 8; schedule.py MAX_PARK_NV)
 constexpr bool HAS_PARK_NV9 = T_PARK_NV + PARK_NV9 * PARK_NV_COLS + 32 <= T_COLS && 2 * B_NT + 16 <= T_SC;
+#endif
 constexpr uint32_t MAX_PARK_F8 = (T_COLS - T_PARK_F8) / PARK_F8_COLS,
                    MAX_PARK_NV = (T_COLS - T_PARK_NV) / PARK_NV_COLS + (HAS_PARK_NV9 ? 1u : 0u);
 // (its weight scales' columns as the regular place - PARK9_SF_BACK: no TMEM base held for it in the MMA warp's role)
@@ -497,10 +515,16 @@ template <int KIND>
 __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& cc, RingPos& seg,
                                           uint32_t& bn, uint32_t np = 0, uint32_t t_park = 0, uint32_t pk0 = 0,
                                           uint64_t* bbar = nullptr, uint32_t bph = 0, uint32_t T = 0, bool bval = false,
-                                          uint32_t H = 0, const uint8_t* hbuf = nullptr) {
+                                          uint32_t H = 0, const uint8_t* hbuf = nullptr
+                                          ) {
   const uint32_t spm = stages_per_mtile(d), kc0 = in.r0 % spm, nst = in.r1 - in.r0;
   constexpr uint32_t PCOLS = KIND == KIND_NVFP4 ? PARK_NV_COLS : PARK_F8_COLS;
   constexpr uint32_t BRS16 = BR_SLOT >> 4, CB16 = CHUNK_B >> 4, SFH16 = SFB_HALF >> 4;
+#ifdef MK_FP8_HEAD
+  constexpr uint32_t HS16 = (KIND == KIND_FP8 ? CHUNK_B : BR_SLOT) >> 4;
+#else
+  constexpr uint32_t HS16 = BRS16;
+#endif
   if (elect_one()) {
     const uint32_t a_lo0 = (smem_u32(sm.stages) >> 4) & 0x3FFF, a_hi = (1024 >> 4) | (1u << 14) | (2u << 29);
     const uint32_t b_lo0 = ((smem_u32(sm.bring) >> 4) & 0x3FFF), b_lbo = ((uint32_t)B_GS >> 4) << 16, b_hi = (128 >> 4) | (1u << 14);
@@ -512,13 +536,13 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
     uint32_t b = bn;
     r.advance(np, NSTAGE);
     uint32_t sc = 0, kc = kc0;
-    // one stage's MMAs (B codes at lo, its scales at lo + CB16; A: parked TMEM ta or ring slot a_lo / sa)
-    auto mmas_park = [&](uint32_t t_d, uint32_t lo, uint32_t ta, uint32_t p, bool first) {
+    // one stage's MMAs (B codes at lo, its scales at s_lo; A: parked TMEM ta)
+    auto mmas_park = [&](uint32_t t_d, uint32_t lo, uint32_t s_lo, uint32_t ta, uint32_t p, bool first) {
       uint32_t ss = 0, sfa = 0;
       if (KIND == KIND_NVFP4) {
         ss = sm.tmem + T_SC + sc * SC_COLS;
-        tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | (lo + CB16));
-        tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (lo + CB16 + SFH16));
+        tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | s_lo);
+        tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (s_lo + SFH16));
         sfa = ta + 32 - (p == PARK_NV9 ? PARK9_SF_BACK : 0u);
       }
 #pragma unroll
@@ -545,14 +569,17 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
             tc_fence_after();
           }
           const uint32_t m = min(n - i, pk0 + np - st), mh = st < H ? min(m, H - st) : 0u;
-          uint32_t p = st - pk0, ta = t_park + p * PCOLS, lo = hb_lo + st * BRS16;
+          uint32_t p = st - pk0, ta = t_park + p * PCOLS, lo = hb_lo + st * HS16;
 #pragma unroll 1
-          for (uint32_t j = 0; j < mh; j++, p++, ta += PCOLS, lo += BRS16) mmas_park(t_d, lo, ta, p, i + j == 0);
+          for (uint32_t j = 0; j < mh; j++, p++, ta += PCOLS, lo += HS16) {
+            mmas_park(t_d, lo, lo + CB16, ta, p, i + j == 0);
+          }
 #pragma unroll 1
           for (uint32_t j = mh; j < m; j++, p++, ta += PCOLS) {  // (ring B)
             mbar_wait(&sm.bfull[b % NB], (b / NB) & 1);
             tc_fence_after();
-            mmas_park(t_d, b_lo0 + (b % NB) * BRS16, ta, p, i + j == 0);
+            const uint32_t blo = b_lo0 + (b % NB) * BRS16;
+            mmas_park(t_d, blo, blo + CB16, ta, p, i + j == 0);
             tc_commit(&sm.bempty[b % NB]);
             b++;
           }
@@ -567,11 +594,14 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
         }
         do {
           const uint32_t s2 = k + i;
-          uint32_t lo;
-          if (s2 < H) lo = hb_lo + s2 * BRS16;
-          else {
+          uint32_t lo, s_lo;
+          if (s2 < H) {
+            lo = hb_lo + s2 * HS16;
+            s_lo = lo + CB16;
+          } else {
             mbar_wait(&sm.bfull[b % NB], (b / NB) & 1);
             lo = b_lo0 + (b % NB) * BRS16;
+            s_lo = lo + CB16;
           }
           tc_fence_after();
           const uint32_t a_lo = a_lo0 + r.slot * SB16;
@@ -579,8 +609,8 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
           if (KIND == KIND_NVFP4) {
             ss = sm.tmem + T_SC + sc * SC_COLS;
             const uint32_t sa = sa_lo0 + r.slot * SB16;
-            tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | (lo + CB16));
-            tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (lo + CB16 + SFH16));
+            tc_cp_32x128b_x4(ss + 16, ((uint64_t)s_hi << 32) | s_lo);
+            tc_cp_32x128b_x4(ss + 20, ((uint64_t)s_hi << 32) | (s_lo + SFH16));
 #pragma unroll
             for (uint32_t q = 0; q < 4; q++) tc_cp_32x128b_x4(ss + 4 * q, ((uint64_t)s_hi << 32) | (sa + 32 * q));
           }
@@ -623,7 +653,7 @@ __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, cons
 // converts two), the codes and e4m3 scales in the consumer's B layout (PRO_ACT): one 8-row sub-block, rows t0 + t;
 // xchg: 64 x SB floats
 __device__ __forceinline__ void silu_quant_tile(const OpDesc& d, uint32_t mt, int ept, int lane, const float (&v)[SB],
-                                                float* xchg, uint32_t T, uint32_t t0) {
+                                                float* xchg, uint32_t T, uint32_t t0, uint32_t epoch) {
   // both halves quantize: the gate half (ept < 64) the even token rows, the up half the odd ones; xchg[o][t] carries
   // the up value of an even row and the gate value of an odd row. A half's rows are computed side by side (their
   // shuffle chains interleave; the rows by static register indices)
@@ -634,11 +664,14 @@ __device__ __forceinline__ void silu_quant_tile(const OpDesc& d, uint32_t mt, in
   for (int k = 0; k < NH; k++) xchg[o * SB + 2 * k + (is_up ? 0 : 1)] = is_up ? v[2 * k] : v[2 * k + 1];
   named_sync(BAR_EPI, 128);
   const float gs = d.act_gs, alpha = d.alpha;
+  (void)epoch;
   uint8_t* act = reinterpret_cast<uint8_t*>(d.p[0]);
   const uint32_t oo = mt * 64 + o;  // chunk c, byte b of its codes
   const uint32_t c = oo / 256, b = (oo % 256) / 2;
-  uint8_t* codes = act + c * CHUNK_B + (b / 16) * B_GS + (b % 16);
-  uint8_t* scales = act + (d.n_out / 256) * CHUNK_B + sfb_pos(c, (oo % 256) / 16, 0);
+  const uint32_t code_off = c * CHUNK_B + (b / 16) * B_GS + (b % 16);
+  const uint32_t scale_off = (d.n_out / 256) * CHUNK_B + sfb_pos(c, (oo % 256) / 16, 0);
+  uint8_t* codes = act + code_off;
+  uint8_t* scales = act + scale_off;
   float x[NH], amax[NH];
 #pragma unroll
   for (int k = 0; k < NH; k++) {  // row t = 2 k + is_up
@@ -1230,10 +1263,19 @@ __device__ __forceinline__ void shared_b_res_hi(const uint8_t* rsrc, bool rb16, 
   }
 }
 // shared_b_tail_kind, T > SB rows in one pass (rbh: rows SB.., loaded by the caller)
+#ifdef MK_T16_ONLY
+__device__ __forceinline__ void shared_b_tail16(
+                                                const Smem& sm, uint32_t mt, int q, int lane, uint32_t epoch, uint32_t T,
+                                                const uint32_t (&ob)[NT], const uint32_t (&rbh)[SB]) {
+  const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
+  const bool is_fp8 = e.kind == KIND_FP8;
+#else
 template <int KIND>
 __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int q, int lane, uint32_t epoch, uint32_t T,
                                                 const uint32_t (&ob)[NT], const uint32_t (&rbh)[SB]) {
   const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
+  constexpr bool is_fp8 = KIND == KIND_FP8;
+#endif
   constexpr uint32_t K = K_NORM;
   const uint32_t c = mt * 128 + q * 32 + lane;
   const uint32_t par = epoch & 1u;
@@ -1328,7 +1370,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     asm volatile("ld.shared.f32 %0, [%1];" : "=f"(ctt) : "r"(ct + t * 4));
     v[t] = __fmul_rn(__fmul_rn(x[t], w1), ctt);
   }
-  if (KIND == KIND_FP8) {  // (staged [2 groups][NT rows][16 B])
+  if (is_fp8) {  // (staged [2 groups][NT rows][16 B])
     const float inv_s = div_full(1.0f, e.gs);
 #pragma unroll
     for (int t = 0; t < NT; t++) {
@@ -1380,7 +1422,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
   }
   // the staged B words to the consumer's B
   __syncwarp();
-  if (KIND == KIND_FP8) {
+  if (is_fp8) {
     for (uint32_t l = lane; l < 2 * T; l += 32) {
       const uint32_t g = l / T, t = l % T;
       *reinterpret_cast<uint4*>(bp + (size_t)mt * CHUNK_B + (2 * q + g) * B_GS + t * 16) = lds_u4(wsm + g * (NT * 16) + t * 16);
@@ -1525,9 +1567,13 @@ __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d,
     }
     if (is_finisher) {  // (the last segment of its instruction)
       seg.next(2);
+#ifdef MK_T16_ONLY
+      shared_b_tail16(sm, mt, q, lane, epoch, T, ob, rbh);
+#else
       const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
       if (e.kind == KIND_FP8) shared_b_tail16<KIND_FP8>(sm, mt, q, lane, epoch, T, ob, rbh);
       else shared_b_tail16<KIND_NVFP4>(sm, mt, q, lane, epoch, T, ob, rbh);
+#endif
       return;
     }
     st = seg_end;
@@ -1576,6 +1622,10 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
                     reinterpret_cast<const uint8_t*>(e.nw) + (ml * 128 + q * 32) * 2 + lane * 16);
     }
   }
+#ifdef MK_T16_ONLY
+  epilogue_fin16(in, d, sm, seg, q, lane, epoch, T, builds_b, stores_outputs);
+  return;
+#else
   if (NSB == 2 && T > SB) {  // (every row in one pass)
     epilogue_fin16(in, d, sm, seg, q, lane, epoch, T, builds_b, stores_outputs);
     return;
@@ -1688,6 +1738,7 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
     st = seg_end;
     seg.next(2);
   }
+#endif
 }
 // (shared B) a consumer's per-token factor f_t = rstd_t / c_t: rstd_t from its boundary's 40 ssq slots in the
 // finishers' exchange order (lane l: tiles l, l + 32, then rs_sum8, rms_rsqrt5120), c_t the producer's published scale;
@@ -1767,24 +1818,36 @@ __device__ __forceinline__ void shared_b_set_tag(uint32_t addr, uint32_t tag) {
 // EPI_SILU of a tile's 16 rows in one call (silu_quant_tile at N = 16): the gate half the even rows, the up half the odd
 // ones; xchg: the whole exchange [64][16] floats (a barrier first: the previous call's or tail's readers)
 __device__ __forceinline__ void silu_quant_tile16(const OpDesc& d, uint32_t mt, int ept, int lane, const float (&v)[16],
-                                                  float* xchg, uint32_t T) {
+                                                  float* xchg, uint32_t T, uint32_t epoch) {
   constexpr int N = 16, NH = N / 2;
   const bool is_up = ept >= 64;
   const int o = ept & 63;
   named_sync(BAR_EPI, 128);
+#ifdef MK_SILU_XCHG
+#pragma unroll
+  for (int k = 0; k < NH; k++) xchg[(2 * k + (is_up ? 0 : 1)) * 64 + o] = is_up ? v[2 * k] : v[2 * k + 1];
+#else
 #pragma unroll
   for (int k = 0; k < NH; k++) xchg[o * N + 2 * k + (is_up ? 0 : 1)] = is_up ? v[2 * k] : v[2 * k + 1];
+#endif
   named_sync(BAR_EPI, 128);
   const float gs = d.act_gs, alpha = d.alpha;
+  (void)epoch;
   uint8_t* act = reinterpret_cast<uint8_t*>(d.p[0]);
   const uint32_t oo = mt * 64 + o;
   const uint32_t c = oo / 256, b = (oo % 256) / 2;
-  uint8_t* codes = act + c * CHUNK_B + (b / 16) * B_GS + (b % 16);
-  uint8_t* scales = act + (d.n_out / 256) * CHUNK_B + sfb_pos(c, (oo % 256) / 16, 0);
+  const uint32_t code_off = c * CHUNK_B + (b / 16) * B_GS + (b % 16);
+  const uint32_t scale_off = (d.n_out / 256) * CHUNK_B + sfb_pos(c, (oo % 256) / 16, 0);
+  uint8_t* codes = act + code_off;
+  uint8_t* scales = act + scale_off;
   float x[NH], amax[NH];
 #pragma unroll
   for (int k = 0; k < NH; k++) {  // row t = 2 k + is_up
+#ifdef MK_SILU_XCHG
+    const float own_sum = is_up ? v[2 * k + 1] : v[2 * k], other_sum = xchg[(2 * k + (is_up ? 1 : 0)) * 64 + o];
+#else
     const float own_sum = is_up ? v[2 * k + 1] : v[2 * k], other_sum = xchg[o * N + 2 * k + (is_up ? 1 : 0)];
+#endif
     const float g = bf16_round(alpha * (is_up ? other_sum : own_sum)),
                 u = bf16_round(alpha * (is_up ? own_sum : other_sum));
     x[k] = bf16_round(silu_f32(g) * u);
@@ -1820,6 +1883,19 @@ __device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d
   const int row = q * 32 + lane;
   const uint32_t rs = d.mtiles * 128;
   uint8_t* acc = acc_copy(d, epoch);
+#ifdef MK_FACTORS_W0
+  const uint32_t pfs = smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES;
+  const bool has_factors = d.shared_b_ext && shared_b_erstd(d.shared_b_ext);
+  if (__builtin_expect(has_factors, 0) && !(in.aux & AUX_TWIN)) {
+    if (q == 0) {
+      const uint32_t tag = shared_b_tag(ii, epoch);
+      shared_b_wait_tag(shared_b_ready_slot(sm, ii), tag);
+      shared_b_factors(d.shared_b_ext, lane, epoch, T, pfs);
+      if (lane == 0) shared_b_set_tag(shared_b_factors_slot(sm, ii), tag);
+    }
+    named_sync(BAR_EPI, 128);
+  }
+#else
   const uint32_t pfs = smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES + q * NT * 4;
   const bool has_factors = d.shared_b_ext && shared_b_erstd(d.shared_b_ext);
   if (__builtin_expect(has_factors, 0) && !(in.aux & AUX_TWIN)) {
@@ -1828,6 +1904,7 @@ __device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d
     shared_b_factors(d.shared_b_ext, lane, epoch, T, pfs);
     if (q == 0 && lane == 0) shared_b_set_tag(shared_b_factors_slot(sm, ii), tag);
   }
+#endif
   const bool is_silu = d.epi == EPI_SILU;
   uint32_t st = in.r0;
   while (st < in.r1) {
@@ -1870,7 +1947,7 @@ __device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d
       } else {
 #pragma unroll
         for (int t = 0; t < NT; t++) v[t] += part[t];
-        silu_quant_tile16(d, mt, ept, lane, v, sm.xchg, T);
+        silu_quant_tile16(d, mt, ept, lane, v, sm.xchg, T, epoch);
       }
     } else if (idx >= d.n_out) {  // rows past the matrix (TMA zero fill)
     } else if (d.epi == EPI_LOGITS) {
@@ -1909,8 +1986,13 @@ __device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d
       for (int t = 0; t < NT; t++) {
         if (t < (int)T && (uint32_t)(tot[t] & ((1u << CNT_BITS) - 1)) == npt) {
           const __nv_bfloat16 o = __float2bfloat16(__ll2float_rn((long long)tot[t] >> CNT_BITS) * CNT_INV);
+#ifdef MK_ZERO_SKIP
+          if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
+          else out[t * rs + idx] = o;
+#else
           out[t * rs + idx] = o;
           if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
+#endif
         }
       }
     }
@@ -1926,6 +2008,10 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
     epilogue_fin(in, d, sm, seg, warp, lane, epoch, T);
     return;
   }
+#ifdef MK_T16_ONLY
+  epilogue_gemv16(in, d, sm, seg, warp, lane, epoch, T, ii);
+  return;
+#else
   if (NSB == 2 && T > SB) {  // (16 rows in one pass)
     epilogue_gemv16(in, d, sm, seg, warp, lane, epoch, T, ii);
     return;
@@ -2035,7 +2121,7 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
           }
 #pragma unroll
           for (int t = 0; t < SB; t++) v[t] += part[t];
-          silu_quant_tile(d, mt, ept, lane, v, sm.xchg + (silu_n++ & 1u) * 64 * SB, T, t0);
+          silu_quant_tile(d, mt, ept, lane, v, sm.xchg + (silu_n++ & 1u) * 64 * SB, T, t0, epoch);
         }
       } else if (idx >= d.n_out) {  // rows past the matrix (TMA zero fill)
       } else if (d.epi == EPI_LOGITS) {  // bf16 as vLLM's linear returns them
@@ -2063,6 +2149,7 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
     st = seg_end;
     seg.next(2);
   }
+#endif
 }
 
 // ------------------------------------------------------------------------------------------------ prologue
@@ -2125,8 +2212,15 @@ struct BHead {
   uint8_t* buf;
   uint32_t H;
 };
+template <bool NV = true>
 __device__ __forceinline__ void head_store(const BHead& h, uint32_t l, uint32_t off, const uint4& v) {
-  if (l < h.H) *reinterpret_cast<uint4*>(h.buf + l * BR_SLOT + off) = v;
+#ifdef MK_FP8_HEAD
+  constexpr uint32_t HSLOT = NV ? BR_SLOT : CHUNK_B;
+  if (l < h.H) *reinterpret_cast<uint4*>(h.buf + l * HSLOT + off) = v;
+#else
+  constexpr uint32_t HSLOT = BR_SLOT;
+  if (l < h.H) *reinterpret_cast<uint4*>(h.buf + l * HSLOT + off) = v;
+#endif
 }
 // a validated operand's word r of a chunk (TT rows a 16-byte group: word r is group r / TT's row r % TT) as its byte
 // offset in the chunk ([group][B_NT rows][16 bytes]; TT < B_NT: only the step's rows, every prologue thread busy)
@@ -2173,7 +2267,7 @@ __device__ __forceinline__ void shared_b_words(const uint8_t* src, const ChunkRa
 #pragma unroll
     for (int k = 0; k < SHARED_B_LOADS; k++) {
       const uint32_t j = j0 + k * NPRO;
-      if (j < nw) head_store(h, j / WPC, sbw_off<TT>(j % WPC), v[k]);
+      if (j < nw) head_store<NV>(h, j / WPC, sbw_off<TT>(j % WPC), v[k]);
     }
   }
 }
@@ -2184,8 +2278,6 @@ template <int TT = B_NT>
 __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint8_t* sc, const ChunkRange& cr, int pt,
                                                   bool is_dry, const BHead& h) {
   constexpr uint32_t WC = 8 * TT, WS = 2 * TT;
-  constexpr int KC = (SFB_CHUNKS * WC + NPRO - 1) / NPRO, KS = (SFB_CHUNKS * WS + NPRO - 1) / NPRO;
-  const uint32_t nwc = cr.nck * WC, nws = cr.nck * WS;
   auto gcode = [&](uint32_t j) {
     const uint32_t l = j / WC;
     return reinterpret_cast<const uint32_t*>(act + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * CHUNK_B + sbw_off<TT>(j % WC));
@@ -2194,6 +2286,69 @@ __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint
     const uint32_t l = j / WS;
     return reinterpret_cast<const uint32_t*>(sc + (l < cr.n1 ? cr.kc0 + l : l - cr.n1) * SFB_CHUNK + sbw_off<TT>(j % WS));
   };
+  auto sst = [](const uint4& w) { return has_ff4(w.x) || has_ff4(w.z); };
+#ifdef MK_NV_BATCH
+  constexpr uint32_t NBATCH = MK_NV_BATCH;
+  constexpr int KCB = (NBATCH * WC + NPRO - 1) / NPRO;
+  constexpr int KSB = (NBATCH * WS + NPRO - 1) / NPRO;
+#pragma unroll 1
+  for (uint32_t c0 = 0; c0 < cr.nck; c0 += NBATCH) {
+    const uint32_t cn = min(NBATCH, cr.nck - c0);
+    const uint32_t nwc = cn * WC, nws = cn * WS;
+    uint4 vc[KCB], vs[KSB];
+#pragma unroll
+    for (int k = 0; k < KCB; k++) {
+      const uint32_t j = pt + k * NPRO;
+      vc[k] = make_uint4(0u, 0u, 0u, 0u);
+      if (j < nwc) vc[k] = ld_relaxed_v4(gcode(c0 * WC + j));
+    }
+#pragma unroll
+    for (int k = 0; k < KSB; k++) {
+      const uint32_t j = pt + k * NPRO;
+      vs[k] = make_uint4(0u, 0u, 0u, 0u);
+      if (j < nws) vs[k] = ld_relaxed_v4(gscale(c0 * WS + j));
+    }
+    uint32_t mc = 0u, ms = 0u;
+    if (!is_dry) {
+#pragma unroll
+      for (int k = 0; k < KCB; k++)
+        if (pt + k * NPRO < nwc && shared_b_stale<true>(vc[k])) mc |= 1u << k;
+#pragma unroll
+      for (int k = 0; k < KSB; k++)
+        if (pt + k * NPRO < nws && sst(vs[k])) ms |= 1u << k;
+    }
+#pragma unroll 1
+    while (__builtin_expect((mc | ms) != 0u, 0)) {
+      __nanosleep(SHARED_B_REPOLL_NS);
+#pragma unroll
+      for (int k = 0; k < KCB; k++)
+        if (mc & (1u << k)) vc[k] = ld_relaxed_v4(gcode(c0 * WC + pt + k * NPRO));
+#pragma unroll
+      for (int k = 0; k < KSB; k++)
+        if (ms & (1u << k)) vs[k] = ld_relaxed_v4(gscale(c0 * WS + pt + k * NPRO));
+#pragma unroll
+      for (int k = 0; k < KCB; k++)
+        if ((mc & (1u << k)) && !shared_b_stale<true>(vc[k])) mc &= ~(1u << k);
+#pragma unroll
+      for (int k = 0; k < KSB; k++)
+        if ((ms & (1u << k)) && !sst(vs[k])) ms &= ~(1u << k);
+    }
+    if (c0 < h.H) {
+#pragma unroll
+      for (int k = 0; k < KCB; k++) {
+        const uint32_t j = pt + k * NPRO;
+        if (j < nwc) head_store<true>(h, c0 + j / WC, sbw_off<TT>(j % WC), vc[k]);
+      }
+#pragma unroll
+      for (int k = 0; k < KSB; k++) {
+        const uint32_t j = pt + k * NPRO;
+        if (j < nws) head_store(h, c0 + j / WS, CHUNK_B + sbw_off<TT>(j % WS), vs[k]);
+      }
+    }
+  }
+#else
+  constexpr int KC = (SFB_CHUNKS * WC + NPRO - 1) / NPRO, KS = (SFB_CHUNKS * WS + NPRO - 1) / NPRO;
+  const uint32_t nwc = cr.nck * WC, nws = cr.nck * WS;
   uint4 vc[KC], vs[KS];
 #pragma unroll
   for (int k = 0; k < KC; k++) {
@@ -2207,7 +2362,6 @@ __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint
     vs[k] = make_uint4(0u, 0u, 0u, 0u);
     if (j < nws) vs[k] = ld_relaxed_v4(gscale(j));
   }
-  auto sst = [](const uint4& w) { return has_ff4(w.x) || has_ff4(w.z); };
   uint32_t mc = 0u, ms = 0u;  // (bit k: word k stale)
   if (!is_dry) {
 #pragma unroll
@@ -2243,6 +2397,7 @@ __device__ __forceinline__ void shared_b_words_nv(const uint8_t* act, const uint
     const uint32_t j = pt + k * NPRO;
     if (j < nws) head_store(h, j / WS, CHUNK_B + sbw_off<TT>(j % WS), vs[k]);
   }
+#endif
 }
 // (not inlined: one copy of its code, outside mk_main's, which the dry run brings into the instruction cache; its name
 // sorts after ss_phase's: ptxas lays the internal functions out by mangled name)
@@ -2255,6 +2410,7 @@ __device__ __noinline__ void stage_pub(const uint8_t* act, uint32_t nv, uint32_t
   if (nv) shared_b_words_nv(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
   else shared_b_words<false>(act, cr, pt, is_dry, h);
 }
+#ifndef MK_T16_ONLY
 // a T = 8 step on the 16-row build: the 8 rows' words over every prologue thread (a function of its own, laid out
 // after the others: the T = 16 path's code unchanged; its mangled name sorts last)
 __device__ __noinline__ void zstagepub(const uint8_t* act, uint32_t nv, uint32_t K, uint32_t nck, uint32_t kc0, uint32_t n1,
@@ -2263,19 +2419,30 @@ __device__ __noinline__ void zstagepub(const uint8_t* act, uint32_t nv, uint32_t
   if (nv) shared_b_words_nv<8>(act, act + (K / 256) * CHUNK_B, cr, pt, is_dry, h);
   else shared_b_words<false, 8>(act, cr, pt, is_dry, h);
 }
+#endif
 // the head's stages of an instruction (prologue, MMA issuer and B issuer agree): a validated PRO_ACT operand's first
 // chunks (stage k < H: chunk slot k)
 __device__ __forceinline__ uint32_t head_stages(const Instr& in, const OpDesc& d) {
+#ifdef MK_FP8_HEAD
+  return in.r0 < in.r1 && d.act_stride && (d.pro == PRO_ACT || (in.aux & AUX_TWIN))
+             ? min(d.kind == KIND_FP8 ? NB_HEAD_F8 : NB_HEAD_NV, chunk_range(in, d).nck)
+             : 0u;
+#else
   return in.r0 < in.r1 && d.pro == PRO_ACT && d.act_stride ? min(NB_HEAD, chunk_range(in, d).nck) : 0u;
+#endif
 }
 // the validation of instruction in's chunks of the operand d publishes (in: d's own, or its twin's: no head), its
 // head stored into its head buffer (h)
 __device__ __forceinline__ void stage_pub(const Instr& in, const OpDesc& d, int pt, uint32_t epoch, uint32_t T,
-                                          bool is_dry = false, const BHead& h = BHead{nullptr, 0u}) {
+                                          bool is_dry = false, const BHead& h = BHead{nullptr, 0u}
+                                          ) {
   const ChunkRange cr = chunk_range(in, d);
   const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0) + (epoch & 1) * d.act_stride;
+#ifndef MK_T16_ONLY
   if (B_NT == 16 && T == 8) zstagepub(act, d.kind == KIND_NVFP4, d.K, cr.nck, cr.kc0, cr.n1, pt, is_dry, h);
-  else stage_pub(act, d.kind == KIND_NVFP4, d.K, cr.nck, cr.kc0, cr.n1, pt, T, is_dry, h);
+  else
+#endif
+    stage_pub(act, d.kind == KIND_NVFP4, d.K, cr.nck, cr.kc0, cr.n1, pt, T, is_dry, h);
 }
 
 // ---- the RMSNorm prologues (K = K_NORM): per token row, groups of 4 consecutive values per thread
@@ -2715,13 +2882,15 @@ __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float*
         __nanosleep(BA_PART_POLL_NS);
         w = ld_relaxed_v4(p);
       }
-      float* const o = scr + (sel * NT + 4 * half) * MT + mt;
-      o[0] = __uint_as_float(w.x), o[MT] = __uint_as_float(w.y), o[2 * MT] = __uint_as_float(w.z), o[3 * MT] = __uint_as_float(w.w);
+      constexpr uint32_t MT_S = MT;
+      float* const o = scr + (sel * NT + 4 * half) * MT_S + mt;
+      o[0] = __uint_as_float(w.x), o[MT_S] = __uint_as_float(w.y), o[2 * MT_S] = __uint_as_float(w.z), o[3 * MT_S] = __uint_as_float(w.w);
     }
   }
   named_sync(BAR_PRO, NPRO);
   if (!is_dry && pt < (int)(2 * T)) {  // (b / a of row pt / 2): bf16, as in_proj_ba's output
-    const float* const i = scr + ((pt & 1) * NT + pt / 2) * MT;
+    constexpr uint32_t MT_S = MT;
+    const float* const i = scr + ((pt & 1) * NT + pt / 2) * MT_S;
     float s = 0.f;
 #pragma unroll 8
     for (uint32_t k = 0; k < MT; k++) s += i[k];
@@ -2836,7 +3005,12 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
 // OP_PUB: RMSNorm(the bf16 rows at d.in0) encoded as PRO_NORM_IN's B (d.kind: FP8 or BF16) for the instruction's chunks
 // [r0, r1) into the staging buffer by pro_norm_rows, then stored to d.x_out by absolute chunk (all B_NT rows: those
 // past T are read by no epilogue)
-__device__ __forceinline__ void op_pub(const Instr& in, const OpDesc& d, const Smem& sm, int pt, uint32_t T,
+#ifdef MK_OUTLINE
+__device__ __noinline__ void op_pub(
+#else
+__device__ __forceinline__ void op_pub(
+#endif
+                                       const Instr& in, const OpDesc& d, const Smem& sm, int pt, uint32_t T,
                                        uint32_t& stg_phase) {
   uint2 wv[NG5];
 #pragma unroll
@@ -2868,7 +3042,11 @@ __device__ __forceinline__ void zero_next_acc(const Instr& in, const OpDesc& d, 
   // instruction: o_proj, out_proj)
   const uint32_t i0 = n16 * in.tile / d.n_inst, i1 = n16 * (in.tile + 1) / d.n_inst;
   for (uint32_t i = i0 + pt; i < i1; i += NTH) p[i] = make_uint4(0, 0, 0, 0);
+#ifdef MK_ZERO_SKIP
+  if (d.val && !d.shared_b_cons) {  // shared-B producers have outs=0: cnt_out is never written or read!
+#else
   if (d.val) {  // the next launch's output copy back to the sentinel (read by no one in this launch)
+#endif
     const uint32_t m16 = NT * d.mtiles * 128 * 2 / 16;  // [NT][mtiles * 128] bf16
     uint4* o = reinterpret_cast<uint4*>(cnt_out(d, epoch + 1));
     const uint32_t j0 = m16 * in.tile / d.n_inst, j1 = m16 * (in.tile + 1) / d.n_inst;
@@ -3009,6 +3187,84 @@ __device__ __forceinline__ dk::RingPos handoff_get(const volatile uint32_t* w) {
   q.n = w[0], q.slot = w[1], q.phase = w[2];
   return q;
 }
+#ifdef MK_OUTLINE
+__device__ __noinline__ void draft_run_wg1(const MKArgs& a, uint8_t* smem_raw, uint64_t* bars, const uint32_t& tmem_slot,
+                                           volatile uint32_t* epi_count, DraftHandoff& dho, const uint32_t* irange_sh) {
+  uint32_t tid;
+  asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
+  if (tid / 32 == W_PROD) {
+    draft_sync();
+    draft_setup(a, smem_raw, tid % 32, &dho.host_epoch, &dho.epoch, epi_count);
+    draft_sync();
+    const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, epi_count);
+    const uint32_t d1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]);
+    const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);
+    const int d_lane = threadIdx.x & 31;
+    dk::RingPos dcc = handoff_get(dho.cc);
+    dk::ProdRole role;
+    for (uint32_t ii = d1; ii < d_end; ii++) {
+      const dk::Instr in = dc.a->instrs[ii];
+      role.instr(in, ii, d1, *dc.a, dc.sm, dcc, d_lane);
+    }
+  } else if (tid / 32 == W_MMA) {
+    draft_sync();
+    draft_sync();
+    const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, epi_count);
+    const uint32_t d1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]);
+    const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);
+    const int d_lane = threadIdx.x & 31;
+    dk::RingPos dcc = handoff_get(dho.cc), dseg = handoff_get(dho.seg);
+    dk::MmaRole role;
+    for (uint32_t ii = d1; ii < d_end; ii++) {
+      const dk::Instr in = dc.a->instrs[ii];
+      role.instr(in, ii, d1, *dc.a, dc.sm, dcc, dseg, d_lane);
+    }
+  }
+}
+__device__ __noinline__ void draft_run_wg0(uint8_t* smem_raw, uint64_t* bars, const uint32_t& tmem_slot,
+                                           volatile uint32_t* epi_count, DraftHandoff& dho, const uint32_t* irange_sh) {
+  draft_sync();
+  draft_sync();
+  const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, epi_count);
+  const uint32_t d1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]);
+  const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);
+  const uint32_t d_epoch = *reinterpret_cast<const volatile uint32_t*>(&dho.epoch);
+  const int d_lane = threadIdx.x & 31;
+  const int d_ept = threadIdx.x - W_EPI0 * 32;
+  dk::RingPos dseg = handoff_get(dho.seg);
+  dk::EpiRole role;
+  dk::BaseRole base;
+  role.begin(*dc.a, dc.sm, d_ept, d_epoch);
+  for (uint32_t ii = d1; ii < d_end; ii++) {
+    if (ii == d1 && d1 + 1 < d_end) {
+      const dk::Instr nx = dc.a->instrs[d1 + 1];
+      base.instr(nx, *dc.a, dc.sm, d_lane);
+    }
+    if (ii + 2 < d_end) {
+      const dk::Instr nx = dc.a->instrs[ii + 2];
+      base.instr(nx, *dc.a, dc.sm, d_lane);
+    }
+    const dk::Instr in = dc.a->instrs[ii];
+    role.instr(in, ii, d1, *dc.a, dc.sm, dseg, d_ept, d_epoch);
+  }
+}
+__device__ __noinline__ void draft_run_wg23(uint8_t* smem_raw, uint64_t* bars, const uint32_t& tmem_slot,
+                                            volatile uint32_t* epi_count, DraftHandoff& dho, const uint32_t* irange_sh) {
+  draft_sync();
+  draft_sync();
+  const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, epi_count);
+  const uint32_t d1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]);
+  const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);
+  const uint32_t d_epoch = *reinterpret_cast<const volatile uint32_t*>(&dho.epoch);
+  const int d_pt = threadIdx.x - W_PRO0 * 32;
+  dk::RingPos dcc = handoff_get(dho.cc);
+  dk::WrkRole role;
+  for (uint32_t ii = d1; ii < d_end; ii++) {
+    const dk::Instr in = dc.a->instrs[ii];
+    role.instr(in, ii, d1, d_end, *dc.a, dc.sm, dcc, d_pt, d_epoch);
+  }
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------ kernel
 // a cluster of 2 CTAs (the CTA pair of AUX_SPLIT; 76 clusters of 2 on GB300's 152 SMs: every SM)
@@ -3111,7 +3367,11 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
 #define MK_ROLE_RANGE                                                          \
   const uint32_t i0 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[0]); \
   const uint32_t i1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1])
+#ifdef MK_T16_ONLY
+#define MK_ROWS constexpr uint32_t T = NT
+#else
 #define MK_ROWS const uint32_t T = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[2])
+#endif
 // the draft's loop variables from shared memory (its first instruction, the list's end, the draft's epoch)
 #define MK_DRAFT_RANGE                                                                         \
   const uint32_t d1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]);              \
@@ -3219,7 +3479,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       constexpr bool bval = false;
 #endif
       const uint32_t hs = head_stages(in, d);  // (the prologue's head stages, in the head buffer of the parity)
-      const uint8_t* hbuf = sm.xb + BH_OFF + xg.slot * NB_HEAD * BR_SLOT;
+      const uint8_t* hbuf = sm.xb + BH_OFF + xg.slot * HEAD_PAR_BYTES;
       if (d.kind == KIND_NVFP4)
         mma_gemv2<KIND_NVFP4>(in, d, sm, cc, seg, bn, np, t_park, pk0, bbar, xg.phase, T, bval, hs, hbuf);
       else if (d.kind == KIND_FP8)
@@ -3258,15 +3518,19 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       const OpDesc& d = a.descs[in.desc];
       // B ready (its prologue's acquire or validation of the published operand; every instruction's phase in turn),
       // then its stages' chunks in the MMAs' order (stage k: chunk (kc0 + k) mod spm), from the copy of this launch
-      mbar_wait(&sm.xfull[xg.slot], xg.phase);
+      const uint32_t xslot = xg.slot;
+      mbar_wait(&sm.xfull[xslot], xg.phase);
       xg.next(2);
       if (in.r0 >= in.r1) continue;
+      const ChunkRange cr = chunk_range(in, d);
+      const uint32_t hs = head_stages(in, d);  // (the prologue's: in the head buffer, no ring position)
+#ifdef MK_BI_SKIP_FENCE
+      if (hs >= in.r1 - in.r0) continue;
+#endif
       asm volatile("fence.proxy.async.global;" ::: "memory");  // (the published operand, for the bulk copies' reads)
       const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0) + (epoch & 1) * d.act_stride;
       const bool nv = d.kind == KIND_NVFP4;
       const uint8_t* sc = act + (d.K / 256) * CHUNK_B;  // (NVFP4: the scales past the codes)
-      const ChunkRange cr = chunk_range(in, d);
-      const uint32_t hs = head_stages(in, d);  // (the prologue's: in the head buffer, no ring position)
       uint32_t kc = cr.kc0 + hs < cr.spm ? cr.kc0 + hs : cr.kc0 + hs - cr.spm;
       for (uint32_t k = hs; k < in.r1 - in.r0; k++) {
         if (bn >= NB) mbar_wait(&sm.bempty[bn % NB], ((bn / NB) & 1) ^ 1);
@@ -3299,6 +3563,9 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   // (the draft's phase checked on the parameter: the shared copy's address would be live through the step's loops,
   // spilled at their split)
   if (a_param.draft) {  // the draft's phase (warps 6, 7 idle in it; the warpgroup keeps its registers)
+#ifdef MK_OUTLINE
+    draft_run_wg1(a, smem_raw, bars, tmem_slot, &epi_count, dho, irange_sh);
+#else
     uint32_t tid;  // (re-read here: the warp index is not carried through the step's loops at their split)
     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
     if (tid / 32 == W_PROD) {
@@ -3327,6 +3594,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         role.instr(in, ii, d1, *dc.a, dc.sm, dcc, dseg, d_lane);
       }
     }
+#endif
   }
   } else if (warp < W_PROD) {  // warpgroup 0: the epilogue
     if constexpr (REG_EPI > REG_LAUNCH) asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(REG_EPI));
@@ -3368,6 +3636,9 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     }
     if (a_param.draft) {  // the draft's phase: the finishers' registers, once the prologue warps have released theirs
       if constexpr (DREG_EPI > REG_EPI) asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(DREG_EPI));
+#ifdef MK_OUTLINE
+      draft_run_wg0(smem_raw, bars, tmem_slot, &epi_count, dho, irange_sh);
+#else
       draft_sync();
       draft_sync();
       const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, &epi_count);
@@ -3392,6 +3663,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         const dk::Instr in = dc.a->instrs[ii];
         role.instr(in, ii, d1, *dc.a, dc.sm, dseg, d_ept, d_epoch);
       }
+#endif
     }
   } else {  // warpgroups 2-3: the prologue warps, the registers of the others
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(REG_HI));
@@ -3497,17 +3769,27 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         // Q_LL: in_proj_qkv's words are read without its counter, acquired here (complete by now) so that this release
         // orders its prologue's writes (the residual slices) before every later reader; by the first idle thread in the
         // output phase, before the release's barrier (thread 0 after it: two L2 round trips before out_proj's B)
-        if (!acc_dep && in.dep != NO_CTR && pt == CORE_IDLE_PT0)
-          wait_counter(a.counters + in.dep, (epoch + 1) * a.ctr_count[in.dep]);
-        if ((in.aux & AUX_ZNEXT) && pt >= CORE_IDLE_PT0) {  // (AUX_ZNEXT) out_proj's zero_next_acc by warps 2-7
+        const Instr& in_post = in;
+#ifdef MK_GDN_FAST
+        if (!acc_dep && in_post.dep != NO_CTR && !(in_post.done & DONE_RELAXED) && pt == CORE_IDLE_PT0)
+          wait_counter(a.counters + in_post.dep, (epoch + 1) * a.ctr_count[in_post.dep]);
+#else
+        if (!acc_dep && in_post.dep != NO_CTR && pt == CORE_IDLE_PT0)
+          wait_counter(a.counters + in_post.dep, (epoch + 1) * a.ctr_count[in_post.dep]);
+#endif
+        if ((in_post.aux & AUX_ZNEXT) && pt >= CORE_IDLE_PT0) {  // (AUX_ZNEXT) out_proj's zero_next_acc by warps 2-7
           const Instr nx = a.instrs[ii + 1];
-          if ((in.aux & AUX_FAPRE) && pt < CORE_IDLE_PT0 + (int)(sizeof(OpDesc) / 16))
+          if ((in_post.aux & AUX_FAPRE) && pt < CORE_IDLE_PT0 + (int)(sizeof(OpDesc) / 16))
             reinterpret_cast<uint4*>(&pdesc_sh)[pt - CORE_IDLE_PT0] =
                 reinterpret_cast<const uint4*>(a.descs + nx.desc)[pt - CORE_IDLE_PT0];
           zero_next_acc<NPRO - CORE_IDLE_PT0>(nx, a.descs[nx.desc], pt - CORE_IDLE_PT0, epoch);
         }
-        release(in);
-        gdn_t_finish(in.tile, g, sm.stg, pt, BAR_PRO, dep, cy);
+        release(in_post);
+#ifdef MK_GDN_FAST
+        if (!cy.tree || cy.direct || cy.bnd) gdn_t_finish(in_post.tile, reinterpret_cast<const GdnTDesc&>(a.descs[in_post.desc]), sm.stg, pt, BAR_PRO, dep, cy);
+#else
+        gdn_t_finish(in_post.tile, reinterpret_cast<const GdnTDesc&>(a.descs[in_post.desc]), sm.stg, pt, BAR_PRO, dep, cy);
+#endif
         continue;
       }
       if (in.op == OP_KVC) {  // after the spec sampler (attention.cuh attn_kv_compact; chain mode: nothing)
@@ -3611,7 +3893,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         }
       }
       const bool is_val = has_stages && d.act_stride != 0;  // a validated published operand
-      const BHead head{sm.xb + BH_OFF + xg.slot * NB_HEAD * BR_SLOT, head_stages(in, d)};
+      const BHead head{sm.xb + BH_OFF + xg.slot * HEAD_PAR_BYTES, head_stages(in, d)};
       // the twin (OpDesc::twin): the next GEMV instruction's chunks of the same operand (in_proj_z's) validated too
       const bool has_twin = has_stages && d.twin;
       // warm-up (Instr::aux bit 1: the prologue warps a whole op ahead): the validation twice from the same code, first
@@ -3633,10 +3915,24 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
           if (pt == 0) stg_count = ii - i0 + 1;  // (the pacing: nothing staged by the prologue)
           if (is_val) {
             stage_pub(in, d, pt, epoch, T, false, head);  // (b / a after this instruction's B-ready: pro_ba_pub below)
-            if (has_twin) stage_pub(a.instrs[ii + 1], d, pt, epoch, T);
+            if (has_twin) {
+#ifdef MK_FP8_HEAD
+              const Instr nx = a.instrs[ii + 1];
+              const bool nx_twin = (nx.aux & AUX_TWIN) != 0;
+              const BHead head_twin{sm.xb + BH_OFF + (xg.slot ^ 1) * HEAD_PAR_BYTES,
+                                    nx_twin ? head_stages(nx, a.descs[nx.desc]) : 0u};
+              stage_pub(nx, d, pt, epoch, T, false, head_twin);
+#else
+              stage_pub(a.instrs[ii + 1], d, pt, epoch, T);
+#endif
+            }
           }
         } else if (is_val) {  // the dry run: the validation's code (one copy) into the icache
+#ifdef MK_T16_ONLY
+          stage_pub(in, d, pt, epoch, 1u, true);
+#else
           stage_pub(in, d, pt, epoch, T == 8 ? 8u : 1u, true);  // (the T = 8 path's code: its own copy)
+#endif
           if (shared_xn) pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, 1u), epoch, true, 0u, 0u, 0u);
         }
       }
@@ -3697,7 +3993,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         MK_ROWS;
         if (xg.n >= 2) mbar_wait(&sm.xempty[xg.slot], xg.phase ^ 1);
         if (pt == 0) stg_count = ii - i0 + 1;
-        const BHead head{sm.xb + BH_OFF + xg.slot * NB_HEAD * BR_SLOT, head_stages(in, d)};
+        const BHead head{sm.xb + BH_OFF + xg.slot * HEAD_PAR_BYTES, head_stages(in, d)};
         stage_pub(in, d, pt, epoch, T, false, head);
         fence_async_smem();  // (the head's stores, for the MMAs' async proxy)
         named_sync(BAR_PRO, NPRO);  // B validated
@@ -3717,6 +4013,9 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     }
     if (a_param.draft) {  // the draft's phase: the workers' registers, the rest back to the pool (before any wait)
       if constexpr (DREG_HI < REG_HI) asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(DREG_HI));
+#ifdef MK_OUTLINE
+      draft_run_wg23(smem_raw, bars, tmem_slot, &epi_count, dho, irange_sh);
+#else
       draft_sync();
       draft_sync();
       const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, &epi_count);
@@ -3728,6 +4027,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         const dk::Instr in = dc.a->instrs[ii];
         role.instr(in, ii, d1, d_end, *dc.a, dc.sm, dcc, d_pt, d_epoch);
       }
+#endif
     }
   }
   tc_fence_before();
@@ -3846,7 +4146,13 @@ bool mk_wait_flag(torch::Tensor flags, int64_t slot, int64_t seq, int64_t timeou
   }
 }
 
-TORCH_LIBRARY(pear_deploy_blackwell_nvfp4, m) {
+#ifndef MK_OP_NS
+#define MK_OP_NS pear_deploy_blackwell_nvfp4
+#endif
+#define MK_TORCH_LIBRARY(ns, m) TORCH_LIBRARY(ns, m)
+#define MK_TORCH_LIBRARY_IMPL(ns, k, m) TORCH_LIBRARY_IMPL(ns, k, m)
+
+MK_TORCH_LIBRARY(MK_OP_NS, m) {
   m.def("run(Tensor instrs, Tensor sm_off, Tensor descs, Tensor(a!) counters, Tensor ctr_count, Tensor(b!) epoch, int nsm, "
         "Tensor rec, int trace=0, int strace=0, Tensor? rec_hdr=None, int draft=0, int sm_draft=0, int draft_sampler=0, "
         "int draft_aux=0) -> ()");
@@ -3855,11 +4161,11 @@ TORCH_LIBRARY(pear_deploy_blackwell_nvfp4, m) {
         "Tensor(d!) logprobs, Tensor(e!) ranks) -> ()");
   m.def("wait_flag(Tensor flags, int slot, int seq, int timeout_us) -> bool");
 }
-TORCH_LIBRARY_IMPL(pear_deploy_blackwell_nvfp4, CUDA, m) {
+MK_TORCH_LIBRARY_IMPL(MK_OP_NS, CUDA, m) {
   m.impl("run", &mk_run);
   m.impl("topk_logprobs", &mk_topk_logprobs);
 }
-TORCH_LIBRARY_IMPL(pear_deploy_blackwell_nvfp4, CompositeExplicitAutograd, m) {
+MK_TORCH_LIBRARY_IMPL(MK_OP_NS, CompositeExplicitAutograd, m) {
   m.impl("make_tmap", &mk_make_tmap);
   m.impl("wait_flag", &mk_wait_flag);
 }

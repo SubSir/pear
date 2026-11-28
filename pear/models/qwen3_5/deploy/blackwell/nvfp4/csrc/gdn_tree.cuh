@@ -186,27 +186,35 @@ __device__ __forceinline__ void gtt_rows_mma(int T, const float* H, const uint16
 
 // Per row (thread row < 64 of warps 0-1; rows >= R on row 0's values, the caller stores none): the corrections e by
 // forward substitution (M zero off the ancestors: the masked FMAs add exact zeros), the outputs o (gdn_t.cuh's order)
-__device__ __forceinline__ void gtt_solve(int T, int rowc, const uint16_t* VV, const float* RS, const GtMisc16* ms,
-                                          float (&e)[GTT_N], float (&o_)[GTT_N]) {
+__device__ __forceinline__ void gtt_solve_e(int T, int rowc, const uint16_t* VV, const float* RS, const GtMisc16* ms,
+                                            float (&e)[GTT_N]) {
   const float* rs = RS + rowc * GTT_RS;
   const int sw = rowc & 7;
 #pragma unroll
   for (int t = 0; t < GTT_N; t++) {
     e[t] = 0.f;
     if (t < T) {
+      const float hk = rs[(((t >> 2) ^ sw) << 2) | (t & 3)];
+      float x = ms->beta[t] * (gt_bfu(VV[t * GT_MAXR + rowc]) - ms->E[t] * (hk * ms->rk[t]));
       float m[GTT_N];
 #pragma unroll
       for (int k = 0; k < GTT_N / 4; k++) {
-        const float4 v = reinterpret_cast<const float4*>(ms->MN[t])[k];
-        m[4 * k] = v.x, m[4 * k + 1] = v.y, m[4 * k + 2] = v.z, m[4 * k + 3] = v.w;
+        if (k * 4 < t) {
+          const float4 v = reinterpret_cast<const float4*>(ms->MN[t])[k];
+          m[4 * k] = v.x, m[4 * k + 1] = v.y, m[4 * k + 2] = v.z, m[4 * k + 3] = v.w;
+        }
       }
-      const float hk = rs[(((t >> 2) ^ sw) << 2) | (t & 3)];
-      float x = ms->beta[t] * (gt_bfu(VV[t * GT_MAXR + rowc]) - ms->E[t] * (hk * ms->rk[t]));
 #pragma unroll
       for (int i = 0; i < t; i++) x = fmaf(-m[i], e[i], x);
       e[t] = x;
     }
   }
+}
+__device__ __forceinline__ void gtt_solve(int T, int rowc, const uint16_t* VV, const float* RS, const GtMisc16* ms,
+                                          float (&e)[GTT_N], float (&o_)[GTT_N]) {
+  gtt_solve_e(T, rowc, VV, RS, ms, e);
+  const float* rs = RS + rowc * GTT_RS;
+  const int sw = rowc & 7;
 #pragma unroll
   for (int t = 0; t < GTT_N; t++) {
     o_[t] = 0.f;

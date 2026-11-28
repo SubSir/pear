@@ -350,7 +350,8 @@ __device__ __forceinline__ void qk_norm_rope(const float (&x)[8], const float* r
 // ---- producer (W_PROD): the item's pages into the ring, 4 stages each; the page holding the step's tokens once
 // the item's prologue has written their k, v into the cache (att_kvw reaches this attention instruction's number) ----
 template <int NST>
-__device__ __forceinline__ void produce_attn(const Instr& in, const AttnDesc& g, uint8_t* stages, uint32_t stage_bytes,
+__device__ __forceinline__ void produce_attn(
+                                             const Instr& in, const AttnDesc& g, uint8_t* stages, uint32_t stage_bytes,
                                              uint64_t* full, uint64_t* empty, uint8_t* xb, uint8_t* stg, RingPos& cc) {
   const uint32_t seq = att_cnt[AC_PROD_INSTRS] + 1, x0 = att_cnt[AC_PROD_XS], ni = att_cnt[AC_PROD_ITEMS];
   // the extension slots wholly in the B buffers' region below the query rows' slots: 0 .. xq - 1
@@ -418,7 +419,8 @@ __device__ __forceinline__ void produce_attn(const Instr& in, const AttnDesc& g,
 // parity in the SM's sequence of attention pages) S = Q K^T once its K stages land (their commit frees them), and once
 // the softmax warps have written P, O += P V (freeing the V stages) ----
 template <int NST>
-__device__ void attn_mma(const Instr& in, const AttnDesc& g, uint8_t* stages, uint32_t stage_bytes, uint64_t* full,
+__device__ void attn_mma(
+                         const Instr& in, const AttnDesc& g, uint8_t* stages, uint32_t stage_bytes, uint64_t* full,
                          uint64_t* empty, uint8_t* xb, RingPos& cc, uint32_t tmem) {
   uint32_t pg0, pg1;
   attn_range(g, reinterpret_cast<const int32_t*>(g.rec), in.r0 % g.n_splits, pg0, pg1);
@@ -503,7 +505,12 @@ __device__ __forceinline__ void attn_mask(uint32_t (&sv)[32], int32_t off, uint3
 // stg: >= 33 KB of smem scratch (rope rows, norm weights, softmax exchange at ATT_*_OFF; the query rows' slots below);
 // xb: the B buffers' region, followed by stg (the extension stages); cc: the item's first ring position, then past it
 template <int NST, int NPRO_T>
-__device__ void attn_split(const Instr& in, const AttnDesc& g, const float* qkv_acc, float qkv_alpha, const uint32_t* counters,
+#ifdef MK_OUTLINE
+__device__ __noinline__ void attn_split(
+#else
+__device__ void attn_split(
+#endif
+                           const Instr& in, const AttnDesc& g, const float* qkv_acc, float qkv_alpha, const uint32_t* counters,
                            uint32_t dep_target, uint32_t zero_target, uint8_t* stages, uint32_t stage_bytes, uint64_t* full,
                            uint64_t* empty, uint8_t* stg, uint8_t* xb, int pt, RingPos& cc, uint32_t tmem) {
   const uint32_t seq = att_cnt[AC_PRO_INSTRS] + 1, np = att_cnt[AC_PRO_PAGES], ni = att_cnt[AC_PRO_ITEMS],
@@ -827,7 +834,12 @@ static_assert(ATT_MAX_SPLITS <= 64 && ATT_MAX_SPLITS % 4 == 0, "the splits' m, l
 static_assert(ATT_NT * ATT_MAX_SPLITS * 4 + ATT_MAX_SPLITS * ATT_PO_BLOCK <= ATT_XB_BYTES + ATT_STG_BYTES,
               "the combine's weights and partial blocks");
 template <int NPRO_T>
-__device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qkv_acc, float qkv_alpha, const uint32_t* counters,
+#ifdef MK_OUTLINE
+__device__ __noinline__ void attn_combine(
+#else
+__device__ void attn_combine(
+#endif
+                             const Instr& in, const AttnDesc& g, const float* qkv_acc, float qkv_alpha, const uint32_t* counters,
                              uint32_t dep_target, uint8_t* stg, uint8_t* xb, int pt, int T) {
   constexpr int NWC = NPRO_T / 32, TPW = (ATT_NT + NWC - 1) / NWC;  // warps, tokens per warp
   const uint32_t qh = in.r0 >> 2, qd = in.r0 & 3;
@@ -952,7 +964,12 @@ __device__ void attn_combine(const Instr& in, const AttnDesc& g, const float* qk
 // source row is loaded before any store: a row can be one copy's source and a later one's destination (path 0, 2, 3).
 // K was rotated at P + depth = P + j: moved as it is. Chain mode (SR_TREE = 0): nothing ----
 template <int NPRO_T>
-__device__ void attn_kv_compact(const Instr& in, const AttnDesc& g, const uint32_t* counters, uint32_t dep_target, int slot,
+#ifdef MK_OUTLINE
+__device__ __noinline__ void attn_kv_compact(
+#else
+__device__ void attn_kv_compact(
+#endif
+                                const Instr& in, const AttnDesc& g, const uint32_t* counters, uint32_t dep_target, int slot,
                                 int pt) {
   const int32_t* rec = reinterpret_cast<const int32_t*>(g.rec);
   if (!rec_i32(rec, SR_TREE)) return;

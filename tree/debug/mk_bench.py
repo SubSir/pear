@@ -21,7 +21,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pear.models.qwen3_5.deploy.blackwell.nvfp4 import step as S
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import (
+    BlackwellNvfp4Extension,
+    BlackwellNvfp4T16Extension,
+)
 
 HIDDEN, INTER, VOCAB, LAYERS = 5120, 17408, 248320, 64
 ATT_EVERY = 4  # full attention at layers 3, 7, ..
@@ -126,6 +129,8 @@ def main():
 
     t0 = time.time()
     BlackwellNvfp4Extension.load()
+    if a.tree and a.T == 16:
+        BlackwellNvfp4T16Extension.load()
     t1 = time.time()
     dev = torch.device("cuda", 0)
     view = model_view(dev)
@@ -146,7 +151,7 @@ def main():
         path_t = torch.tensor(path + [0] * (16 - len(path)), dtype=torch.int32, device=dev)
         committed.fill_(len(path))
         ops = torch.ops.pear_deploy_blackwell_nvfp4
-        run_op = ops.run
+        run_op = torch.ops.pear_deploy_blackwell_nvfp4_t16.run if a.T == 16 else ops.run
 
         def run(*args):
             words = args[10].numpy()
