@@ -126,10 +126,7 @@ struct GdnTDesc {        // an OpDesc's 256 bytes (schedule.py GDNT)
   uint32_t act_stride;   // bytes between act's parity copies: out_proj polls copy epoch & 1 for bytes still 0xFF (no
                          // code is: |q| <= 448), so the item's bytes of the other copy go back to 0xFF here (0: one
                          // copy, copied after this op's counter)
-  // (the tree core's split-mode instances) the key heads' q / k conv outputs, each key head's 256 channels split over its
-  // 9 items: bf16 [2 parity][GT_H][256][GTTN 16 nodes], 0xFFFF until written (each owner resets the other parity); 0: off
-  uint64_t kh;
-  uint32_t pad[10];
+  uint32_t pad[12];
 };
 static_assert(sizeof(GdnTDesc) == 256, "GdnTDesc layout");
 constexpr uint32_t GT_CHUNK_B = B_NT * 128;  // one K chunk of a GEMV's B operand: B_NT rows x 128 bytes
@@ -431,104 +428,6 @@ __device__ __forceinline__ void gt_coeffs(int T, const uint16_t* V, GtMisc* ms, 
 #include "gdn_tree.cuh"  // (the tree step's core: on gdn_t.cuh's helpers above)
 namespace mk {
 
-constexpr int GTTN_KH = GTT_N;  // (KH) the nodes of a channel's published outputs
-// (KH) the q / k channels of item it's key head that it owns: channel index cc of the key head's 256 (q 0..127, k
-// 128..255), [lo, hi) = the 9 items' even split (item j = 3 (hv - 3 ih) + rb of the key head)
-__device__ __forceinline__ void gtt_kh_range(const GtItem& it, int& lo, int& hi) {
-  const int j = 3 * (it.hv - 3 * it.ih) + it.rb;
-  lo = j * 2 * GT_K / 9, hi = (j + 1) * 2 * GT_K / 9;
-}
-__device__ __forceinline__ int gtt_kh_ch(const GtItem& it, int cc) {  // its conv channel
-  return cc < GT_K ? GT_QOFF + it.ih * GT_K + cc : GT_KOFF + it.ih * GT_K + cc - GT_K;
-}
-// the owned channels' raw inputs (in_proj_qkv's tagged words, value 0 + p0 (+ p1), bf16(q_alpha v)) into their columns
-// of V (the core's layout: keys at slots t, queries at GTTN + t), their windows into RS (the core's), their record
-// entries; pairs (cc, t) = (lo + k / 16, k % 16) over the 256 threads (every node: a window entry per t < 3)
-__device__ __forceinline__ void gtt_kh_stage(const GdnTDesc& g, const GtItem& it, int pt, int T, uint32_t epoch, uint8_t* stg,
-                                             uint16_t* V, __nv_bfloat16* so, const __nv_bfloat16* sin) {
-  int lo, hi;
-  gtt_kh_range(it, lo, hi);
-  const uint32_t tok = (epoch + 1) << 1, qpart = g.qw_part, qwt = g.qw_t;
-  const float qalpha = g.q_alpha;
-#pragma unroll
-  for (int k = 0; k < 2; k++) {
-    const int j = pt + k * GT_NT, cc = lo + j / GTTN_KH, t = j % GTTN_KH;
-    if (cc < hi) {
-      const int chc = gtt_kh_ch(it, cc), col = cc & (GT_K - 1);
-      const bool q = cc < GT_K;
-      if (t < 3) {
-        uint16_t* const wr = reinterpret_cast<uint16_t*>(stg + GTT_RS_OFF + (q ? GTT_CW_Q : 0)) + col;
-        wr[t * GT_K] = __bfloat16_as_ushort(__ldcg(sin + (size_t)t * GT_CONV + chc));
-      }
-      if (t < T) {
-        const uint64_t* const p = reinterpret_cast<const uint64_t*>(g.qw) + (size_t)chc * g.qw_ch + (size_t)t * qwt;
-        uint64_t a, b;
-        for (;;) {
-          a = ld_relaxed_b64(p), b = ld_relaxed_b64(p + qpart);
-          const uint32_t ta = (uint32_t)(a >> 32);
-          if (((ta & ~1u) == tok) & (!(ta & 1) | ((uint32_t)(b >> 32) == tok))) break;
-        }
-        float v = 0.f + __uint_as_float((uint32_t)a);
-        if ((uint32_t)(a >> 32) & 1) v += __uint_as_float((uint32_t)b);
-        const __nv_bfloat16 x = __float2bfloat16(bf16_round(qalpha * v));
-        V[gt_v((q ? GTTN_KH : 0) + t, col)] = __bfloat16_as_ushort(x);
-        so[(size_t)(3 + t) * GT_CONV + chc] = x;
-      }
-    }
-  }
-}
-// the owned pairs' tree conv (the core's taps and order: bit-identical) into kh's copy epoch & 1, the other copy's
-// entries reset (every node)
-__device__ __forceinline__ void gtt_kh_conv(const GdnTDesc& g, const GtItem& it, int pt, int T, uint32_t epoch,
-                                            const uint8_t* stg, const uint16_t* V, const uint4* tab) {
-  int lo, hi;
-  gtt_kh_range(it, lo, hi);
-  uint16_t* const kh = reinterpret_cast<uint16_t*>(g.kh) + (size_t)it.ih * 2 * GT_K * GTTN_KH;
-  const size_t par = (size_t)GT_H * 2 * GT_K * GTTN_KH;  // (copy stride)
-  auto tap = [&](uint32_t off) { return gt_bfu(*reinterpret_cast<const uint16_t*>(stg + off)); };
-#pragma unroll
-  for (int k = 0; k < 2; k++) {
-    const int j = pt + k * GT_NT, cc = lo + j / GTTN_KH, t = j % GTTN_KH;
-    if (cc < hi) {
-      const int col = cc & (GT_K - 1);
-      const bool q = cc < GT_K;
-      const size_t e = (size_t)cc * GTTN_KH + t;
-      if (t < T) {
-        const uint2 wp = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + gtt_kh_ch(it, cc));
-        const float wq[4] = {bf16lo(wp.x), bf16hi(wp.x), bf16lo(wp.y), bf16hi(wp.y)};
-        const uint32_t tqc = (q ? GTT_CW_Q : 0u) + 2u * col;
-        const uint4 ka = tab[3 * t], sw = tab[3 * t + 1];
-        const float y = gt_conv(tap(ka.x + (tqc ^ sw.x)), tap(ka.y + (tqc ^ sw.y)), tap(ka.z + (tqc ^ sw.z)),
-                                gt_bfu(V[gt_v((q ? GTTN_KH : 0) + t, col)]), wq);
-        const uint16_t yb = __bfloat16_as_ushort(__float2bfloat16(y));
-        kh[(epoch & 1) * par + e] = yb == 0xffffu ? (uint16_t)0x7fffu : yb;
-      }
-      kh[((epoch + 1) & 1) * par + e] = 0xffffu;
-    }
-  }
-}
-// this thread's channel (q pt < 128, k past) of every node from its owner's copy, polled until written: the conv
-// outputs (the bf16 values the core's conv returns)
-template <int NM>
-__device__ __forceinline__ void gtt_kh_poll(const GdnTDesc& g, const GtItem& it, int pt, int T, uint32_t epoch, float (&y)[NM]) {
-  static_assert(NM == GTTN_KH, "16 nodes");
-  const size_t par = (size_t)GT_H * 2 * GT_K * GTTN_KH;
-  const uint32_t* const p = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(g.kh) + (epoch & 1) * par +
-                                                              ((size_t)it.ih * 2 * GT_K + pt) * GTTN_KH);
-  uint4 a, b;
-  for (;;) {
-    a = ld_relaxed_v4(p), b = ld_relaxed_v4(p + 4);
-    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    bool ok = true;
-#pragma unroll
-    for (int t = 0; t < NM; t++)
-      if (t < T) ok &= ((w[t >> 1] >> (16 * (t & 1))) & 0xffffu) != 0xffffu;
-    if (ok) break;
-  }
-  const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-#pragma unroll
-  for (int t = 0; t < NM; t++) y[t] = gt_bfu((uint16_t)(w[t >> 1] >> (16 * (t & 1))));
-}
 // The core of one item up to its outputs (the caller then releases and calls gdn_t_finish). stg: the prologue's 40 KB
 // staging buffer; stg_full / stg_phase: its mbarrier; bar: a named barrier of the 256 threads, bar2 one of warps 6-7.
 // TT: the block's tokens at compile time (0: from the step's words); MODE 1: the replay alone; DIR, REP: gdn_t_core_any
@@ -537,9 +436,6 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
                                            uint32_t& stg_phase, uint32_t epoch, int pt, int bar, int bar2, const GtDep& dep,
                                            GtCarry& cy) {
   const GtItem it = gt_item(item);
-  // KH (the split mode's tree core, GdnTDesc::kh set): the q / k conv of 1/9 of the key head's channels (its owned ones,
-  // every node), published; every channel's outputs then polled from the owners (gtt_kh_*)
-  constexpr bool KH = REP && TREE;  // (the split mode's tree instances only: GdnTDesc::kh always set there)
   // TREE: a tree step (gdn_tree.cuh: up to GTT_N nodes, the N = 16 smem layout, GtMisc16), else a chain of NM tokens
   constexpr int NM = TREE ? GTT_N : GT_MAXT;
   using Misc = std::conditional_t<TREE != 0, GtMisc16, GtMisc>;
@@ -951,10 +847,10 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
             uint64_t aq[GT_MAXT], bq[GT_MAXT], av[GT_MAXT], bv[GT_MAXT];
 #pragma unroll
             for (int u = 0; u < GT_MAXT; u++) aq[u] = bq[u] = av[u] = bv[u] = 0;
-            if constexpr (!KH) load(q0, aq, bq, h0);  // (KH: the owned channels' words, gtt_kh_own)
+            load(q0, aq, bq, h0);
             if (has_v && !TREE) load(v0, av, bv, h0);  // (TREE: v after the q / k conv, gt_poll_v)
             bool all_current = true;
-            if constexpr (!KH) check(aq, bq, xq, all_current, h0);
+            check(aq, bq, xq, all_current, h0);
             if (has_v && !TREE) check(av, bv, xv, all_current, h0);
             if (all_current) break;
           }
@@ -979,7 +875,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   {
     __nv_bfloat16* so =
         reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(g.rec) + (size_t)parity * GTR_BYTES + GTR_SEQ);
-    const bool wq_rec = !KH && it.has_work && it.hv % 3 == 0 && it.rb == 0, wv_rec = it.has_work && has_v;
+    const bool wq_rec = it.has_work && it.hv % 3 == 0 && it.rb == 0, wv_rec = it.has_work && has_v;
     if (is_direct) {  // (T = 1: the window after the token, entries 0..2: inputs P - 2 .. P)
       if (wq_rec) so[ch] = __float2bfloat16(w1), so[GT_CONV + ch] = __float2bfloat16(w2), so[2 * GT_CONV + ch] = __float2bfloat16(xq[0]);
       if (wv_rec) so[chv] = __float2bfloat16(u1), so[GT_CONV + chv] = __float2bfloat16(u2), so[2 * GT_CONV + chv] = __float2bfloat16(xv[0]);
@@ -1017,9 +913,6 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           wvr[2 * GT_MAXR] = __bfloat16_as_ushort(__float2bfloat16(u2));
         }
       };
-      if constexpr (KH) {
-        if (it.has_work) gtt_kh_stage(g, it, pt, T, epoch, stg, V, so, sin);
-      } else {
 #pragma unroll
       for (int t = 0; t < NM; t++) {
         if (t < T) {
@@ -1031,7 +924,6 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         uint16_t* wqr = reinterpret_cast<uint16_t*>(rsb + (is_q ? GTT_CW_Q : 0)) + c;
         wqr[0] = __bfloat16_as_ushort(__float2bfloat16(w0)), wqr[GT_K] = __bfloat16_as_ushort(__float2bfloat16(w1));
         wqr[2 * GT_K] = __bfloat16_as_ushort(__float2bfloat16(w2));
-      }
       }
       if (!defer_v) v_stores();
       // node pt's taps as byte offsets from stg (every node: past T the window's, never stored): tap e of the k
@@ -1057,20 +949,10 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       // q / k: every node's conv into registers (all taps loaded before the first output is stored over them)
       const uint32_t tqc = (is_q ? GTT_CW_Q : 0u) + 2u * c;
       float y[NM];
-      if constexpr (KH) {  // the owned pairs' conv published, then this thread's channel from its owner
-        if (it.has_work) gtt_kh_conv(g, it, pt, T, epoch, stg, V, tab);
-        named_sync(bar, GT_NT);  // (every owned tap read before the outputs go over the raw inputs)
-        if (it.has_work) gtt_kh_poll<NM>(g, it, pt, T, epoch, y);
-        else {
-#pragma unroll
-          for (int t = 0; t < NM; t++) y[t] = 0.f;
-        }
-      } else {
 #pragma unroll
       for (int t = 0; t < NM; t++) {
         const uint4 ka = tab[3 * t], sw = tab[3 * t + 1];
         y[t] = gt_conv(tap(ka.x + (tqc ^ sw.x)), tap(ka.y + (tqc ^ sw.y)), tap(ka.z + (tqc ^ sw.z)), xq[t], wq);
-      }
       }
 #pragma unroll
       for (int t = 0; t < NM; t++) {

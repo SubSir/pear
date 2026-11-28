@@ -14,7 +14,7 @@ DESC = struct.Struct("<14Q4f20I2Q2I3Q")
 # mtiles, outs, erstd, ssq_prev, cs, baw
 SHARED_B_EXT = struct.Struct("<8Q2f8I3Q")
 ATTN = struct.Struct("<8Q4f6IQQI4xQQ112x")  # AttnDesc (attention.cuh): ... trace (0), ml, kb_shift, path, num_sampled
-GDNT = struct.Struct("<13Q2f12I4Q2f2IQ40x")  # GdnTDesc (gdn_t.cuh)
+GDNT = struct.Struct("<13Q2f12I4Q2f2I48x")  # GdnTDesc (gdn_t.cuh)
 SSD = struct.Struct("<12Q4I3QI116x")  # SsDesc (spec_sample.cuh)
 BOOK = struct.Struct("<15Q4I120x")  # BookDesc (step.cuh)
 PREV = struct.Struct("<9Q2q2I160x")  # PrevDesc (spec_sample.cuh)
@@ -668,9 +668,6 @@ class Schedule:
         assert gnorm["act"].numel() >= GDN_V_HEADS * CHUNK_B + gnorm["act_stride"]
         assert gnorm["ssx"].dtype == torch.int64 and gnorm["ssx"].numel() >= GDN_V_HEADS * self.GDN_HEAD_ITEMS * NT
         self.keep += [gnorm["act"], gnorm["nw"], gnorm["ssx"]] + ([gnorm["zw"]] if gnorm["zw"] is not None else [])
-        # the key heads' q / k conv outputs by launch parity (megakernel gdn_t.cuh KH): bf16 [2][16][256][16] at 0xFFFF
-        kh = torch.full((2, GDN_V_HEADS // 3, 2 * 128, NT), -1, dtype=torch.int16, device=self.device)
-        self.keep.append(kh)
 
         self.descs.append(
             GDNT.pack(
@@ -680,7 +677,7 @@ class Schedule:
                 conv_state.stride(0), ssm_state.stride(0), conv_state.shape[1], qw_part, 1, group, in_mode, ba_mode,
                 (GT_REPLAYED if pre_at is not None else 0) | GT_GNORM, ba_stride, 0, qw_t,
                 self.ptr(gnorm["zw"]), self.ptr(gnorm["act"]), self.ptr(gnorm["nw"]), self.ptr(gnorm["ssx"]),
-                float(gnorm["eps"]), 1.0 / gnorm["s_in"], int(gnorm["zrs"]), int(gnorm["act_stride"]), kh.data_ptr(),
+                float(gnorm["eps"]), 1.0 / gnorm["s_in"], int(gnorm["zrs"]), int(gnorm["act_stride"]),
             )
         )  # fmt: skip
 
