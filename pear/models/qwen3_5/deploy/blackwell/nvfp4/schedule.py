@@ -1,5 +1,6 @@
 import collections
 import math
+import os
 import struct
 from enum import IntEnum
 
@@ -251,6 +252,10 @@ class Schedule:
 
     def __init__(self, nsm: int, device: torch.device) -> None:
         self.nsm, self.device = nsm, device
+        # (tuning: PEAR_SCHED_OVERRIDES="SEG_PEN=4,FIN_PEN=24" sets this schedule's cost-model constants)
+        for item in filter(None, os.environ.get("PEAR_SCHED_OVERRIDES", "").split(",")):
+            name, value = item.split("=")
+            setattr(self, name, type(getattr(Schedule, name))(float(value)))
         self.descs: list[bytes] = []
         self.sm_instrs: list[list[bytes]] = [[] for _ in range(nsm)]
         self.ctr_count: list[int] = []
