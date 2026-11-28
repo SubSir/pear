@@ -202,7 +202,7 @@ or bytes) | **verdict**: reason. Patches without a commit are in the session scr
 | (mk-perf-gdn) | backoff in the FIN parts polls, +128 / +512 ns | +385 / +695 | yes | | rejected: latency-critical poll |
 | SP/hx/e1.patch | counter-gated validation (spin on the relaxed count, then validate once) | 5469 vs 5428 (+40) [4P] | yes | same | rejected: the count lands after the finisher's whole tail, later than the words |
 | hx sl14 / sl16 | SHARED_B_LOADS 12 -> 14 / 16 | +52 / +64 [4P] | yes | same | rejected |
-| hx sl10 / **sl8** | SHARED_B_LOADS 12 -> 10 / 8 | -33 / **-71** (5342 vs 5413; every padding better: -94/-69/-61/-60) [4P x3] | yes (12/12) | same | **pending commit**: earlier chunks are validated and stored while finishers still write later ones. Sweep 4/6 and NVFP4 batching (nvb5: 164/208 B vs 180/232) queued. Needs 7L |
+| hx sl10 / **sl8** -> 09a8c21 | SHARED_B_LOADS 12 -> 10 / 8 (sweep 4 / 6 / 8 on the same GPU: 5372 / 5359 / 5342 vs 5413) | -33 / **-71** (5342 vs 5413; every padding better: -94/-69/-61/-60; repeated: -70.5) [4P x3] | yes (12/12) | same | **committed 09a8c21** (mk-perf-handoff): earlier chunks are validated and stored while finishers still write later ones; 7L check queued |
 | f5285ed | ACC_CNT for T>8 rows in one atomic round trip (in_z) | 6095 -> 6037 (-57) [1B] | yes | | merged |
 | d516662 | tail publishes B words + ssq before in_proj_ba partials; **fix**: T<=8 FIN later part tags its rows 8.. too | 5853 -> 5837 (-15) | yes | | merged (the fix matters: vLLM interleaves chain and tree steps) |
 | dc0ba84 | pro_ba_part: every load of a thread in flight | 5845 -> 5837; T=8 5030 -> 5018 [1B] | yes | | merged |
@@ -281,13 +281,17 @@ or bytes) | **verdict**: reason. Patches without a commit are in the session scr
 | adc6b6f (mk-perf-handoff) | PEAR_SCHED_OVERRIDES="SEG_PEN=4,FIN_PEN=24" hook; hx_lay.sh reads `src_<tag>/.sched_env` | tool | | | committed (not on int2) |
 | hx (hx_spread.py) | FIN_PEN 6 / 24 | no change in any op's stage spread | | | rejected: lighten only permutes in_qkv's ranges; in_z stays even |
 | hx | SEG_PEN_FP8 6 (out/o_proj 0:8 9:20 12:20 15:100); SEG_PEN 4 (down 16:20 20:120, in_z then balanced); SEG_PEN 1; LAST_E 10 (gate_up 30..39) | running vs b3 [4P x3] | no (split order) | | **open**; bf16-level checks on winners |
-| hx zb | in_z balanced split (5..18 stages) when it has no empty range | queued | yes (ACC_CNT) | | **open**: should cut 6-8 us in_z stragglers |
+| hx zb | in_z balanced split (5..18 stages) when it has no empty range | ~+50 (5466-5481 vs 5405-5434) [4P, partial] | **no** (0/4) | same | rejected: ACC_CNT rounds each part's sum to fixed point, so the split changes the bits; the in_z stragglers are not critical |
 | SP/cpmodel/ | critical-path what-if model (`cp_model.py`: sig / R / M / E per op; ALPHA 0.85; W0 ring + parks) fitted on lite timelines (M0 pid 209801, N16 183743) | in progress | | | **open** |
 
 ### Prefetch / L2
 
 | where | idea | T=16 us | exact | spills | verdict |
 |---|---|---|---|---|---|
+| hx e1 | shared-B consumers wait_counter_relaxed on the producer's relaxed count before validating | +40 (5469 vs 5428) [4P x3] | yes | same | rejected: the count lands after the finisher's whole tail (ba partials) |
+| hx p9 | N=16 scale slots 24 cols at T_SC 32: 9 regular NVFP4 park slots (schedule.py mirror) | -8 (5422 vs 5430; pads -28/-3/+2/-3) [4P x3, 55dcbd4] | yes | same | marginal: within spread |
+| hx fp0 / rev (TL) | FIN_PEN=0; in_qkv ranges in reverse SM order (PEAR_HX_REV debug) | lite wall 5503 = 5503 base; rev 5579 | yes | | diagnostic: the slow in_qkv instructions follow the 26-27-stage ranges (B-ready +1 us: 2 validation batches; post +2 us: 5-6 late stages), not the SMs |
+| hx lite2 (TL) | MMA completion (xempty lands) - last MMA issue, per instruction, M0 vs N16 | ~200-300 ns both (in_qkv 316 -> 265, gate_up 219 -> 245, down 239 -> 217 mean) | | | the tensor pipe does not lag at N16: the catch-up is the issuer's own execution (post ns/stage in_qkv 121 -> 224, out_proj 159 -> 290, down 188 -> 333) |
 | hx pf12 / pf24 | producer: cp.async.bulk.prefetch.tensor.L2 of the next 12 / 24 stages when ring + parks are full | 5838 / 6086 vs 5445 (+393 / +641) [4P], every padding worse | yes | WG1 0 | rejected: it also fires during the catch-up (a full ring is normal then), and lines are evicted under evict_first before use, so HBM traffic doubles |
 | (mk-perf-rows) | L1 prefetch of in_proj_ba's W | +55 | yes | | rejected |
 | (mk-perf-gemv2) | pacing removed | +18..+21 (2 GPUs) | yes | | rejected: pacing helps |
