@@ -195,7 +195,8 @@ constexpr float CNT_SCALE = 268435456.0f, CNT_INV = 1.0f / 268435456.0f;
 
 // the shared B's validation: the backoff between two re-poll rounds (ns). Every consumer SM re-loads all its stale words
 // each round (~45 KB at T = 16, 148 SMs) while the weight streams go through L2: at 64 ns the rounds flooded it
-constexpr uint32_t SHARED_B_REPOLL_NS = 1024;
+// (512 with SHARED_B_LOADS 8: a batch's stale words are fewer, so a round's traffic is smaller; T = 16 tree -61 us)
+constexpr uint32_t SHARED_B_REPOLL_NS = 512;
 constexpr int BARB = 4;  // pro_ba_pub: the rows of bf16(x_n) whose loads are issued together
 // shared B: the RMSNorm consumers take B from their producer's finishers (PRO_ACT on GT_GNORM's validated format)
 // the prologue thread issuing the RMSNorm rows' residual copies (one per row): warp 11, SMSP 3 (pt 0 shares SMSP 0
