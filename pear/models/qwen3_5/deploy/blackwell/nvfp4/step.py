@@ -698,7 +698,7 @@ class DecodeStep:
             qkv = layer.core.qkv
             proj_ctr, proj_desc = schedule.add_gemv(
                 w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, lighten=pro.get("src"),
-                **gemv_args,
+                is_attn_qkv=True, **gemv_args,
             )
             return proj_ctr, [proj_desc]
 

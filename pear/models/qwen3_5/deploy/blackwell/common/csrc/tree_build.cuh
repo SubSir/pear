@@ -153,6 +153,7 @@ struct TreeBuildMtSmem {
   uint8_t nidx[TB_MAX_NODES];
   uint16_t mask[TB_MAX_NODES];
   uint8_t first[TB_MAX_NODES];
+  uint8_t depth_of[TB_MAX_NODES]; // build node k -> depth (kept separate from first[] to avoid warp WAR reuse)
   uint8_t row_of[TB_MAX_NODES];   // build node k -> precomputed row index (s * TB_K + rs)
 };
 
@@ -204,16 +205,16 @@ __device__ inline void tree_build_mt(const float* scores, const float* noise, co
     const float xu = scores[row_id * TB_K + c];
     const float mu = tb_max16_hw(xu);
     const float eu = expf(xu - mu);
-    const float pu = eu * __frcp_rn(tb_sum16_hw(eu));
+    const float pu = eu / tb_sum16_hw(eu);
     const int pos_u = tb_rank16_hw(xu, c);
     const float ys = temp != 0.0f ? __fadd_rn((temp == 1.0f ? xu : tb_div_full(xu, temp)), noise[s * TB_K + c]) : xu;
     const int pos_s = temp != 0.0f ? tb_rank16_hw(ys, c) : pos_u;
     float qs = pu;
     if (!same_q) {
-      const float xq = xu * __frcp_rn(qt);
+      const float xq = xu / qt;
       const float ms = tb_max16_hw(xq);
       const float es = expf(xq - ms);
-      qs = es * __frcp_rn(tb_sum16_hw(es));
+      qs = es / tb_sum16_hw(es);
     }
     if (!is_dry_run && valid) {
       sm.sp[row_id][pos_u] = pu;
@@ -271,13 +272,13 @@ __device__ inline void tree_build_mt(const float* scores, const float* noise, co
       const int64_t tok = depth == 0 ? anchor : cand[(depth - 1) * TB_K + cs];
       nodes[bfs] = TreeNode{(int32_t)tok, (int8_t)pb, (uint8_t)depth, (uint8_t)rank, (uint8_t)nch, sm.first[bfs], 0,
                             sm.mask[bfs]};
+      sm.depth_of[lane] = (uint8_t)depth;
     }
-    if (lane < n_nodes && !is_dry_run) sm.first[lane] = (uint8_t)depth;
     if (lane == 0 && !is_dry_run) tb->n = n_nodes;
   }
   if (!is_dry_run) asm volatile("bar.sync %0, %1;" ::"r"(bar), "r"(nwt) : "memory");
   if (!is_dry_run && hw < n_nodes) {
-    const int dk = sm.first[hw];
+    const int dk = sm.depth_of[hw];
     const int rk = sm.row_of[hw];
     const bool has = dk < ns;
     ChildRow& row = tb->child[sm.nidx[hw]];

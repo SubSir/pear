@@ -147,9 +147,11 @@ class DraftProposal:
         act_s = buffer(QB, INTER)
         self.act = [act_s] * num_layers
         # the kernel projections' normed rows (bf16(RMSNorm(x)), the convs' inputs): the two-phase GEMVs' first phases
-        xn_s = buffer(QB, HID)
-        self.xn_a = [xn_s] * num_layers
-        self.xn_m = [xn_s] * num_layers
+        # kept distinct between attn and mlp (only 160 KB each) while pooled across sequential layers
+        xn_a_s = buffer(QB, HID)
+        xn_m_s = buffer(QB, HID)
+        self.xn_a = [xn_a_s] * num_layers
+        self.xn_m = [xn_m_s] * num_layers
         self.hsel = buffer(NSTEP, RANK)
         lm_k = 2 * self.weights.lm_weight.shape[1]
         self.fp4_image = buffer(DraftSchedule.fp4_image_bytes(lm_k), dtype=torch.uint8)  # the LM head's NVFP4 B operand

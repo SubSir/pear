@@ -463,6 +463,7 @@ class Schedule:
         has_ll_parts: bool = False,  # ACC_F32: each part's sums as tagged words {fp32, token} a GDN core polls
         act_stride: int = 0,  # PRO_ACT: the operand validated, 2 copies act_stride bytes apart (GT_GNORM), dep NO_CTR
         fin: bool = False,  # ACC_CNT (shared B): each M tile finished by its first part from the others' tagged words
+        is_attn_qkv: bool = False,  # full-attention qkv projection: pools fp32 split-K accumulator across layers
     ) -> tuple[int, int]:
         """A GEMV op over all rows of w (uint8 [rows, K bytes]) whose activations and outputs have NT token rows each;
         returns its completion counter and desc index."""
@@ -497,12 +498,9 @@ class Schedule:
                 )
             fmt, nbytes = AccFmt.F32, 0
             # the down op's operand in its B layout by absolute K chunk: codes [n_out / 256][CHUNK_B], scales after
-            if True:
-                if not hasattr(self, "_shared_silu_act") or self._shared_silu_act.numel() < n_out // 256 * (CHUNK_B + SFB_CHUNK):
-                    self._shared_silu_act = torch.zeros(n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device)
-                act = self._shared_silu_act
-            else:
-                act = torch.zeros(n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device)
+            if not hasattr(self, "_shared_silu_act") or self._shared_silu_act.numel() < n_out // 256 * (CHUNK_B + SFB_CHUNK):
+                self._shared_silu_act = torch.zeros(n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device)
+            act = self._shared_silu_act
             if not hasattr(self, "_shared_silu_sums") or self._shared_silu_sums.numel() < mtiles * NT * TILE_ROWS:
                 self._shared_silu_sums = torch.zeros(mtiles * NT * TILE_ROWS, dtype=torch.float32, device=self.device)
             sums = self._shared_silu_sums
@@ -536,7 +534,7 @@ class Schedule:
                 # ponytail: a PRO_COPY_B op (in_proj_z) empty on an SM behind its active twin gets no AUX_TWIN and
                 # hangs the launch; 152 SMs never split it so, B300's 148 do (its last 7 SMs): the even split instead
                 if pro == Pro.COPY_B and stages >= n_inst and any(r0 == r1 for r0, r1 in ranges):
-                    ranges = self.split_balanced(stages, load) if (os.environ.get("PEAR_INZ_BAL") == "1" and load is not None) else self.split(stages, n_inst)
+                    ranges = self.split(stages, n_inst)
                 parts = max(self.parts_per_tile(ranges, spm, mtiles))
                 assert parts > 2
             if fin_load is not None and balance is None:  # the shortest ranges to the most loaded SMs
@@ -601,7 +599,11 @@ class Schedule:
             if not hasattr(self, "_shared_inz_acc") or self._shared_inz_acc.shape[1] < nbytes:
                 self._shared_inz_acc = torch.zeros(2, nbytes, dtype=torch.uint8, device=self.device)
             acc = self._shared_inz_acc
-        elif not is_paired and logits is None and not has_ll_parts and fmt == AccFmt.F32 and nbytes > 0 and kind == Kind.FP8 and rows == 14336:
+        elif is_attn_qkv:
+            assert (
+                not is_paired and logits is None and not has_ll_parts and fmt == AccFmt.F32
+                and nbytes > 0 and kind == Kind.FP8 and rows == ATT_QKV_ROWS
+            ), "is_attn_qkv: FP8 full-attention QKV projection with FP32 split-K accumulator"
             self._attnqkv_idx += 1
             par_a = (self._attnqkv_idx - 1) & 1
             qstash_val = 2 | (par_a << 2)
