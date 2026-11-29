@@ -491,7 +491,9 @@ class Schedule:
             fmt, nbytes = AccFmt.F32, 0
             # the down op's operand in its B layout by absolute K chunk: codes [n_out / 256][CHUNK_B], scales after
             act = torch.zeros(n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device)
-            sums = torch.zeros(mtiles * NT * TILE_ROWS, dtype=torch.float32, device=self.device)
+            if not hasattr(self, "_shared_silu_sums") or self._shared_silu_sums.numel() < mtiles * NT * TILE_ROWS:
+                self._shared_silu_sums = torch.zeros(mtiles * NT * TILE_ROWS, dtype=torch.float32, device=self.device)
+            sums = self._shared_silu_sums
             tile_flags = torch.zeros(mtiles, dtype=torch.int32, device=self.device)
             self.keep += [act, sums, tile_flags]
             p = [act.data_ptr(), sums.data_ptr(), tile_flags.data_ptr(), 0]
@@ -736,10 +738,12 @@ class Schedule:
             self.device
         )
         # the splits' partials: o, bf16 blocks [query head][quarter][split][tokens][64]; m, l [query head][split][T][2]
-        po = torch.zeros(
-            ATT_Q_HEADS * self.ATT_HEAD_QUARTERS * n_splits * ATT_PO_BLOCK, dtype=torch.bfloat16, device=self.device
-        )
-        ml = torch.zeros(ATT_Q_HEADS * n_splits * ATT_NT * 2, dtype=torch.float32, device=self.device)
+        if not hasattr(self, "_shared_po"):
+            self._shared_po = torch.zeros(
+                ATT_Q_HEADS * self.ATT_HEAD_QUARTERS * n_splits * ATT_PO_BLOCK, dtype=torch.bfloat16, device=self.device
+            )
+            self._shared_ml = torch.zeros(ATT_Q_HEADS * n_splits * ATT_NT * 2, dtype=torch.float32, device=self.device)
+        po, ml = self._shared_po, self._shared_ml
         act = torch.zeros(ATT_OUT // STAGE_BYTES * CHUNK_B, dtype=torch.uint8, device=self.device)  # o_proj's B layout
         self.keep += [tmap, po, ml, act, kv_cache, q_norm_w, k_norm_w, cos_sin]
 
