@@ -210,9 +210,9 @@ class Schedule:
     # core acquires in_qkv's counter before its own release
     NOGATE = {"down"}
     # the GEMV ops whose stages are loaded in the permuted order (AUX_PERM): their B is ready long after their ring and
-    # park slots are full, and at B-ready their first stages are issued first, their slots free at once; not o_proj or
-    # out_proj, whose B is ready early (the parked block would delay the first MMAs)
-    PERM = {"gate_up", "down", "lm_head", "qkv", "in_qkv"}
+    # park slots are full, and at B-ready their first stages are issued first, their slots free at once (at B_NT = 16,
+    # out_proj and o_proj also wait on GDN_CORE / ATTN+COMBINE long after their ring & park slots are full)
+    PERM = {"gate_up", "down", "lm_head", "qkv", "in_qkv", "out_proj", "o_proj"}
     # TMEM park slots while an instruction waits for its B operand: FP8 input and output projections, NVFP4 ops (with
     # their weight scales)
     PARK_IN, PARK_OUT, PARK_NV = 15, 15, 9

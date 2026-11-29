@@ -166,9 +166,13 @@ constexpr int SMEM_BYTES = NSTAGE * STAGE_BYTES + B_REGION + STG_BYTES;
 // slot 0: [0, 53248) (26 FP8 chunks or 20 compact NVFP4 chunks = 51456 B)
 // slot 1: [53248, 108544) (55296 B: 27 FP8 chunks or 20 compact NVFP4 chunks)
 constexpr int RES_SLOT1_OFF = 53248;
+constexpr int RES_SLOT1_NV_OFF = 56320;
 constexpr uint32_t RES_SLOT0_F8 = RES_SLOT1_OFF / CHUNK_B;  // 26 FP8 chunks
+constexpr uint32_t RES_SLOT0_F8_NV = RES_SLOT1_NV_OFF / CHUNK_B;  // 27 FP8 chunks (in_qkv fits below NVFP4 slot 1)
 constexpr uint32_t RES_NV_SC_OFF = SFB_CHUNKS * CHUNK_B;    // 20 * 2048 = 40960 B
-static_assert(RES_SLOT1_OFF % 1024 == 0 && RES_NV_SC_OFF + SFB_CHUNKS * SFB_CHUNK + (512 - SFB_HALF) <= RES_SLOT1_OFF &&
+static_assert(RES_SLOT1_OFF % 1024 == 0 && RES_SLOT1_NV_OFF % 1024 == 0 &&
+                  RES_NV_SC_OFF + SFB_CHUNKS * SFB_CHUNK + (512 - SFB_HALF) <= RES_SLOT1_OFF &&
+                  RES_SLOT1_NV_OFF + RES_NV_SC_OFF + SFB_CHUNKS * SFB_CHUNK + (512 - SFB_HALF) <= B_REGION &&
                   RES_SLOT1_OFF + 27 * CHUNK_B <= B_REGION,
               "pure resident-B slots");
 constexpr int NB = 0;
@@ -552,9 +556,15 @@ __device__ __noinline__ void b_sentinel_check(const uint8_t* slot, int kind, uin
 // bn % NB, phase (bn / NB) & 1: one register) past it.
 // np, t_park, pk0: its parked stages; bbar: B-ready's barrier (phase bph); T, bval (MK_DEBUG_BSENT): rows, validated
 #ifdef MK_PURE_RES
-__device__ __forceinline__ uint8_t* res_slot(const Smem& sm, uint32_t slot, bool is_twin = false, bool is_bf16 = false) {
+__device__ __forceinline__ uint8_t* res_slot(const Smem& sm, uint32_t slot, bool is_twin = false, bool is_bf16 = false,
+                                             bool is_nv = false) {
   if (is_bf16) return sm.xb + B_REGION - CHUNK_B;  // layer-0 in_proj_ba (<= 1 chunk): never overlaps 35-chunk in_qkvz
+#ifdef MK_SPLIT_TWIN
+  return sm.xb + (slot ? (is_nv ? RES_SLOT1_NV_OFF : (is_twin ? 55296 : RES_SLOT1_OFF)) : 0);
+#else
+  (void)is_nv;
   return sm.xb + (slot ? (is_twin ? 55296 : RES_SLOT1_OFF) : 0);
+#endif
 }
 template <int KIND>
 __device__ __forceinline__ void mma_gemv2(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& cc, RingPos& seg,
@@ -1564,6 +1574,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
       }
     }
   }
+#ifndef MK_ICACHE_STRIP
   if (XN && !e.baw) {  // bf16(v): in_proj_ba's input
     uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)par * NT * K + c;
 #pragma unroll
@@ -1574,6 +1585,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
       }
     }
   }
+#endif
   // the staged B words to the consumer's B
   __syncwarp();
   if (is_fp8) {
@@ -1706,6 +1718,9 @@ __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d,
         }
 #pragma unroll
         for (int t = 0; t < NT; t++) ob[t] = __bfloat16_as_ushort(__float2bfloat16(y[t]));
+#ifdef MK_ICACHE_STRIP
+        if (stores_outputs) __trap();
+#else
         if (stores_outputs) {
           __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(cnt_out(d, epoch));
           uint32_t* const tag_words = reinterpret_cast<uint32_t*>(d.p[3]);
@@ -1717,6 +1732,7 @@ __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d,
             }
           }
         }
+#endif
       }
     }
     if (is_finisher) {  // (the last segment of its instruction)
@@ -3198,6 +3214,10 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
                 T & BA_T_ROWS_MASK, epoch, is_dry, factors_slot, ftag, fac);
     return;
   }
+#ifdef MK_ICACHE_STRIP
+  __trap();
+}
+#else
   T &= BA_T_ROWS_MASK;
   const bool uses_factors = !is_dry && ftag != 0u;
   constexpr uint32_t K = K_NORM, NQ = K / 4;
@@ -3274,6 +3294,7 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
   // GT_BA_SMEM: warp 1) with no barrier of its own before; its writers (pt < 2 T) may wait for the epilogue's factors
   if (!is_dry) named_sync(BAR_PRO, NPRO);
 }
+#endif
 
 // OP_PUB: RMSNorm(the bf16 rows at d.in0) encoded as PRO_NORM_IN's B (d.kind: FP8 or BF16) for the instruction's chunks
 // [r0, r1) into the staging buffer by pro_norm_rows, then stored to d.x_out by absolute chunk (all B_NT rows: those
@@ -3305,6 +3326,31 @@ __device__ __forceinline__ void op_pub(
 }
 
 
+#ifdef MK_ICACHE_STRIP
+__device__ __noinline__ void op_zero_cold(const Instr& in, const OpDesc& d, int pt) {
+  const int32_t* rec = reinterpret_cast<const int32_t*>(d.rec);
+  const uint32_t nz = (uint32_t)rec_i32(rec, SR_NZERO), nseg = d.n_out;
+  const uint64_t* seg_addr = reinterpret_cast<const uint64_t*>(d.w);
+  const int64_t* seg_stride = reinterpret_cast<const int64_t*>(d.in0);
+  const int64_t* seg_page = reinterpret_cast<const int64_t*>(d.res_in);
+  for (uint32_t j = in.tile; j < nz * nseg; j += d.n_inst) {
+    const uint32_t b = (uint32_t)rec_i32(rec, SR_ZERO_IDS + j / nseg), sg = j % nseg;
+    uint4* p = reinterpret_cast<uint4*>(seg_addr[sg] + (uint64_t)b * seg_stride[sg] * 4);
+    const uint32_t n16 = (uint32_t)(seg_page[sg] / 4);
+    for (uint32_t i = pt; i < n16; i += NPRO) p[i] = make_uint4(0, 0, 0, 0);
+  }
+}
+__device__ __noinline__ void op_embed_cold(const OpDesc& d, uint32_t T, int pt) {
+#pragma unroll 1
+  for (uint32_t t = 0; t < T; t++) {
+    const int32_t tok = rec_token(reinterpret_cast<const int32_t*>(d.rec), t);
+    const uint4* row = reinterpret_cast<const uint4*>(d.w + (size_t)tok * d.K * 2);
+    uint4* out = reinterpret_cast<uint4*>(d.in0 + (size_t)t * d.K * 2);
+    for (uint32_t i = pt; i < d.K / 8; i += NPRO) out[i] = __ldg(row + i);
+  }
+}
+#endif
+
 // zero this instruction's slice of the op's next-parity accumulator copy
 template <int NTH = NPRO>  // (pt: 0 .. NTH - 1)
 __device__ __forceinline__ void zero_next_acc(const Instr& in, const OpDesc& d, int pt, uint32_t epoch) {
@@ -3314,6 +3360,9 @@ __device__ __forceinline__ void zero_next_acc(const Instr& in, const OpDesc& d, 
   // division by a runtime divisor is a slow-path routine, on the path of the GEMVs that start right after a non-GEMV
   // instruction: o_proj, out_proj)
   const uint32_t i0 = n16 * in.tile / d.n_inst, i1 = n16 * (in.tile + 1) / d.n_inst;
+#ifdef MK_ICACHE_STRIP
+#pragma unroll 1
+#endif
   for (uint32_t i = i0 + pt; i < i1; i += NTH) p[i] = make_uint4(0, 0, 0, 0);
 #ifdef MK_ZERO_SKIP
   if (d.val && !d.shared_b_cons) {  // shared-B producers have outs=0: cnt_out is never written or read!
@@ -3323,6 +3372,9 @@ __device__ __forceinline__ void zero_next_acc(const Instr& in, const OpDesc& d, 
     const uint32_t m16 = NT * d.mtiles * 128 * 2 / 16;  // [NT][mtiles * 128] bf16
     uint4* o = reinterpret_cast<uint4*>(cnt_out(d, epoch + 1));
     const uint32_t j0 = m16 * in.tile / d.n_inst, j1 = m16 * (in.tile + 1) / d.n_inst;
+#ifdef MK_ICACHE_STRIP
+#pragma unroll 1
+#endif
     for (uint32_t j = j0 + pt; j < j1; j += NTH) o[j] = make_uint4(~0u, ~0u, ~0u, ~0u);
   }
 }
@@ -3764,7 +3816,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       constexpr bool bval = false;
 #endif
 #ifdef MK_PURE_RES
-      const uint8_t* hbuf = res_slot(sm, xg.slot, (in.aux & AUX_TWIN) != 0, d.kind == KIND_BF16);
+      const uint8_t* hbuf = res_slot(sm, xg.slot, (in.aux & AUX_TWIN) != 0, d.kind == KIND_BF16, d.kind == KIND_NVFP4);
       if (d.kind == KIND_NVFP4)
         mma_gemv2<KIND_NVFP4>(in, d, sm, cc, seg, bn, np, t_park, pk0, bbar, xg.phase, T, bval, 0u, hbuf);
       else if (d.kind == KIND_FP8)
@@ -3821,7 +3873,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       const ChunkRange cr = chunk_range(in, d);
       const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0);
       const bool nv = d.kind == KIND_NVFP4;
-      uint8_t* dst = res_slot(sm, xslot, (in.aux & AUX_TWIN) != 0, d.kind == KIND_BF16);
+      uint8_t* dst = res_slot(sm, xslot, (in.aux & AUX_TWIN) != 0, d.kind == KIND_BF16, nv);
       {
         const uint32_t c1 = min(cr.nck, cr.n1), c2 = cr.nck - c1;
         uint64_t* bar = &sm.xfull[xslot];
@@ -4078,6 +4130,19 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         release(in);
         continue;
       }
+#ifdef MK_ICACHE_STRIP
+      if (in.op == OP_ZERO) {
+        op_zero_cold(in, a.descs[in.desc], pt);
+        release(in);
+        continue;
+      }
+      if (in.op == OP_EMBED) {
+        MK_ROWS;
+        op_embed_cold(a.descs[in.desc], T, pt);
+        release(in);
+        continue;
+      }
+#else
       if (in.op == OP_ZERO) {  // newly allocated KV blocks (vLLM's KVBlockZeroer): this SM's share of (block, segment)
         const OpDesc d = a.descs[in.desc];
         const int32_t* rec = reinterpret_cast<const int32_t*>(d.rec);
@@ -4107,6 +4172,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
         release(in);
         continue;
       }
+#endif
       if (in.op == OP_GDNT_PRE) {  // gdn_t.cuh: the split mode's replay (no outputs, no counter)
         gdn_t_replay_any(in.tile, reinterpret_cast<const GdnTDesc&>(a.descs[in.desc]), sm.stg, sm.stg_full, stg_phase, pt,
                          BAR_PRO);
@@ -4234,11 +4300,21 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       if (PRO_XG_N >= 2) mbar_wait(&sm.xempty[PRO_XG_SLOT], PRO_XG_PHASE ^ 1);
       if (!(in.aux & AUX_ZNEXT)) zero_next_acc(in, d, pt, epoch);  // (AUX_ZNEXT: zeroed by the core's idle warps)
       const bool has_stages = in.r0 < in.r1;
+      const bool has_twin = has_stages && d.twin;
+#if defined(MK_PURE_RES) && defined(MK_SPLIT_TWIN)
+      if (has_twin) {
+        const Instr nx = a.instrs[ii + 1];
+        if (nx.aux & AUX_TWIN) zero_next_acc(nx, a.descs[nx.desc], pt, epoch);
+      }
+#endif
       // in_proj_ba's b and a rows of this SM's GDN item's head, into the staging buffer (shared B: in_proj_qkv as a
       // PRO_ACT consumer computes b / a from the published bf16(x_n), pro_ba_pub)
       // (shared B: bf16(x_n), or 0)
       const uint64_t shared_xn = has_stages && d.pro == PRO_ACT && d.xn ? shared_xn_of(a.descs[d.src]) : 0;
       const uint2* bw = nullptr;  // in_proj_ba's b row of this SM's GDN head (a's: GDN_HV rows on)
+#ifdef MK_ICACHE_STRIP
+      if (shared_xn) bw = reinterpret_cast<const uint2*>(sm.stg + BA_OFF);
+#else
       if (shared_xn) {
         const GdnDesc& g = reinterpret_cast<const GdnDesc&>(a.descs[d.xn - 1]);
         const uint32_t hv = min(in.tile, (uint32_t)GDN_ITEMS - 1) / 3;
@@ -4252,14 +4328,13 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
           bulk_g2s(sm.stg + BA_OFF + K_NORM * 2, rw + (size_t)(GDN_HV + hv) * K_NORM * 2, K_NORM * 2, sm.stg2_full);
         }
       }
+#endif
       const bool is_val = has_stages && d.act_stride != 0;  // a validated published operand
 #ifdef MK_PURE_RES
-      const BHead head{res_slot(sm, PRO_XG_SLOT, false), head_stages(in, d)};
+      const BHead head{res_slot(sm, PRO_XG_SLOT, false, d.kind == KIND_BF16, d.kind == KIND_NVFP4), head_stages(in, d)};
 #else
       const BHead head{sm.xb + BH_OFF + PRO_XG_SLOT * HEAD_PAR_BYTES, head_stages(in, d)};
 #endif
-      // the twin (OpDesc::twin): the next GEMV instruction's chunks of the same operand (in_proj_z's) validated too
-      const bool has_twin = has_stages && d.twin;
       // warm-up (Instr::aux bit 1: the prologue warps a whole op ahead): the validation twice from the same code, first
       // dry on stale inputs before the dependency wait (one token row, nothing polled), bringing its code into the
       // instruction cache (the weight stream evicts it between uses, even from L2), then the real run
@@ -4267,22 +4342,30 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       for (int rep = (has_stages && (in.aux & AUX_WARM)) ? 0 : 1; rep < 2; rep++) {
         const bool is_dry = rep == 0;
         if (!is_dry) {
+#if defined(MK_PURE_RES) && defined(MK_SPLIT_TWIN)
+          if (!has_twin && has_stages && PRO_XG_SLOT == 0 && PRO_XG_N >= 1 && chunk_range(in, d).nck > RES_SLOT0_F8_NV)
+            mbar_wait(&sm.xempty[1], ((PRO_XG_N - 1) >> 1) & 1);
+#else
           if (has_twin && PRO_XG_N >= 1) mbar_wait(&sm.xempty[PRO_XG_SLOT ^ 1], ((PRO_XG_N - 1) >> 1) & 1);
 #ifdef MK_PURE_RES
           else if (has_stages && PRO_XG_SLOT == 0 && PRO_XG_N >= 1 && chunk_range(in, d).nck > RES_SLOT0_F8)
             mbar_wait(&sm.xempty[1], ((PRO_XG_N - 1) >> 1) & 1);
 #endif
+#endif
           if (in.dep != NO_CTR) {
             if (pt == 0 && !(d.pro == PRO_ACT && d.nw)) wait_counter(a.counters + in.dep, dep_target(in));
             named_sync(BAR_PRO, NPRO);  // (shared B: no wait, its B validated)
           }
+#ifndef MK_ICACHE_STRIP
           if (shared_xn) {  // (landed long before)
             mbar_wait(sm.stg2_full, stg2_phase);
             stg2_phase ^= 1;
           }
+#endif
           if (pt == 0) stg_count = ii - i0 + 1;  // (the pacing: nothing staged by the prologue)
           if (is_val) {
             stage_pub(in, d, pt, epoch, T, false, head);  // (b / a after this instruction's B-ready: pro_ba_pub below)
+#if !(defined(MK_PURE_RES) && defined(MK_SPLIT_TWIN))
             if (has_twin) {
 #if defined(MK_PURE_RES)
               const Instr nx = a.instrs[ii + 1];
@@ -4300,6 +4383,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
               stage_pub(a.instrs[ii + 1], d, pt, epoch, T);
 #endif
             }
+#endif
           }
         } else if (is_val) {  // the dry run: the validation's code (one copy) into the icache
 #ifdef MK_T16_ONLY
@@ -4335,6 +4419,42 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
           }
         }
       }
+#if defined(MK_PURE_RES) && defined(MK_SPLIT_TWIN)
+      if (has_twin) {  // Load in_z's B and signal xfull[slot^1] BEFORE pro_ba_pub, overlapped with in_qkv MMA!
+        if (PRO_XG_N >= 1) mbar_wait(&sm.xempty[PRO_XG_SLOT ^ 1], ((PRO_XG_N - 1) >> 1) & 1);
+        const Instr nx = a.instrs[ii + 1];
+        const bool nx_twin = (nx.aux & AUX_TWIN) != 0;
+        if (is_val) {
+          const BHead head_twin{res_slot(sm, PRO_XG_SLOT ^ 1, nx_twin, false, false),
+                                nx_twin ? head_stages(nx, a.descs[nx.desc]) : 0u};
+          stage_pub(nx, d, pt, epoch, T, false, head_twin);
+        }
+        if (nx_twin) {
+          fence_async_smem();
+          named_sync(BAR_PRO, NPRO);
+          if (pt == 0) {
+            if (nx.r0 < nx.r1 && a.descs[nx.desc].act_stride == 0) {
+              mbar_arrive(&sm.xacq[PRO_AXG_SLOT]);
+              PRO_AXG_NEXT();
+            } else {
+              mbar_arrive(&sm.xfull[PRO_XG_SLOT ^ 1]);
+            }
+            stg_count = ii + 1 - i0 + 1;
+            if (nx.done != NO_CTR) {
+              if (nx.done & DONE_RELAXED) red_relaxed_add(a.counters + (nx.done & ~DONE_RELAXED), 1);
+              else {
+                pro_n++;
+                asm volatile("st.release.cta.shared.u32 [%0], %1;" ::"r"(smem_u32(&pro_cnt)), "r"(pro_n) : "memory");
+              }
+            }
+          }
+        }
+      }
+      if (shared_xn) {
+        const uint32_t ftag = d.shared_b_ext && shared_b_erstd(d.shared_b_ext) ? shared_b_tag(ii, epoch) : 0u;
+        pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, T), epoch, false, shared_b_factors_slot(sm, ii), ftag, smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES);
+      }
+#else
       // (shared B: for the GDN core only, after B-ready)
       if (shared_xn) {
         // (ftag: epilogue warp 0's factors)
@@ -4367,6 +4487,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
           }
         }
       }
+#endif
       PRO_XG_NEXT();
       PRO_CC_ADV(in.r1 - in.r0);  // the ring position, for the attention ops' stages
       }

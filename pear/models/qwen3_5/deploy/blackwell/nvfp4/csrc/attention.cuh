@@ -162,6 +162,13 @@ __device__ __forceinline__ uint32_t attn_anc(const TreeNode* tr, int t) { return
 __device__ __forceinline__ void attn_range(const AttnDesc& g, const int32_t* rec, uint32_t s, uint32_t& pg0, uint32_t& pg1) {
   const uint32_t L = (uint32_t)attn_step(rec).L;
   const uint32_t np = (L + ATT_PAGE - 1) / ATT_PAGE;  // (32-bit: np * n_splits < 2^32; no 64-bit division routine)
+#ifdef MK_ATTN_CONTIG_EXACT
+  if (np < g.n_splits) {
+    pg0 = min(s, np);
+    pg1 = min(s + 1, np);
+    return;
+  }
+#endif
   pg0 = np * s / g.n_splits;
   pg1 = np * (s + 1) / g.n_splits;
 }
@@ -576,6 +583,54 @@ __device__ void attn_split(
       if (in.dep != INSTR_NO_CTR && pt == 0) wait_counter(counters + in.dep, dep_target);
       named_sync(ATT_BAR_PRO, NPRO_T);
       if (n > 0) {
+#ifdef MK_ATTN_KVW_EARLY
+        // Issue k, v loads FIRST so they overlap the 96 query cp.async issues; write k, v + fence + att_kvw = seq
+        // BEFORE waiting on query cp.async and running 96-row qk_norm_rope, hiding the last page's KV TMA load!
+        float4 xa[KV_PAIRS][2];
+        const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int m = 0; m < KV_PAIRS; m++) {
+          const int pr = wp + m * NW, t = pr >> 1, is_v = pr & 1;
+          const float4* src = reinterpret_cast<const float4*>(qkv_acc + (size_t)(in_pages[m] ? t : 0) * ATT_QKV +
+                                                              (is_v ? ATT_VOFF : ATT_KOFF) + h * ATT_D);
+          xa[m][0] = in_pages[m] ? __ldcg(src + lane * 2) : z4;
+          xa[m][1] = in_pages[m] ? __ldcg(src + lane * 2 + 1) : z4;
+        }
+#pragma unroll 1
+        for (int rq = wp; rq < R; rq += NW) {
+          uint8_t* slot = qsl + ((rq & 3) * qst + (rq >> 2)) * ATT_QSLOT + lane * 32;
+          const float* src = qkv_acc + (size_t)(rq / ATT_G) * ATT_QKV + (h * ATT_G + rq % ATT_G) * 2 * ATT_D + lane * 8;
+          cp_async_16(slot, src);
+          cp_async_16(slot + 16, src + 4);
+        }
+#pragma unroll
+        for (int m = 0; m < KV_PAIRS; m++) {
+          if (!in_pages[m]) continue;
+          const int pr = wp + m * NW, t = pr >> 1;
+          const bool is_v = pr & 1;
+          const float av[8] = {xa[m][0].x, xa[m][0].y, xa[m][0].z, xa[m][0].w, xa[m][1].x, xa[m][1].y, xa[m][1].z, xa[m][1].w};
+          float x[8];
+#pragma unroll
+          for (int i = 0; i < 8; i++) x[i] = bf16_round(qkv_alpha * av[i]);
+          uint32_t o[4];
+          if (is_v) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) o[i] = pack_bf16x2(x[2 * i], x[2 * i + 1]);
+          } else {
+            qk_norm_rope(x, rt + t * 64, nw, 1, eps, lane, o);
+          }
+          if (in.aux) {
+            if (lane == 0) wait_counter(counters + in.aux - 1, zero_target);
+            __syncwarp();
+          }
+          reinterpret_cast<uint4*>(kvc + (size_t)kvrow[m] * KV_ROW_ELEMS + (is_v ? ATT_D : 0))[lane] =
+              make_uint4(o[0], o[1], o[2], o[3]);
+        }
+        asm volatile("fence.proxy.async.global;" ::: "memory");  // the cache rows, for the producer's TMA loads
+        named_sync(ATT_BAR_PRO, NPRO_T);
+        if (pt == 0) att_kvw = seq;  // wake W_PROD immediately to TMA-load the last page during Q norm+RoPE!
+        cp_async_wait_all();
+#else
         // the query rows' fp32 sums (1 KB each) into their slots, by the warps that norm them (warp w: rows w, w + 8,
         // ..), through the LSU (cp.async: not queued behind the KV stages' bulk loads in the SM's TMA unit); lane l
         // copies the 32 bytes of each row it reads (one round trip)
@@ -622,6 +677,7 @@ __device__ void attn_split(
         }
         asm volatile("fence.proxy.async.global;" ::: "memory");  // the cache rows, for the producer's TMA loads
         cp_async_wait_all();  // (this lane's own bytes)
+#endif
       }
     }
     if (n > 0) {
@@ -689,6 +745,19 @@ __device__ void attn_split(
       const uint32_t ts = tl + ATT_T_S + 64 * b + 32 * hk;
       // pass 1: the half's max (S in base 2, the mask), the pair's max from the partner's half
       float mx = -INFINITY;
+#ifdef MK_ATTN_SINGLE_S
+      uint32_t sv[32];
+      {
+        tc_ld_x32(ts, sv);
+        tc_wait_ld();
+        float mx4[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        if (!all_visible) attn_mask(sv, st.P - tok0, anc);
+        // the raw scores' max, scaled once (sc > 0: the same value as the scaled scores' max)
+#pragma unroll
+        for (int c = 0; c < 32; c++) mx4[c & 3] = fmaxf(mx4[c & 3], __uint_as_float(sv[c]));
+        if (has_row) mx = __fmul_rn(fmaxf(fmaxf(mx4[0], mx4[1]), fmaxf(mx4[2], mx4[3])), sc);
+      }
+#else
       {
         uint32_t sv[32];
         tc_ld_x32(ts, sv);
@@ -700,6 +769,7 @@ __device__ void attn_split(
         for (int c = 0; c < 32; c++) mx4[c & 3] = fmaxf(mx4[c & 3], __uint_as_float(sv[c]));
         if (has_row) mx = __fmul_rn(fmaxf(fmaxf(mx4[0], mx4[1]), fmaxf(mx4[2], mx4[3])), sc);
       }
+#endif
       xm[((b * 4 + q) * 2 + hk) * 32 + lane] = mx;
       named_sync(BAR_PAIR + q, PAIR_THREADS);
       mx = fmaxf(mx, xm[((b * 4 + q) * 2 + (hk ^ 1)) * 32 + lane]);  // (the same in both warps of the pair)
@@ -732,10 +802,14 @@ __device__ void attn_split(
       {
         const bool has_max = m_run != -INFINITY;
         float sum4[4] = {0.f, 0.f, 0.f, 0.f};
+#ifdef MK_ATTN_SINGLE_S
+        uint32_t pk[16];
+#else
         uint32_t sv[32], pk[16];
         tc_ld_x32(ts, sv);
         tc_wait_ld();
         if (!all_visible) attn_mask(sv, st.P - tok0, anc);
+#endif
         // (a row with no finite max yet: 2^(x - inf) = 0; a masked key: 2^(-inf) = 0)
         const float mz = has_max ? m_run : INFINITY;
 #pragma unroll
@@ -845,13 +919,19 @@ __device__ void attn_combine(
   const uint32_t qh = in.r0 >> 2, qd = in.r0 & 3;
   const int wp = pt >> 5, lane = pt & 31;
   const uint32_t dim = qd * 64 + 2 * lane, ns = g.n_splits;
+#ifdef MK_ATTN_CONTIG_EXACT
+  const uint32_t np_comb = ((uint32_t)attn_step(reinterpret_cast<const int32_t*>(g.rec)).L + ATT_PAGE - 1) / ATT_PAGE;
+  const uint32_t eff_ns = min(ns, np_comb);
+#else
+  const uint32_t eff_ns = ns;
+#endif
   // the desc's fields, before the dependency wait (attn_kb_row's comment)
   uint8_t* const po = attn_po(reinterpret_cast<uint8_t*>(g.po), ns, qh, qd, 0);
   float* const mlb = reinterpret_cast<float*>(g.ml);
   const float inv_s = div_full(1.0f, g.s_in);
   constexpr float E4M3_MAX = 448.f;  // the FP8 operand's largest magnitude
   uint8_t* const act = reinterpret_cast<uint8_t*>(g.act);
-  uint8_t* const pc = stg + ATT_STG_BYTES - ((ns + 3) & ~3u) * ATT_PO_BLOCK;  // the copied blocks (groups of 4 below)
+  uint8_t* const pc = stg + ATT_STG_BYTES - ((eff_ns + 3) & ~3u) * ATT_PO_BLOCK;  // the copied blocks (groups of 4 below)
   // is_dry_run (Instr::aux's AUX_DRY, schedule.py add_attn): a copy of the item before the split on this SM, while the
   // prologue warps wait for the qkv projection: no dependency, copy, global load or store, no weights stored (its smem
   // loads read whatever is there), so that the real item runs from the instruction cache (the weight stream evicts it)
@@ -875,13 +955,102 @@ __device__ void attn_combine(
     if (pt == 0) {
       wait_counter(counters + in.dep, dep_target);
       asm volatile("fence.proxy.async.global;" ::: "memory");  // the acquired blocks, for the bulk copy
-      mbar_expect_tx(&att_bar[AB_C], ns * ATT_PO_BLOCK);
-      bulk_g2s(pc, po, ns * ATT_PO_BLOCK, &att_bar[AB_C]);
+      mbar_expect_tx(&att_bar[AB_C], eff_ns * ATT_PO_BLOCK);
+      bulk_g2s(pc, po, eff_ns * ATT_PO_BLOCK, &att_bar[AB_C]);
     }
     named_sync(ATT_BAR_PRO, NPRO_T);
   }
   if (wp >= T && !is_dry_run) mbar_wait(&att_bar[AB_C], cn & 1);  // (no token: every thread waits on the barrier's phase)
   float Ls[TPW], O0[TPW], O1[TPW];
+#ifdef MK_ATTN_CONTIG_EXACT
+  // Overlapped k=0..TPW-1 attn_ml loads before AB_C + fast 4-wide unrolled loop over eff_ns,
+  // preserving BOTH original O0/P0 parity AND warp_sum(Ls) lane order for 100% bit-exactness!
+  const uint32_t orig_s0 = (np_comb < ns && (uint32_t)lane < np_comb) ? ((((uint32_t)lane + 1u) * ns - 1u) / np_comb) : (uint32_t)lane;
+  const uint32_t orig_s1 = (np_comb < ns && (uint32_t)(lane + 32) < np_comb) ? ((((uint32_t)(lane + 32) + 1u) * ns - 1u) / np_comb) : (uint32_t)(lane + 32);
+  uint64_t odd_mask = 0xAAAAAAAAAAAAAAAAull;
+  if (np_comb < ns) {
+    const bool o0 = (uint32_t)lane < np_comb && (orig_s0 & 1u);
+    const bool o1 = (uint32_t)(lane + 32) < np_comb && (orig_s1 & 1u);
+    odd_mask = (uint64_t)__ballot_sync(0xffffffffu, o0) | ((uint64_t)__ballot_sync(0xffffffffu, o1) << 32);
+  }
+  {
+    float ma_a[TPW], la_a[TPW], mb_a[TPW], lb_a[TPW];
+#pragma unroll
+    for (int k = 0; k < TPW; k++) {
+      const int t = wp + k * NWC;
+      ma_a[k] = -INFINITY, la_a[k] = 0.f, mb_a[k] = -INFINITY, lb_a[k] = 0.f;
+      if (t < T && !is_dry_run) {
+        if ((uint32_t)lane < eff_ns) {
+          const float2 v = __ldcg(reinterpret_cast<const float2*>(attn_ml(mlb, ns, qh, lane, t)));
+          ma_a[k] = v.x, la_a[k] = v.y;
+        }
+        if ((uint32_t)lane + 32 < eff_ns) {
+          const float2 v = __ldcg(reinterpret_cast<const float2*>(attn_ml(mlb, ns, qh, lane + 32, t)));
+          mb_a[k] = v.x, lb_a[k] = v.y;
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < TPW; k++) {
+      const int t = wp + k * NWC;
+      Ls[k] = 0.f, O0[k] = 0.f, O1[k] = 0.f;
+      if (t >= T) continue;
+      float M = fmaxf(ma_a[k], mb_a[k]);
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+      const float wa = __uint_as_float(__float_as_uint(exp2_approx(ma_a[k] - M)) & ne_mask(ma_a[k], -INFINITY));
+      const float wb = __uint_as_float(__float_as_uint(exp2_approx(mb_a[k] - M)) & ne_mask(mb_a[k], -INFINITY));
+      float* const ws = reinterpret_cast<float*>(xb) + t * ATT_MAX_SPLITS;
+      if (!is_dry_run && np_comb < ns) {
+        ws[lane] = 0.f;
+        if (lane < ATT_MAX_SPLITS - 32) ws[32 + lane] = 0.f;
+        __syncwarp();
+        if ((uint32_t)lane < np_comb) ws[orig_s0] = wa * la_a[k];
+        if ((uint32_t)(lane + 32) < np_comb) ws[orig_s1] = wb * lb_a[k];
+        __syncwarp();
+        Ls[k] = warp_sum(ws[lane] + (lane < ATT_MAX_SPLITS - 32 ? ws[32 + lane] : 0.f));
+        __syncwarp();
+      } else {
+        Ls[k] = warp_sum(wa * la_a[k] + wb * lb_a[k]);
+      }
+      if (!is_dry_run) {
+        ws[lane] = wa;
+        if (lane < ATT_MAX_SPLITS - 32) ws[32 + lane] = wb;
+      }
+    }
+    __syncwarp();
+  }
+  if (wp < T && !is_dry_run) mbar_wait(&att_bar[AB_C], cn & 1);
+#pragma unroll
+  for (int k = 0; k < TPW; k++) {
+    const int t = wp + k * NWC;
+    if (t >= T) continue;
+    float* const ws = reinterpret_cast<float*>(xb) + t * ATT_MAX_SPLITS;
+    const uint8_t* src = pc + t * 128 + (((lane >> 2) ^ t) & 7) * 16 + (lane & 3) * 4;
+    float P0 = 0.f, P1 = 0.f;
+#pragma unroll 1
+    for (uint32_t p0 = 0; p0 < eff_ns; p0 += 4) {
+      const float4 w4 = *reinterpret_cast<const float4*>(ws + p0);
+      const float w[4] = {w4.x, w4.y, w4.z, w4.w};
+      uint32_t ow[4];
+#pragma unroll
+      for (int q = 0; q < 4; q++) ow[q] = *reinterpret_cast<const uint32_t*>(src + (p0 + q) * ATT_PO_BLOCK);
+#pragma unroll
+      for (int q = 0; q < 4; q++) {
+        if (w[q] == 0.f) continue;
+        if ((odd_mask >> (p0 + q)) & 1ull) {
+          P0 = fmaf(w[q], bf16lo(ow[q]), P0);
+          P1 = fmaf(w[q], bf16hi(ow[q]), P1);
+        } else {
+          O0[k] = fmaf(w[q], bf16lo(ow[q]), O0[k]);
+          O1[k] = fmaf(w[q], bf16hi(ow[q]), O1[k]);
+        }
+      }
+    }
+    O0[k] += P0;
+    O1[k] += P1;
+  }
+#else
 #pragma unroll
   for (int k = 0; k < TPW; k++) {
     const int t = wp + k * NWC;
@@ -942,6 +1111,7 @@ __device__ void attn_combine(
     O0[k] += P0;
     O1[k] += P1;
   }
+#endif
   if (pt == 0 && !is_dry_run) att_cnt[AC_PRO_COMBINES] = cn + 1;
 #pragma unroll
   for (int k = 0; k < TPW; k++) {
