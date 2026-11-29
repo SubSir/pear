@@ -249,7 +249,12 @@ constexpr uint32_t SEL_MAX_PARTS = 160;  // the SMs' lists at most
 // scratch: the B buffer (SelectSmem); ring: the stage ring (free: every MMA is done), the SMs' lists, then the codebook
 // rows. is_dry_run: the same code on stale inputs while the LM head streams (it runs once per launch: cold
 // otherwise), no waits, copies, barriers or global stores, the ring only read.
-__device__ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs& a, uint8_t* scratch, uint8_t* ring,
+#ifdef MK_T16_ONLY
+__device__ __noinline__
+#else
+__device__
+#endif
+void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs& a, uint8_t* scratch, uint8_t* ring,
                           int pt, uint32_t epoch, const Trace& tr, bool is_dry_run) {
   constexpr int TS_DEPS = 1;    // profiling (Trace::ts): the dependencies met
   constexpr int TS_MERGE = 2;   // the candidates merged
@@ -277,11 +282,17 @@ __device__ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs
   // the largest best keys can hold the top 16 (16 keys exceed every key of any other list; keys are unique)
   const uint64_t* part = reinterpret_cast<const uint64_t*>(g.part);
   uint64_t* lists = reinterpret_cast<uint64_t*>(ring);
-  constexpr int KEYS_PER_COPY = 2;  // 16-byte copies
-  for (uint32_t i = pt * KEYS_PER_COPY; i < g.n_part * NSTEP * TOPK; i += NWT * KEYS_PER_COPY)
-    if (!is_dry_run) cp_async16(lists + i, part + i);
-  cp_async_commit();
-  cp_async_wait<0>();
+  if (!is_dry_run) {
+    const uint32_t lbytes = g.n_part * NSTEP * TOPK * 8u;
+    if (pt == 0) {
+      mbar_init(&ss.rows_bar, 1);
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+      mbar_expect_tx(&ss.rows_bar, lbytes);
+      bulk_g2s(lists, part, lbytes, &ss.rows_bar);
+    }
+    named_sync(BAR_WRK, NWT);
+    mbar_wait(&ss.rows_bar, 0);
+  }
   named_sync(BAR_WRK, NWT);
   if (pt == 0 && !is_dry_run) tr.stamp(TS_LISTS);
   if (w < (int)ns) {
@@ -397,7 +408,8 @@ __device__ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs
     float bx = -INFINITY;
     int bi = 0;
     for (int c = 0; c < TOPK; c++) {
-      const float x = temp != 0.0f ? __fadd_rn(div_full(row[c], temp), ss.noise[st_i * TOPK + c]) : row[c];
+      const float sc = (temp == 1.0f) ? row[c] : div_full(row[c], temp);
+      const float x = temp != 0.0f ? __fadd_rn(sc, ss.noise[st_i * TOPK + c]) : row[c];
       if (x > bx) bx = x, bi = c;
     }
     ss.pick[pt] = bi;
@@ -415,16 +427,15 @@ __device__ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs
     for (int st_i = 0; st_i < (int)ns; st_i++) ss.path[st_i] = prev_pick = ss.pick[st_i * TOPK + prev_pick];
   }
   named_sync(BAR_WRK, NWT);
-  if (is_dry_run) return;
-  // the next step's tree (tree/TREE_IFACE.md; StepArgs.tree null: none) from the lattice and the walk's noise, warp 0,
-  // its scratch in the ring (free: the scores are in ss.scores); its rank-0 path is the walk's (the drafts below)
+  // the next step's tree (tree/TREE_IFACE.md; StepArgs.tree null: none): precomputed in parallel across all 16 half-warps,
+  // and warmed in dry run while lm_head streams so tree_build_mt + expf stay hot in icache
   if (a.step.tree != nullptr) {
-    static_assert(sizeof(tree::TreeBuildSmem) <= 2 * SEL_ROWS * SEL_ROW, "the build's scratch in the ring's rows");
-    if (w == 0)
-      tree::tree_build(ss.scores, ss.noise, ss.cand, st.bonus, temp, (int)ns,
-                       *reinterpret_cast<tree::TreeBuildSmem*>(ring), a.step.tree, lane);
-    named_sync(BAR_WRK, NWT);
+    static_assert(sizeof(tree::TreeBuildMtSmem) <= 2 * SEL_ROWS * SEL_ROW, "the build's scratch in the ring's rows");
+    tree::tree_build_mt(ss.scores, ss.noise, ss.cand, st.bonus, temp, (int)ns,
+                        *reinterpret_cast<tree::TreeBuildMtSmem*>(ring), a.step.tree, pt, NWT, BAR_WRK, is_dry_run);
+    if (!is_dry_run) named_sync(BAR_WRK, NWT);
   }
+  if (is_dry_run) return;
   if (pt == 0) tr.stamp(TS_WALK);
   // the outputs: the previous candidates' draft logits cleared first (an id can be old and new), then the realized
   // rows at the new candidates, the cached candidates, the rows, the drafts

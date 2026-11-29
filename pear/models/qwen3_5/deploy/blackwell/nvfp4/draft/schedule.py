@@ -218,7 +218,22 @@ class DraftSchedule:
 
         # the descriptor: the weights' TMA map, the split-K accumulator and tile counts, the B and finisher tensors
         tmap = torch.ops.pear_deploy_blackwell_nvfp4_draft.make_tmap(w, rows, row_bytes, TILE_M).to(self.device)
-        acc = torch.zeros(mtiles * (ACC_FLOATS // n) * TILE_M * n, dtype=torch.float32, device=self.device)
+        acc_stride = 1 << (max(1, max(slots)) - 1).bit_length()
+        acc_sh = acc_stride.bit_length()
+        acc_elems = mtiles * acc_stride * TILE_M * n
+        if epi == Epi.QKV or max(parts) <= 1:
+            acc = torch.zeros(1, dtype=torch.float32, device=self.device)
+        elif epi == Epi.LOGITS:
+            acc = torch.zeros(acc_elems, dtype=torch.float32, device=self.device)
+        else:
+            if not hasattr(self, "_acc_ring"):
+                self._acc_ring = [torch.zeros(1, dtype=torch.float32, device=self.device) for _ in range(2)]
+                self._acc_idx = 0
+            slot_i = self._acc_idx & 1
+            self._acc_idx += 1
+            if self._acc_ring[slot_i].numel() < acc_elems:
+                self._acc_ring[slot_i] = torch.zeros(acc_elems, dtype=torch.float32, device=self.device)
+            acc = self._acc_ring[slot_i]
         tile_ctr = torch.zeros(mtiles, dtype=torch.int32, device=self.device)
         tile_words = [
             part_count | (slot_count << self.TILE_SLOTS_SHIFT)
@@ -235,7 +250,7 @@ class DraftSchedule:
             GEMV.pack(
                 tmap.data_ptr(), sf.data_ptr(), acc.data_ptr(), tile_ctr.data_ptr(), tile_parts.data_ptr(),
                 *b_ptrs, *e_ptrs,
-                K, rows, mtiles, kchunks, KIND_NVFP4, n, 0, bsrc, epi, layer, n_out, resid,
+                K, rows, mtiles, kchunks, KIND_NVFP4, n, acc_sh << 16, bsrc, epi, layer, n_out, resid,
                 alpha, gs, int(xemb), int(conv_fma), b_off, b_slot0, sfb_off, stg_off, sfb_plane, ist,
             )
         )  # fmt: skip

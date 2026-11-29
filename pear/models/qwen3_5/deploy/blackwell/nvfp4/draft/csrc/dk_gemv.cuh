@@ -74,7 +74,7 @@ __device__ __forceinline__ void produce_gemv(const Instr& in, const GemvDesc& d,
       mbar_expect_tx(bar, bytes);
       uint8_t* dst = sm.stages + cc.slot * STAGE_STRIDE;
       const uint64_t pol = l2_evict_first();
-      if (d.paired) {  // an M tile is 64 gate rows and the 64 up rows of the same outputs
+      if (d.paired & 0xffffu) {  // an M tile is 64 gate rows and the 64 up rows of the same outputs
         tma_load_2d_pol(dst, tmap, kc * CHUNK, mt * (TILE_M / 2), bar, pol);
         tma_load_2d_pol(dst + A_BYTES / 2, tmap, kc * CHUNK, d.rows / 2 + mt * (TILE_M / 2), bar, pol);
       } else {
@@ -246,7 +246,8 @@ __device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& p
   const uint32_t parts = ps.parts, slots = ps.slots;
   if (parts <= 1) return true;
   constexpr size_t SLOT = TILE_M * N;  // (floats)
-  float* acc = reinterpret_cast<float*>(d.acc) + (size_t)mt * acc_slots<N>() * SLOT + (size_t)ept * N;
+  const uint32_t astr_sh = (d.paired >> 16);
+  float* acc = reinterpret_cast<float*>(d.acc) + ((size_t)mt << (astr_sh ? (astr_sh - 1u) : (N == 8 ? 3u : 2u))) * SLOT + (size_t)ept * N;
   float* slot_acc = acc + ps.slot * SLOT;
 #pragma unroll
   for (int i = 0; i < N; i += 4) red_add_v4(slot_acc + i, v[i], v[i + 1], v[i + 2], v[i + 3]);

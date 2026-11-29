@@ -177,6 +177,9 @@ static_assert(RES_SLOT1_OFF % 1024 == 0 && RES_SLOT1_NV_OFF % 1024 == 0 &&
                   RES_SLOT1_NV_OFF + RES_NV_SC_OFF + SFB_CHUNKS * SFB_CHUNK + (512 - SFB_HALF) <= B_REGION &&
                   RES_SLOT1_OFF + 27 * CHUNK_B <= B_REGION,
               "pure resident-B slots");
+// In attn_qkv (B_CHUNKS=31 FP8 chunks on slot 1 at offset 55296), slot 1 borrows up to 10 KB of contiguous sm.stg;
+// safe because sm.stg is unused during attn_qkv MMA (pro_norm_rows writes sm.stg only before signaling B ready).
+static_assert(55296 + 31 * CHUNK_B <= B_REGION + STG_BYTES, "attn_qkv slot-1 sm.stg borrow bounds");
 constexpr int NB = 0;
 constexpr int BR_SLOT = (CHUNK_B + SFB_HALF + 512 + 127) / 128 * 128;
 constexpr int BH_OFF = 0;
@@ -444,8 +447,25 @@ __device__ __forceinline__ const uint8_t* sf_atoms(const OpDesc& d, uint32_t mt,
   return reinterpret_cast<const uint8_t*>(d.sf) + ((size_t)mt * (d.K / 64) + kc * 4) * 512;
 }
 // the accumulator copy used by the launch with this epoch
+__device__ __forceinline__ uint32_t op_tag(const OpDesc& d, uint32_t epoch) {
+  const uint32_t tid = (d.qstash >> 8) & 0xffu;
+  return tid ? (epoch * 64u + tid) : (epoch + 1u);
+}
+__device__ __forceinline__ uint32_t op_b_cfg(const OpDesc& d) { return (d.qstash >> 16) & 31u; }
+__device__ __forceinline__ uint32_t op_xn_cfg(const OpDesc& d) { return (d.qstash >> 21) & 31u; }
+__device__ __forceinline__ uint32_t sb_b_cfg(const SharedBExt& e) { return (e.outs >> 8) & 31u; }
+__device__ __forceinline__ uint32_t sb_xs_cfg(const SharedBExt& e) { return (e.outs >> 13) & 31u; }
+__device__ __forceinline__ uint32_t sb_rin_cfg(const SharedBExt& e) { return (e.outs >> 18) & 31u; }
+__device__ __forceinline__ uint32_t sb_xn_cfg(const SharedBExt& e) { return (e.outs >> 23) & 31u; }
 __device__ __forceinline__ uint8_t* acc_copy(const OpDesc& d, uint32_t epoch) {
-  return reinterpret_cast<uint8_t*>(d.acc + (epoch & 1) * d.acc_bytes);
+  const uint32_t m = d.qstash & 3u, par = (d.qstash >> 2) & 1u;
+  const uint32_t c = (m == 2u) ? par : ((epoch + (m ? par : 0u)) & 1u);
+  return reinterpret_cast<uint8_t*>(d.acc + (size_t)c * d.acc_bytes);
+}
+__device__ __forceinline__ uint8_t* acc_copy_next(const OpDesc& d, uint32_t epoch) {
+  const uint32_t m = d.qstash & 3u, par = (d.qstash >> 2) & 1u;
+  const uint32_t c = (m == 2u) ? (par ^ 1u) : ((epoch + 1u + (m ? par : 0u)) & 1u);
+  return reinterpret_cast<uint8_t*>(d.acc + (size_t)c * d.acc_bytes);
 }
 // ACC_CNT: the op's bf16 output used by the launch with this epoch (val: two copies, p[2] bytes apart)
 __device__ __forceinline__ uint8_t* cnt_out(const OpDesc& d, uint32_t epoch) {
@@ -842,8 +862,9 @@ __device__ __forceinline__ void silu_quant_tile(const OpDesc& d, uint32_t mt, in
 #pragma unroll
   for (int k = 0; k < NH; k++) {  // row t = 2 k + is_up
     const float own_sum = is_up ? v[2 * k + 1] : v[2 * k], other_sum = xchg[o * SB + 2 * k + (is_up ? 1 : 0)];
-    const float g = bf16_round(alpha * (is_up ? other_sum : own_sum)),
-                u = bf16_round(alpha * (is_up ? own_sum : other_sum));
+    float gr = is_up ? other_sum : own_sum, ur = is_up ? own_sum : other_sum;
+    mul2(gr, ur, alpha, alpha);
+    const float g = bf16_round(gr), u = bf16_round(ur);
     x[k] = bf16_round(silu_f32(g) * u);
     amax[k] = fabsf(x[k]);
   }
@@ -851,14 +872,17 @@ __device__ __forceinline__ void silu_quant_tile(const OpDesc& d, uint32_t mt, in
   for (int s = 1; s < 16; s <<= 1)
 #pragma unroll
     for (int k = 0; k < NH; k++) amax[k] = fmaxf(amax[k], __shfl_xor_sync(0xffffffffu, amax[k], s));
+  const float r6 = rcp_approx_ftz(6.0f), rgs = rcp_approx_ftz(gs);
 #pragma unroll
   for (int k = 0; k < NH; k++) {
     const int t = 2 * k + (is_up ? 1 : 0);
-    const __nv_fp8_e4m3 sf(gs * (amax[k] * rcp_approx_ftz(6.0f)));
+    const __nv_fp8_e4m3 sf(gs * (amax[k] * r6));
     const float sfq = float(sf);
-    const float osc = sfq != 0.f ? rcp_approx_ftz(sfq * rcp_approx_ftz(gs)) : 0.f;
+    const float osc = sfq != 0.f ? rcp_approx_ftz(sfq * rgs) : 0.f;
     const float xn = __shfl_xor_sync(0xffffffffu, x[k], 1);
-    uint32_t w = (lane & 1) ? 0u : f32x2_to_e2m1x2(x[k] * osc, xn * osc) << (8 * ((lane >> 1) & 3));
+    float x0 = x[k], x1 = xn;
+    mul2(x0, x1, osc, osc);
+    uint32_t w = (lane & 1) ? 0u : f32x2_to_e2m1x2(x0, x1) << (8 * ((lane >> 1) & 3));
     w |= __shfl_xor_sync(0xffffffffu, w, 2);
     w |= __shfl_xor_sync(0xffffffffu, w, 4);
     if (t0 + t < T) {
@@ -1007,7 +1031,8 @@ __device__ __forceinline__ void shared_b_centre(const SharedBExt& e, uint32_t mt
 __device__ __forceinline__ void shared_b_reset(const SharedBExt& e, uint32_t mt, int q, int lane, uint32_t epoch) {
   constexpr uint32_t K = K_NORM;
   const uint32_t c = mt * 128 + q * 32 + lane, npar = (epoch & 1u) ^ 1u;
-  uint8_t* const bn = reinterpret_cast<uint8_t*>(e.b) + (size_t)npar * e.b_stride;
+  const uint32_t nb = ring3_nxt(sb_b_cfg(e), epoch), nxs = ring3_nxt(sb_xs_cfg(e), epoch), nxn = ring3_nxt(sb_xn_cfg(e), epoch);
+  uint8_t* const bn = reinterpret_cast<uint8_t*>(e.b) + (size_t)nb * e.b_stride;
   if (e.kind == KIND_FP8) {
     if (lane < 2 * NT)
       *reinterpret_cast<uint4*>(bn + (size_t)mt * CHUNK_B + (2 * q + lane / NT) * B_GS + (lane % NT) * 16) =
@@ -1024,20 +1049,20 @@ __device__ __forceinline__ void shared_b_reset(const SharedBExt& e, uint32_t mt,
   }
   if (e.xs) {
     if (e.x_bf16) {
-      uint16_t* const xr = reinterpret_cast<uint16_t*>(e.xs) + (size_t)npar * NT * K + c;
+      uint16_t* const xr = reinterpret_cast<uint16_t*>(e.xs) + (size_t)nxs * NT * K + c;
 #pragma unroll
       for (int t = 0; t < NT; t++) xr[t * K] = 0xffffu;
     } else {
-      uint32_t* const xr = reinterpret_cast<uint32_t*>(e.xs) + (size_t)npar * NT * K + c;
+      uint32_t* const xr = reinterpret_cast<uint32_t*>(e.xs) + (size_t)nxs * NT * K + c;
 #pragma unroll
       for (int t = 0; t < NT; t++) xr[t * K] = ~0u;
     }
   }
   if (e.xn && e.baw) {  // the tile's [96][NT] b / a partials, 192 16-byte words over the 4 warps
-    uint4* const pr = reinterpret_cast<uint4*>(reinterpret_cast<uint32_t*>(e.xn) + ((size_t)npar * e.mtiles + mt) * BA_OUT * NT);
+    uint4* const pr = reinterpret_cast<uint4*>(reinterpret_cast<uint32_t*>(e.xn) + ((size_t)nxn * e.mtiles + mt) * BA_OUT * NT);
     for (uint32_t w = (uint32_t)q * 32 + lane; w < BA_OUT * NT / 4; w += 128) pr[w] = make_uint4(~0u, ~0u, ~0u, ~0u);
   } else if (e.xn) {
-    uint16_t* const xr = reinterpret_cast<uint16_t*>(e.xn) + (size_t)npar * NT * K + c;
+    uint16_t* const xr = reinterpret_cast<uint16_t*>(e.xn) + (size_t)nxn * NT * K + c;
 #pragma unroll
     for (int t = 0; t < NT; t++) xr[t * K] = 0xffffu;
   }
@@ -1125,6 +1150,8 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
   constexpr uint32_t K = K_NORM;
   const uint32_t c = mt * 128 + q * 32 + lane;  // this thread's channel
   const uint32_t par = epoch & 1u;
+  const uint32_t pb = ring3_cur(sb_b_cfg(e), epoch), pxs = ring3_cur(sb_xs_cfg(e), epoch);
+  const uint32_t prin = ring3_cur(sb_rin_cfg(e), epoch), pxn = ring3_cur(sb_xn_cfg(e), epoch);
   // the warp's buffer (XCHG_WARP bytes): the residual rows < SB [SB][128 B] (epilogue_fin's copies), then (read into
   // rb) the B words in its lower half and a sub-block's bf16(v) [SB][32] for in_proj_ba's partials in its upper half;
   // rows >= SB of the residual from global memory here
@@ -1135,7 +1162,7 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
   cp_async_wait_all();  // (this lane's residual copies)
   __syncwarp();
   const uint32_t bpv = RB16 ? 2u : 4u;
-  const uint8_t* const rsrc = (e.rin ? reinterpret_cast<const uint8_t*>(e.rin) + (size_t)par * NT * K * bpv
+  const uint8_t* const rsrc = (e.rin ? reinterpret_cast<const uint8_t*>(e.rin) + (size_t)prin * NT * K * bpv
                                      : reinterpret_cast<const uint8_t*>(e.res_in)) + (size_t)c * bpv;
   // a sub-block's residual values (rows t0 + t): sub-block 0 staged (rows < SB), the others from L2
   auto read_res = [&](int t0, uint32_t (&rb)[SB]) {
@@ -1167,7 +1194,7 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
     for (int t = 0; t < SB; t++) stale |= t0 + t < (int)T && (RB16 ? (rb[t] >> 16) == 0xffffu : rb[t] == ~0u);
     return e.rin && stale;
   };
-  uint8_t* const bp = reinterpret_cast<uint8_t*>(e.b) + (size_t)par * e.b_stride;
+  uint8_t* const bp = reinterpret_cast<uint8_t*>(e.b) + (size_t)pb * e.b_stride;
   const uint32_t ct = smem_u32(shared_b_sm(sm)) + SHARED_B_CT_OFF + q * NT * 4;
   uint32_t w1b;  // (this channel's norm weight, bf16, copied with the residual rows)
   asm volatile("ld.shared.u16 %0, [%1];" : "=r"(w1b) : "r"(smem_u32(shared_b_sm(sm)) + SHARED_B_NW_OFF + q * 64 + lane * 2));
@@ -1236,7 +1263,7 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
       }
     }
     if (XN && !e.baw) {  // bf16(v): in_proj_ba's input (in_qkv's layers), its rstd / c_t in the consumer
-      uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)par * NT * K + c;
+      uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)pxn * NT * K + c;
 #pragma unroll
       for (int t = 0; t < SB; t++) {
         if (t0 + t < (int)T) {
@@ -1251,11 +1278,11 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
       for (int t = 0; t < SB; t++)
         sts_u16(wsm + XCHG_WARP / 2 + t * 64 + lane * 2, t0 + t < (int)T ? __bfloat16_as_ushort(__float2bfloat16(v[t])) : 0u);
       named_sync(BAR_EPI, 128);
-      shared_b_ba_part(e, smem_u32(sm.xchg), mt, q, lane, par, t0);
+      shared_b_ba_part(e, smem_u32(sm.xchg), mt, q, lane, pxn, t0);
     }
     // x for the next finisher's residual (validated copies) and the aux layers' draft rows
     if (XS == 2) {
-      uint16_t* const xs = reinterpret_cast<uint16_t*>(e.xs) + (size_t)par * NT * K + c;
+      uint16_t* const xs = reinterpret_cast<uint16_t*>(e.xs) + (size_t)pxs * NT * K + c;
       uint16_t* const ax = e.aux ? reinterpret_cast<uint16_t*>(e.aux) + c : nullptr;
 #pragma unroll
       for (int t = 0; t < SB; t++) {
@@ -1266,7 +1293,7 @@ __device__ __forceinline__ void shared_b_tail_kind(const Smem& sm, uint32_t mt, 
         }
       }
     } else if (XS == 1) {
-      uint32_t* const xs = reinterpret_cast<uint32_t*>(e.xs) + (size_t)par * NT * K + c;
+      uint32_t* const xs = reinterpret_cast<uint32_t*>(e.xs) + (size_t)pxs * NT * K + c;
 #pragma unroll
       for (int t = 0; t < SB; t++) {
         if (t0 + t < (int)T) {
@@ -1445,13 +1472,15 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
   constexpr uint32_t K = K_NORM;
   const uint32_t c = mt * 128 + q * 32 + lane;
   const uint32_t par = epoch & 1u;
+  const uint32_t pb = ring3_cur(sb_b_cfg(e), epoch), pxs = ring3_cur(sb_xs_cfg(e), epoch);
+  const uint32_t prin = ring3_cur(sb_rin_cfg(e), epoch), pxn = ring3_cur(sb_xn_cfg(e), epoch);
   const uint32_t wsm = smem_u32(sm.xchg) + q * XCHG_WARP;
   const bool RB16 = e.res_bf16 != 0, XN = e.xn != 0;
   const int XS = e.xs ? (e.x_bf16 ? 2 : 1) : 0;
   cp_async_wait_all();  // (this lane's residual copies)
   __syncwarp();
   const uint32_t bpv = RB16 ? 2u : 4u;
-  const uint8_t* const rsrc = shared_b_rsrc(e, c, par);
+  const uint8_t* const rsrc = shared_b_rsrc(e, c, prin);
   uint32_t rb[NT];
   auto read_lo = [&]() {  // rows < SB, staged
 #pragma unroll
@@ -1489,7 +1518,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     }
   }
   __syncwarp();  // (the staged residual rows read before the B words take the buffer)
-  uint8_t* const bp = reinterpret_cast<uint8_t*>(e.b) + (size_t)par * e.b_stride;
+  uint8_t* const bp = reinterpret_cast<uint8_t*>(e.b) + (size_t)pb * e.b_stride;
   const uint32_t ct = smem_u32(shared_b_sm(sm)) + SHARED_B_CT_OFF + q * NT * 4;
   uint32_t w1b;
   asm volatile("ld.shared.u16 %0, [%1];" : "=r"(w1b) : "r"(smem_u32(shared_b_sm(sm)) + SHARED_B_NW_OFF + q * 64 + lane * 2));
@@ -1502,7 +1531,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
   for (int t = 0; t < NT; t++) x[t] = t < (int)T ? __fadd_rn(__uint_as_float(ob[t] << 16), __uint_as_float(rb[t])) : 0.f;
   // x for the next finisher's residual (validated copies) and the aux layers' draft rows
   if (XS == 2) {
-    uint16_t* const xs = reinterpret_cast<uint16_t*>(e.xs) + (size_t)par * NT * K + c;
+    uint16_t* const xs = reinterpret_cast<uint16_t*>(e.xs) + (size_t)pxs * NT * K + c;
     uint16_t* const ax = e.aux ? reinterpret_cast<uint16_t*>(e.aux) + c : nullptr;
 #pragma unroll
     for (int t = 0; t < NT; t++) {
@@ -1513,7 +1542,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
       }
     }
   } else if (XS == 1) {
-    uint32_t* const xs = reinterpret_cast<uint32_t*>(e.xs) + (size_t)par * NT * K + c;
+    uint32_t* const xs = reinterpret_cast<uint32_t*>(e.xs) + (size_t)pxs * NT * K + c;
 #pragma unroll
     for (int t = 0; t < NT; t++) {
       if (t < (int)T) {
@@ -1525,16 +1554,20 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
   {  // the tile's sums of squares (rs_sum16 per warp, the 4 warps in order) into its slot
     float sq[NT];
 #pragma unroll
-    for (int t = 0; t < NT; t++) sq[t] = __fmul_rn(x[t], x[t]);
+    for (int t = 0; t < NT; t += 2) {
+      sq[t] = x[t], sq[t + 1] = x[t + 1];
+      mul2(sq[t], sq[t + 1], x[t], x[t + 1]);
+    }
     const float sw = rs_sum16(sq, lane);
     if (!(lane & 1)) sts_f32(red + (q * NT + ((lane >> 1) & 15)) * 4, sw);
   }
   float (&v)[NT] = x;
 #pragma unroll
-  for (int t = 0; t < NT; t++) {
-    float ctt;
-    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(ctt) : "r"(ct + t * 4));
-    v[t] = __fmul_rn(__fmul_rn(x[t], w1), ctt);
+  for (int t = 0; t < NT; t += 2) {
+    float c0, c1;
+    asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(c0), "=f"(c1) : "r"(ct + t * 4));
+    mul2(v[t], v[t + 1], w1, w1);
+    mul2(v[t], v[t + 1], c0, c1);
   }
   if (is_fp8) {  // (staged [2 groups][NT rows][16 B])
     const float inv_s = div_full(1.0f, e.gs);
@@ -1578,7 +1611,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
   }
 #ifndef MK_ICACHE_STRIP
   if (XN && !e.baw) {  // bf16(v): in_proj_ba's input
-    uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)par * NT * K + c;
+    uint16_t* const xn = reinterpret_cast<uint16_t*>(e.xn) + (size_t)pxn * NT * K + c;
 #pragma unroll
     for (int t = 0; t < NT; t++) {
       if (t < (int)T) {
@@ -1623,7 +1656,7 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     for (int t = 0; t < NT; t++)
       sts_u16(wsm + t * 64 + lane * 2, t < (int)T ? __bfloat16_as_ushort(__float2bfloat16(v[t])) : 0u);
     named_sync(BAR_EPI, 128);
-    shared_b_ba_part16(e, smem_u32(sm.xchg), mt, q, lane, par);
+    shared_b_ba_part16(e, smem_u32(sm.xchg), mt, q, lane, pxn);
     named_sync(BAR_EPI, 128);  // (the buffers read before the next instruction's copies)
   }
 }
@@ -1661,7 +1694,7 @@ __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d,
     for (int t = 0; t < SB; t++) rbh[t] = 0u;
     if (is_finisher) {
       const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
-      shared_b_res_hi(shared_b_rsrc(e, mt * 128 + q * 32 + lane, epoch & 1u), e.res_bf16 != 0, T, rbh);
+      shared_b_res_hi(shared_b_rsrc(e, mt * 128 + q * 32 + lane, ring3_cur(sb_rin_cfg(e), epoch)), e.res_bf16 != 0, T, rbh);
     }
     mbar_wait(&sm.dfull[seg.slot], seg.phase);
     tc_fence_after();
@@ -1734,7 +1767,7 @@ __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d,
           for (int t = 0; t < NT; t++) {
             if (t < (int)T) {
               out[t * rs + idx] = __ushort_as_bfloat16((unsigned short)ob[t]);
-              if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, ob[t] | ((epoch + 1) << 16));
+              if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, ob[t] | (op_tag(d, epoch) << 16));
             }
           }
         }
@@ -1777,7 +1810,7 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
     cp_async_wait_all();
     __syncwarp();
     const SharedBExt& e = *reinterpret_cast<const SharedBExt*>(shared_b_sm(sm) + q * 128);
-    stores_outputs = e.outs != 0;
+    stores_outputs = (e.outs & 1u) != 0;
     const uint32_t ml = (in.r1 - 1) / spm;
     if (ml * spm >= in.r0) {
       if (e.erstd) shared_b_centre(e, ml, q, smem_u32(shared_b_sm(sm)) + SHARED_B_CT_OFF + q * NT * 4, lane, epoch, T);
@@ -1786,7 +1819,7 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
                      ::"l"(reinterpret_cast<const uint8_t*>(e.baw) + ((size_t)(q * 32 + lane) * K_NORM + ml * 128) * 2) : "memory");
       shared_b_reset(e, ml, q, lane, epoch);
       const uint32_t bpv = e.res_bf16 ? 2u : 4u, cpr = 2u * bpv;  // bytes per value, 16-byte copies per row
-      const uint8_t* const rsrc = e.rin ? reinterpret_cast<const uint8_t*>(e.rin) + (size_t)(epoch & 1u) * NT * K_NORM * bpv
+      const uint8_t* const rsrc = e.rin ? reinterpret_cast<const uint8_t*>(e.rin) + (size_t)ring3_cur(sb_rin_cfg(e), epoch) * NT * K_NORM * bpv
                                         : reinterpret_cast<const uint8_t*>(e.res_in);
       uint8_t* const rdst = reinterpret_cast<uint8_t*>(sm.xchg) + q * XCHG_WARP;
       for (uint32_t k = lane; k < min(T, (uint32_t)SB) * cpr; k += 32) {  // (rows < SB: the tail loads the others)
@@ -1893,7 +1926,7 @@ __device__ __forceinline__ void epilogue_fin(const Instr& in, const OpDesc& d, c
           for (int t = 0; t < SB; t++) {
             if (t0 + t < (int)T) {
               out[(t0 + t) * rs + idx] = __ushort_as_bfloat16((unsigned short)ob[t0 + t]);
-              if (tag_words) st_relaxed_b32(tag_words + (t0 + t) * rs + idx, ob[t0 + t] | ((epoch + 1) << 16));
+              if (tag_words) st_relaxed_b32(tag_words + (t0 + t) * rs + idx, ob[t0 + t] | (op_tag(d, epoch) << 16));
             }
           }
         }
@@ -2133,7 +2166,7 @@ __device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d
           reinterpret_cast<__nv_bfloat16*>(d.x_out)[(size_t)t * d.n_out + idx] = __float2bfloat16(d.alpha * v[t]);
     } else if (d.acc_fmt == ACC_F32 && d.p[3]) {  // Q_LL
       const bool is_first_part = st == mt * spm;
-      const uint32_t hi = ((epoch + 1) << 1) | ((is_first_part && seg_end < (mt + 1) * spm) ? 1u : 0u);
+      const uint32_t ep_q = op_tag(d, epoch); const uint32_t hi = (ep_q << 1) | ((is_first_part && seg_end < (mt + 1) * spm) ? 1u : 0u);
       uint64_t* w = reinterpret_cast<uint64_t*>(d.p[3]) + (is_first_part ? 0u : NT * rs) + idx;
 #pragma unroll
       for (int t = 0; t < NT; t++)
@@ -2163,11 +2196,11 @@ __device__ __forceinline__ void epilogue_gemv16(const Instr& in, const OpDesc& d
         if (t < (int)T && (uint32_t)(tot[t] & ((1u << CNT_BITS) - 1)) == npt) {
           const __nv_bfloat16 o = __float2bfloat16(__ll2float_rn((long long)tot[t] >> CNT_BITS) * CNT_INV);
 #ifdef MK_ZERO_SKIP
-          if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
+          if (tag_words) { const uint32_t ep_t = op_tag(d, epoch); st_relaxed_b32(tag_words + t * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | (ep_t << 16)); }
           else out[t * rs + idx] = o;
 #else
           out[t * rs + idx] = o;
-          if (tag_words) st_relaxed_b32(tag_words + t * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
+          if (tag_words) { const uint32_t ep_t = op_tag(d, epoch); st_relaxed_b32(tag_words + t * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | (ep_t << 16)); }
 #endif
         }
       }
@@ -2260,7 +2293,7 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
           const __nv_bfloat16 o = __float2bfloat16(__ll2float_rn((long long)tot[t] >> CNT_BITS) * CNT_INV);
           out[(t0 + t) * rs + idx] = o;
           if (tag_words)  // also as a tagged word {bf16, launch token} for a consumer that polls it (in_proj_z: Z_LL)
-            st_relaxed_b32(tag_words + (t0 + t) * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | ((epoch + 1) << 16));
+            st_relaxed_b32(tag_words + (t0 + t) * rs + idx, (uint32_t)__bfloat16_as_ushort(o) | (op_tag(d, epoch) << 16));
         }
       }
     };
@@ -2309,7 +2342,7 @@ __device__ void epilogue_gemv(const Instr& in, const OpDesc& d, const Smem& sm, 
         // Q_LL (in_proj_qkv, <= 2 parts per M tile): the part's sums as tagged words {fp32, token} in the part's rows
         // of p[3] [2][NT][rs] instead of red.adds; token = (epoch + 1) << 1 | (part 0 of a two-part tile)
         const bool is_first_part = st == mt * spm;
-        const uint32_t hi = ((epoch + 1) << 1) | ((is_first_part && seg_end < (mt + 1) * spm) ? 1u : 0u);
+        const uint32_t ep_q = op_tag(d, epoch); const uint32_t hi = (ep_q << 1) | ((is_first_part && seg_end < (mt + 1) * spm) ? 1u : 0u);
         uint64_t* w = reinterpret_cast<uint64_t*>(d.p[3]) + (is_first_part ? 0u : NT * rs) + idx;
 #pragma unroll
         for (int t = 0; t < SB; t++)
@@ -2732,7 +2765,7 @@ __device__ __forceinline__ void stage_pub(const Instr& in, const OpDesc& d, int 
                                           bool is_dry = false, const BHead& h = BHead{nullptr, 0u}
                                           ) {
   const ChunkRange cr = chunk_range(in, d);
-  const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0) + (epoch & 1) * d.act_stride;
+  const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0) + ring3_cur(op_b_cfg(d), epoch) * d.act_stride;
 #ifndef MK_T16_ONLY
   if (B_NT == 16 && T == 8) zstagepub(act, d.kind == KIND_NVFP4, d.K, cr.nck, cr.kc0, cr.n1, pt, is_dry, h);
   else
@@ -3156,7 +3189,7 @@ __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float*
     wj[u] = make_uint4(0u, 0u, 0u, 0u);
     if (j < 2 * MT * NG && 4 * half < T)
       wj[u] = ld_relaxed_v4(reinterpret_cast<const uint32_t*>(xn_base) +
-                            (((size_t)(epoch & 1) * MT + mt) * BA_OUT + (sel ? GDN_HV + hv : hv)) * NT + 4 * half);
+                            (((size_t)epoch * MT + mt) * BA_OUT + (sel ? GDN_HV + hv : hv)) * NT + 4 * half);
   }
 #pragma unroll
   for (uint32_t u = 0; u < JW; u++) {  // (word j: b / a sel, tile mt, rows 4 half ..)
@@ -3165,7 +3198,7 @@ __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float*
     const uint32_t sel = j / (MT * NG), r = j % (MT * NG), mt = r / NG, half = r % NG;
     if (4 * half >= T) continue;
     const uint32_t* const p = reinterpret_cast<const uint32_t*>(xn_base) +
-                              (((size_t)(epoch & 1) * MT + mt) * BA_OUT + (sel ? GDN_HV + hv : hv)) * NT + 4 * half;
+                              (((size_t)epoch * MT + mt) * BA_OUT + (sel ? GDN_HV + hv : hv)) * NT + 4 * half;
     uint4 w = wj[u];
     if (!is_dry) {
       const uint32_t nt = min(4u, T - 4 * half);  // (rows past T: never written)
@@ -3177,14 +3210,14 @@ __device__ __forceinline__ void pro_ba_part(uint64_t xn_base, float* scr, float*
         __nanosleep(BA_PART_POLL_NS);
         w = ld_relaxed_v4(p);
       }
-      constexpr uint32_t MT_S = MT;
+      constexpr uint32_t MT_S = MT + 1;
       float* const o = scr + (sel * NT + 4 * half) * MT_S + mt;
       o[0] = __uint_as_float(w.x), o[MT_S] = __uint_as_float(w.y), o[2 * MT_S] = __uint_as_float(w.z), o[3 * MT_S] = __uint_as_float(w.w);
     }
   }
   named_sync(BAR_PRO, NPRO);
   if (!is_dry && pt < (int)(2 * T)) {  // (b / a of row pt / 2): bf16, as in_proj_ba's output
-    constexpr uint32_t MT_S = MT;
+    constexpr uint32_t MT_S = MT + 1;
     const float* const i = scr + ((pt & 1) * NT + pt / 2) * MT_S;
     float s = 0.f;
 #pragma unroll 8
@@ -3229,7 +3262,7 @@ __device__ __noinline__ void pro_ba_pub(uint64_t xn_base, float* red, float* ba,
   constexpr uint32_t K = K_NORM, NQ = K / 4;
   constexpr uint32_t XN_POLL_NS = 64;  // the backoff between two re-poll rounds of the rows still at the sentinel
   constexpr int RB = BARB;  // rows whose loads are in flight together
-  const uint8_t* xn = reinterpret_cast<const uint8_t*>(xn_base) + (epoch & 1) * SHARED_XN_STRIDE + (uint32_t)pt * 8u;
+  const uint8_t* xn = reinterpret_cast<const uint8_t*>(xn_base) + (size_t)epoch * SHARED_XN_STRIDE + (uint32_t)pt * 8u;
   const uint32_t bws = smem_u32(bw) + (uint32_t)pt * 8u, reds = smem_u32(red);
 #pragma unroll 1
   for (uint32_t g0 = 0; g0 < T; g0 += SB) {  // (8-row groups: the reductions' rows)
@@ -3361,7 +3394,7 @@ __device__ __noinline__ void op_embed_cold(const OpDesc& d, uint32_t T, int pt) 
 template <int NTH = NPRO>  // (pt: 0 .. NTH - 1)
 __device__ __forceinline__ void zero_next_acc(const Instr& in, const OpDesc& d, int pt, uint32_t epoch) {
   const uint32_t n16 = d.acc_bytes / 16;
-  uint4* p = reinterpret_cast<uint4*>(acc_copy(d, epoch + 1));
+  uint4* p = reinterpret_cast<uint4*>(acc_copy_next(d, epoch));
   // (32-bit products and divisions: an op's 16-byte words times its instruction count stay below 2^32; a 64-bit
   // division by a runtime divisor is a slow-path routine, on the path of the GEMVs that start right after a non-GEMV
   // instruction: o_proj, out_proj)
@@ -3395,7 +3428,12 @@ __device__ __noinline__ void ss_phase(const SsDesc& sd, uint32_t T, uint8_t* bas
   SsSmem<NPRO>& ssh = *reinterpret_cast<SsSmem<NPRO>*>(base + SS_ARGS_BYTES);
   const int32_t* rec = reinterpret_cast<const int32_t*>(sd.rec);
   const bool is_tree = rec_i32(rec, SR_TREE) != 0;  // (tree/TREE_IFACE.md: T = the tree's nodes)
-  if (is_tree && is_dry) return;  // (the walk's TreeSmem overlays SsSmem::x: a dry run's scratch holds one vector)
+#ifdef MK_T16_ONLY
+  // Warm tree_phase_a & tree_phase_c in icache during LM_HEAD (skip only ph==1 where TreeSmem overlays sh.x, and greedy)
+  if (is_tree && is_dry && (ph == 1 || (rec_i32(rec, SR_TREE_FLAGS) & TREE_GREEDY))) return;
+#else
+  if (is_tree && is_dry) return;
+#endif
   if (pt == 0) {
     sa = ss_args(sd, (int)T);
     if (is_tree) sa.draft = nullptr, sa.chunks = min(LP_MAX_CHUNKS, (int)sd.a_items / (int)T);  // (no draft rows)
@@ -3410,11 +3448,11 @@ __device__ __noinline__ void ss_phase(const SsDesc& sd, uint32_t T, uint8_t* bas
       if (ph == 0) tree_phase_ga(gp, ssh, sa, ta, (int)item, (int)sd.slices);
       else if (ph == 1 && item == 0) tree_phase_gw(gp, sa, ta);
     } else if (ph == 0) {
-      tree_phase_a(gp, ssh, sa, ta, (int)item, (int)sd.a_items, (int)sd.slices, false);
+      tree_phase_a(gp, ssh, sa, ta, (int)item, (int)sd.a_items, (int)sd.slices, is_dry);
     } else if (ph == 1) {
       tree_phase_b(gp, ssh, sa, ta, (int)item, (int)sd.slices, false);
     } else {
-      tree_phase_c(gp, ssh, sa, (int)sd.slices, false);
+      tree_phase_c(gp, ssh, sa, (int)sd.slices, is_dry);
     }
     named_sync(BAR_PRO, NPRO);
     return;
@@ -3942,7 +3980,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       if (hs >= in.r1 - in.r0) continue;
 #endif
       asm volatile("fence.proxy.async.global;" ::: "memory");  // (the published operand, for the bulk copies' reads)
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0) + (epoch & 1) * d.act_stride;
+      const uint8_t* act = reinterpret_cast<const uint8_t*>(d.in0) + ring3_cur(op_b_cfg(d), epoch) * d.act_stride;
       const bool nv = d.kind == KIND_NVFP4;
       const uint8_t* sc = act + (d.K / 256) * CHUNK_B;  // (NVFP4: the scales past the codes)
       uint32_t kc = cr.kc0 + hs < cr.spm ? cr.kc0 + hs : cr.kc0 + hs - cr.spm;
@@ -4428,7 +4466,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
 #else
           stage_pub(in, d, pt, epoch, T == 8 ? 8u : 1u, true);  // (the T = 8 path's code: its own copy)
 #endif
-          if (shared_xn) pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, 1u), epoch, true, 0u, 0u, 0u);
+          if (shared_xn) pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, 1u), ring3_cur(op_xn_cfg(d), epoch), true, 0u, 0u, 0u);
         }
       }
       fence_async_smem();  // (the head's stores, for the MMAs' async proxy)
@@ -4489,14 +4527,14 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       }
       if (shared_xn) {
         const uint32_t ftag = d.shared_b_ext && shared_b_erstd(d.shared_b_ext) ? shared_b_tag(ii, epoch) : 0u;
-        pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, T), epoch, false, shared_b_factors_slot(sm, ii), ftag, smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES);
+        pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, T), ring3_cur(op_xn_cfg(d), epoch), false, shared_b_factors_slot(sm, ii), ftag, smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES);
       }
 #else
       // (shared B: for the GDN core only, after B-ready)
       if (shared_xn) {
         // (ftag: epilogue warp 0's factors)
         const uint32_t ftag = d.shared_b_ext && shared_b_erstd(d.shared_b_ext) ? shared_b_tag(ii, epoch) : 0u;
-        pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, T), epoch, false, shared_b_factors_slot(sm, ii), ftag, smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES);
+        pro_ba_pub(shared_xn, sm.red, sm.ba, pt, bw, ba_t(in, T), ring3_cur(op_xn_cfg(d), epoch), false, shared_b_factors_slot(sm, ii), ftag, smem_u32(shared_b_sm(sm)) + SHARED_B_SM_BYTES);
       }
       if (has_twin) {  // AUX_TWIN: the twin's B is ready with this one (the barrier above): its prologue's work here
         const Instr nx = a.instrs[ii + 1];

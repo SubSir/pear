@@ -172,11 +172,12 @@ __device__ __forceinline__ void qkv_part(const GemvDesc& d, uint32_t mt, int ept
   // e[0]: fp32 [2][QKV_SLOTS][mtiles][NB][TILE_M] (a column's 128 rows contiguous: a warp's adds coalesced)
   const size_t plane = (size_t)d.mtiles * NB * TILE_M, half = QKV_SLOTS * plane;
   float* rec = reinterpret_cast<float*>(d.e[0]) + (size_t)mt * NB * TILE_M + ept;
-  float* slot_sums = rec + (epoch & 1) * half + slot * plane;
+  const uint32_t par = (epoch + d.layer) & 1u;
+  float* slot_sums = rec + par * half + slot * plane;
 #pragma unroll
   for (int t = 0; t < NB; t++) red_add_f32(slot_sums + t * TILE_M, v[t]);
   if (is_first_part) {
-    float* next_sums = rec + ((epoch + 1) & 1) * half;
+    float* next_sums = rec + (par ^ 1u) * half;
 #pragma unroll
     for (uint32_t k = 0; k < QKV_SLOTS; k++)
 #pragma unroll
@@ -230,17 +231,26 @@ __device__ __forceinline__ void finish_resid(const GemvDesc& d, uint32_t mt, int
                                              const FinIn& f, uint32_t epoch) {
   const uint32_t c = mt * TILE_M + ept;
   float* xo = reinterpret_cast<float*>(d.e[0]);
-  float sq[QB], prev_o = 0.f;
+  float sq[QB], xarr[QB], oarr[QB], c0arr[QB], c1arr[QB];
+  const float b0 = f.base0(), b1 = f.base1();
 #pragma unroll
   for (int t = 0; t < QB; t++) {
-    const float o = bf16_round(v[t]);
-    const float c0 = __fadd_rn(f.base0(), bf16lo(f.c[t])), c1 = __fadd_rn(f.base1(), bf16hi(f.c[t]));
-    const float tail = __fmul_rn(__fmul_rn(c1, prev_o), (t & (QB - 1)) >= 1 ? 1.0f : 0.0f);
-    const float y = d.conv_fma ? __fmaf_rn(c0, o, tail) : __fadd_rn(__fmul_rn(c0, o), tail);
-    prev_o = o;
-    const float x = __fadd_rn(y, f.resid(t, d.resid));
-    xo[(size_t)t * HID + c] = x;
-    sq[t] = x * x;
+    oarr[t] = bf16_round(v[t]);
+    c0arr[t] = bf16lo(f.c[t]), c1arr[t] = bf16hi(f.c[t]);
+    dk_add2(c0arr[t], c1arr[t], b0, b1);
+  }
+#pragma unroll
+  for (int t = 0; t < QB; t++) {
+    const float prev_o = t > 0 ? oarr[t - 1] : 0.f;
+    const float tail = t > 0 ? __fmul_rn(c1arr[t], prev_o) : 0.f;
+    const float y = d.conv_fma ? __fmaf_rn(c0arr[t], oarr[t], tail) : __fadd_rn(__fmul_rn(c0arr[t], oarr[t]), tail);
+    xarr[t] = __fadd_rn(y, f.resid(t, d.resid));
+    xo[(size_t)t * HID + c] = xarr[t];
+  }
+#pragma unroll
+  for (int t = 0; t < QB; t += 2) {
+    sq[t] = xarr[t], sq[t + 1] = xarr[t + 1];
+    dk_mul2(sq[t], sq[t + 1], xarr[t], xarr[t + 1]);
   }
   const float tot = tile_sum_tok<QB>(sq, sm, ept, ept);
   if (ept < QB) red_add_ssq(reinterpret_cast<long long*>(d.e[1]) + (epoch & 1) * QB + ept, tot);
@@ -260,9 +270,11 @@ __device__ __forceinline__ void finish_silu(const GemvDesc& d, uint32_t mt, int 
     __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(d.e[0]);
     const uint32_t j = mt * HALF + ept;
 #pragma unroll
-    for (int t = 0; t < QB; t++) {
-      const float gt = bf16_round(v[t]), u = sm.xchg[ept * QB + t];
-      out[(size_t)t * INTER + j] = __float2bfloat16(silu_f32(gt) * u);
+    for (int t = 0; t < QB; t += 2) {
+      float g0 = silu_f32(bf16_round(v[t])), g1 = silu_f32(bf16_round(v[t + 1]));
+      dk_mul2(g0, g1, sm.xchg[ept * QB + t], sm.xchg[ept * QB + t + 1]);
+      out[(size_t)t * INTER + j] = __float2bfloat16(g0);
+      out[(size_t)(t + 1) * INTER + j] = __float2bfloat16(g1);
     }
   }
   named_sync(BAR_EPI, NEPI);

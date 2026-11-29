@@ -177,7 +177,7 @@ struct GtMisc {  // at GT_MISC_OFF (<= 2 KB)
   // trip under the weight streams): the descriptor's fields (thread GT_NT - 1), the rows' norm weights (threads < R)
   uint64_t go_act, go_zw, go_ssx;
   float go_eps, go_inv_s;
-  uint32_t go_act_stride, go_zrs;
+  uint32_t go_act_stride, go_zrs, go_act_cfg;
   float go_wn[GT_MAXR];
 };
 static_assert(GT_MISC_OFF + sizeof(GtMisc) <= GT_GZ_OFF, "GtMisc");
@@ -280,7 +280,8 @@ __device__ __forceinline__ uint2 gt_lds2(const void* p) {  // (volatile: re-read
   return v;
 }
 // the swizzled smem layouts: H(r, c) (fp32 index), V(n, k) (bf16 index)
-__device__ __forceinline__ int gt_h(int r, int c) { return r * GT_K + ((((c >> 2) ^ (r & 7)) << 2) | (c & 3)); }
+__device__ __forceinline__ int gt_h_sw(int r) { return ((r & 1) << 2) | (r & 2); }
+__device__ __forceinline__ int gt_h(int r, int c) { return r * GT_K + ((((c >> 2) ^ gt_h_sw(r)) << 2) | (c & 3)); }
 __device__ __forceinline__ int gt_v(int n, int k) { return n * GT_K + (k ^ ((n & 7) << 3)); }
 // d += a b (m16n8k8, tf32 operands, fp32 accumulators)
 __device__ __forceinline__ void gt_mma(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
@@ -446,7 +447,7 @@ __device__ __forceinline__ void gtt_kh_stage(const GdnTDesc& g, const GtItem& it
                                              uint16_t* V, __nv_bfloat16* so, const __nv_bfloat16* sin) {
   int lo, hi;
   gtt_kh_range(it, lo, hi);
-  const uint32_t tok = (epoch + 1) << 1;
+  const uint32_t tok = (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) << 1;
   const uint32_t qpart = g.qw_part, qwt = g.qw_t;
   const float qalpha = g.q_alpha;
 #if defined(MK_GDN_FAST)
@@ -548,7 +549,7 @@ __device__ __forceinline__ void gtt_kh_conv(const GdnTDesc& g, const GtItem& it,
   int lo, hi;
   gtt_kh_range(it, lo, hi);
   uint32_t* const kh = reinterpret_cast<uint32_t*>(g.kh) + (size_t)it.ih * 2 * GT_K * GTTN_KH;
-  const uint32_t tok16 = (epoch + 1) & 0xffffu;
+  const uint32_t tok16 = (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) & 0xffffu;
   auto tap = [&](uint32_t off) { return gt_bfu(*reinterpret_cast<const uint16_t*>(stg + off)); };
 #ifdef MK_KH_V2
   const int nch = hi - lo;
@@ -584,7 +585,7 @@ template <int NM>
 __device__ __forceinline__ void gtt_kh_poll_store(const GdnTDesc& g, const GtItem& it, int pt, int T, uint32_t epoch,
                                                   uint16_t* V, int slot0, int c, float (&sq)[NM]) {
   static_assert(NM == GTTN_KH, "16 nodes");
-  const uint32_t tok16 = (epoch + 1) & 0xffffu;
+  const uint32_t tok16 = (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) & 0xffffu;
 #ifdef MK_KH_V2
   // Coalesced [ih][k4][cc][4]: 4 uint4 loads/thread, 16-byte stride across lanes -> 100% coalesced 128B cache lines!
   const uint32_t* const p = reinterpret_cast<const uint32_t*>(g.kh) + (size_t)it.ih * 2 * GT_K * GTTN_KH + (size_t)pt * 4;
@@ -760,7 +761,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       if (pt < it.R) ms->go_wn[pt] = ld_bf16(reinterpret_cast<const void*>(g.nw), it.v0 + pt);
       if (pt == GT_NT - 1) {
         ms->go_act = g.act, ms->go_zw = g.zw, ms->go_ssx = g.ssx;
-        ms->go_eps = g.eps, ms->go_inv_s = g.inv_s, ms->go_act_stride = g.act_stride, ms->go_zrs = g.zrs;
+        ms->go_eps = g.eps, ms->go_inv_s = g.inv_s, ms->go_act_stride = g.act_stride, ms->go_zrs = g.zrs, ms->go_act_cfg = g.pad[1];
       }
     }
   }
@@ -900,10 +901,14 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         if (!is_q) {  // (keys: warps 4-7)
           const float y = gt_conv(w0, w1, w2, x, wq);
           RP[gt_v(s, pt - GT_Q_THREADS)] = __bfloat16_as_ushort(__float2bfloat16(y));
-          sq[s] = y * y;
+          sq[s] = y;
         }
         w0 = w1, w1 = w2, w2 = x;
       }
+    }
+    if (!is_q) {
+#pragma unroll
+      for (int s = 0; s < NM; s += 2) mul2(sq[s], sq[s + 1], sq[s], sq[s + 1]);
     }
     if (!is_q) gt_warp_sums_n(sq, c, ms->red_p[wp - 4], lane);
     if (has_v) {
@@ -930,9 +935,21 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   // split mode's core (REP) after this block's conv, which needs only the inputs and the window: its inputs' poll
   // then starts at the core's start, not behind the state's copy and pass
   auto state_rows = [&]() {
-    gt_mbar_wait(stg_full, stg_phase);  // the state rows
+    if constexpr (!REP) {
+      if (c > 0) {
+        named_sync(bar, GT_NT);  // order ms->red_p[0..3] from warps 4-7 BEFORE gt_mbar_wait
+        if (pt < c) {
+          const float r_pre =
+              rsqrtf(((ms->red_p[0][pt] + ms->red_p[1][pt]) + (ms->red_p[2][pt] + ms->red_p[3][pt])) + GT_L2_EPS);
+          const float d_pre = exp_tri(ms->gp[pt]);
+          ms->red_p[0][pt] = r_pre;
+          ms->red_p[1][pt] = d_pre;
+        }
+      }
+    }
+    gt_mbar_wait(stg_full, stg_phase);  // the state rows (overlaps rsqrtf + exp_tri!)
     stg_phase ^= 1;
-    if constexpr (!REP) named_sync(bar, GT_NT);  // (REP: each row's pass by its own warp, after its own wait)
+    if constexpr (!REP) named_sync(bar, GT_NT);  // orders both TMA H AND ms->red_p[0..1] in ONE barrier!
 
     // ---- the replay: the previous block's c committed tokens into the state rows, token by token per row as vLLM's
     // recurrence (h *= exp(g); h += b (v - h.k) k, k normed), 4 threads per row; the result into the running state
@@ -945,24 +962,25 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         float4* hr = reinterpret_cast<float4*>(H) + row * (GT_K / 4);
   #pragma unroll
         for (int m = 0; m < 8; m++)
-          h[m] = has_row ? hr[is_first ? qd + 4 * m : (qd + 4 * m) ^ (row & 7)] : make_float4(0.f, 0.f, 0.f, 0.f);
+          h[m] = has_row ? hr[is_first ? qd + 4 * m : (qd + 4 * m) ^ gt_h_sw(row)] : make_float4(0.f, 0.f, 0.f, 0.f);
   #pragma unroll 1
         for (int s = 0; s < c; s++) {
-          const float r =
-              rsqrtf(((ms->red_p[0][s] + ms->red_p[1][s]) + (ms->red_p[2][s] + ms->red_p[3][s])) + GT_L2_EPS);
-          const float d = exp_tri(ms->gp[s]);
+          const float r = ms->red_p[0][s];
+          const float d = ms->red_p[1][s];
           const uint16_t* ks = RP + s * GT_K;
           const int sw = (s & 7) << 3;  // (V's swizzle of slot s)
           float a0 = 0.f, a1 = 0.f;
+          uint2 kbs[8];
   #pragma unroll
-          for (int m = 0; m < 8; m++) {  // h *= decay; the dot with the raw key (times r: the normed key's)
-            const uint2 kb = *reinterpret_cast<const uint2*>(ks + ((4 * (qd + 4 * m)) ^ sw));
-            h[m].x *= d, h[m].y *= d, h[m].z *= d, h[m].w *= d;
+          for (int m = 0; m < 8; m++) {  // h *= decay (FMUL2); cache kb in regs
+            kbs[m] = *reinterpret_cast<const uint2*>(ks + ((4 * (qd + 4 * m)) ^ sw));
+            mul2(h[m].x, h[m].y, d, d);
+            mul2(h[m].z, h[m].w, d, d);
             float& acc = (m & 1) ? a1 : a0;
-            acc = fmaf(h[m].x, bf16lo(kb.x), acc);
-            acc = fmaf(h[m].y, bf16hi(kb.x), acc);
-            acc = fmaf(h[m].z, bf16lo(kb.y), acc);
-            acc = fmaf(h[m].w, bf16hi(kb.y), acc);
+            acc = fmaf(h[m].x, bf16lo(kbs[m].x), acc);
+            acc = fmaf(h[m].y, bf16hi(kbs[m].x), acc);
+            acc = fmaf(h[m].z, bf16lo(kbs[m].y), acc);
+            acc = fmaf(h[m].w, bf16hi(kbs[m].y), acc);
           }
           float hk = a0 + a1;
           hk += __shfl_xor_sync(0xffffffffu, hk, 1);
@@ -970,24 +988,21 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           // the correction times r: the update's factor of the raw key
           const float e = ms->bp[s] * ((has_row ? gt_bfu(RPV[s * GT_MAXR + row]) : 0.f) - hk * r) * r;
   #pragma unroll
-          for (int m = 0; m < 8; m++) {  // (the key re-read: not held in registers across the dot's reduction)
-            const uint2 kb = gt_lds2(ks + ((4 * (qd + 4 * m)) ^ sw));
-            h[m].x = fmaf(e, bf16lo(kb.x), h[m].x);
-            h[m].y = fmaf(e, bf16hi(kb.x), h[m].y);
-            h[m].z = fmaf(e, bf16lo(kb.y), h[m].z);
-            h[m].w = fmaf(e, bf16hi(kb.y), h[m].w);
+          for (int m = 0; m < 8; m++) {  // FFMA2 update without LDS re-read
+            fma2(h[m].x, h[m].y, e, e, bf16lo(kbs[m].x), bf16hi(kbs[m].x));
+            fma2(h[m].z, h[m].w, e, e, bf16lo(kbs[m].y), bf16hi(kbs[m].y));
           }
         }
         // the running state (the start of this block)
         if (has_row && it.has_work && !is_direct && (c > 0 || is_first)) {
           float4* run = reinterpret_cast<float4*>(g.run) + (((size_t)it.hv * GT_V + it.v0 + row) * GT_K) / 4;
   #pragma unroll
-          for (int m = 0; m < 8; m++) run[(qd + 4 * m) ^ (row & 7)] = h[m];
+          for (int m = 0; m < 8; m++) run[(qd + 4 * m) ^ gt_h_sw(row)] = h[m];
         }
         __syncwarp();  // (the row's 4 threads, one warp, have read it: the swizzle permutes within the row)
         if (MODE == 0 && has_row) {
   #pragma unroll
-          for (int m = 0; m < 8; m++) hr[TT == 1 ? qd + 4 * m : (qd + 4 * m) ^ (row & 7)] = h[m];
+          for (int m = 0; m < 8; m++) hr[TT == 1 ? qd + 4 * m : (qd + 4 * m) ^ gt_h_sw(row)] = h[m];
         }
       }
     }
@@ -1034,7 +1049,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     if (REP || g.in_mode == GT_IN_LL) {  // {fp32 part, (epoch + 1) << 1 | part 0 of two}: value = 0 + p0 (+ p1)
       const uint64_t* q0 = reinterpret_cast<const uint64_t*>(g.qw) + (size_t)ch * g.qw_ch;
       const uint64_t* v0 = reinterpret_cast<const uint64_t*>(g.qw) + (size_t)chv * g.qw_ch;
-      const uint32_t tok = (epoch + 1) << 1;
+      const uint32_t tok = (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) << 1;
       // (the descriptor's fields in registers: read inside the loop they are reloaded after every polled load)
       const uint32_t qpart = g.qw_part, qwt = g.qw_t;
       const float qalpha = g.q_alpha;
@@ -1201,7 +1216,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         // 2. Overlap v poll + v_stores + barrier + v conv while sibling SMs' kh outputs travel through L2!
         if (defer_v) {
           if (it.has_work && has_v) gt_poll_v<NM>(reinterpret_cast<const uint64_t*>(g.qw) + (size_t)chv * g.qw_ch, g.qw_part,
-                                                  g.qw_t, g.q_alpha, (epoch + 1) << 1, T, xv);
+                                                  g.qw_t, g.q_alpha, (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) << 1, T, xv);
           v_stores();
           named_sync(bar, GT_NT);  // (both gtt_kh_conv reads of V and v_stores writes of RS complete!)
         } else {
@@ -1256,7 +1271,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       }
       if (defer_v) {  // v's words (this thread's row), then its raw inputs and window for the pairs
         if (it.has_work && has_v) gt_poll_v<NM>(reinterpret_cast<const uint64_t*>(g.qw) + (size_t)chv * g.qw_ch, g.qw_part,
-                                                g.qw_t, g.q_alpha, (epoch + 1) << 1, T, xv);
+                                                g.qw_t, g.q_alpha, (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) << 1, T, xv);
         v_stores();
         named_sync(bar, GT_NT);  // (the v pairs read other threads' rows)
       }
@@ -1478,6 +1493,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         constexpr int HE_STRIDE = GTT_N;
 #endif
         if (tg == 0) {
+          issue_z();
           float e[GTT_N];
           gtt_solve_e(T, rowc, VV, RS, ms, e);
           if (has_row) {
@@ -1494,7 +1510,6 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           issue_z();
         }
         named_sync(bar, GT_NT);
-        if (tg == 0) issue_z();
         float e[GTT_N];
 #ifdef MK_GDN_NOSPILL
 #pragma unroll
@@ -1509,29 +1524,36 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         const float* rs = RS + rowc * GTT_RS;
         const int sw = rowc & 7;
         float x_[4], s_[4];
+        const int t0 = tg, t1 = tg + 4, t2 = tg + 8, t3 = tg + 12;
+        const int c0 = GTT_N + t0, c1 = GTT_N + t1, c2 = GTT_N + t2, c3 = GTT_N + t3;
+        float o0 = (t0 < T) ? rs[(((c0 >> 2) ^ sw) << 2) | (c0 & 3)] : 0.f;
+        float o1 = (t1 < T) ? rs[(((c1 >> 2) ^ sw) << 2) | (c1 & 3)] : 0.f;
+        float o2 = (t2 < T) ? rs[(((c2 >> 2) ^ sw) << 2) | (c2 & 3)] : 0.f;
+        float o3 = (t3 < T) ? rs[(((c3 >> 2) ^ sw) << 2) | (c3 & 3)] : 0.f;
+        mul2(o0, o1, t0 < T ? ms->rq[t0] : 0.f, t1 < T ? ms->rq[t1] : 0.f);
+        mul2(o2, o3, t2 < T ? ms->rq[t2] : 0.f, t3 < T ? ms->rq[t3] : 0.f);
+        mul2(o0, o1, t0 < T ? ms->E[t0] : 0.f, t1 < T ? ms->E[t1] : 0.f);
+        mul2(o2, o3, t2 < T ? ms->E[t2] : 0.f, t3 < T ? ms->E[t3] : 0.f);
+#pragma unroll
+        for (int i = 0; i < GTT_N; i++) {
+          const float ei = e[i];
+          const float m0 = (i <= t0 && t0 < T) ? ms->MN[i][t0] : 0.f;
+          const float m1 = (i <= t1 && t1 < T) ? ms->MN[i][t1] : 0.f;
+          const float m2 = (i <= t2 && t2 < T) ? ms->MN[i][t2] : 0.f;
+          const float m3 = (i <= t3 && t3 < T) ? ms->MN[i][t3] : 0.f;
+          fma2(o0, o1, m0, m1, ei, ei);
+          fma2(o2, o3, m2, m3, ei, ei);
+        }
+        const float o_[4] = {o0, o1, o2, o3};
 #pragma unroll
         for (int k = 0; k < 4; k++) {
           const int t = tg + 4 * k;
-          float o = 0.f;
-          if (t < T) {
-            const int c = GTT_N + t;
-            const float hq = rs[(((c >> 2) ^ sw) << 2) | (c & 3)];
-            o = ms->E[t] * (hq * ms->rq[t]);
-#ifdef MK_GDN_NOSPILL
-            // Constant loop bound i < GTT_N: keeps e[0..15] 100% in registers (kills 11.3M local memory spill sectors!)
-#pragma unroll
-            for (int i = 0; i < GTT_N; i++) {
-              if (i <= t) o = fmaf(ms->MN[i][t], e[i], o);
-            }
-#else
-#pragma unroll 4
-            for (int i = 0; i <= t; i++) o = fmaf(ms->MN[i][t], e[i], o);
-#endif
-            if (dep.dbg_o && has_row) dep.dbg_o[(size_t)t * GT_HV * GT_V + it.hv * GT_V + it.v0 + row] = o;
-          }
-          x_[k] = __uint_as_float(__float_as_uint(bf16_round(o)) & lt_mask(row, it.R) & lt_mask(t, T));
-          s_[k] = x_[k] * x_[k];
+          if (t < T && dep.dbg_o && has_row) dep.dbg_o[(size_t)t * GT_HV * GT_V + it.hv * GT_V + it.v0 + row] = o_[k];
+          x_[k] = __uint_as_float(__float_as_uint(bf16_round(o_[k])) & lt_mask(row, it.R) & lt_mask(t, T));
         }
+        s_[0] = x_[0], s_[1] = x_[1], s_[2] = x_[2], s_[3] = x_[3];
+        mul2(s_[0], s_[1], x_[0], x_[1]);
+        mul2(s_[2], s_[3], x_[2], x_[3]);
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
 #pragma unroll
@@ -1542,7 +1564,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           for (int k = 0; k < 4; k++) ms->gn[wp_in_pair][tg + 4 * k] = s_[k];
         }
         named_sync(bar2 + tg, 64);
-        const uint32_t tok = epoch + 1, tok16 = tok & 0xffffu;
+        const uint32_t tok = g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u), tok16 = tok & 0xffffu;
         uint64_t* ssx = reinterpret_cast<uint64_t*>(ms->go_ssx) + (size_t)it.hv * 3 * GT_SSX_T;
         if (wp_in_pair == 0 && lane < 4) {
           const int t = tg + 4 * lane;
@@ -1573,24 +1595,42 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         const int b = it.v0 + row;
         uint8_t* act = reinterpret_cast<uint8_t*>(ms->go_act) + (size_t)it.hv * GT_CHUNK_B;
         const uint32_t act_stride = ms->go_act_stride;
-        uint8_t* ac = act + (epoch & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
-        uint8_t* nx = act + ((epoch + 1) & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
-        if (has_row) {
+        uint8_t* ac = act + ring3_cur(ms->go_act_cfg, epoch) * act_stride + (b >> 4) * B_GS + (b & 15);
+        uint8_t* nx = act + ring3_nxt(ms->go_act_cfg, epoch) * act_stride + (b >> 4) * B_GS + (b & 15);
+        float rstd_l = 0.f;
+        if (ptk < T) {
+          const float own_sum = ms->gn[0][ptk] + ms->gn[1][ptk];
+          const float v1 = px[ptk], v2 = px[GTT_N + ptk];
+          const float p0 = it.rb == 0 ? own_sum : v1, p1 = it.rb == 0 ? v1 : it.rb == 1 ? own_sum : v2,
+                      p2 = it.rb == 2 ? own_sum : v2;
+          rstd_l = rsqrt_tri(((p0 + p1) + p2) * (1.0f / GNORM_N) + eps);
+        }
+        float rstd4[4];
 #pragma unroll
-          for (int k = 0; k < 4; k++) {
-            const int t = tg + 4 * k;
-            if (t < T) {
-              const float own_sum = ms->gn[0][t] + ms->gn[1][t];
-              const float v1 = px[t], v2 = px[GTT_N + t];
-              const float p0 = it.rb == 0 ? own_sum : v1, p1 = it.rb == 0 ? v1 : it.rb == 1 ? own_sum : v2,
-                          p2 = it.rb == 2 ? own_sum : v2;
-              const float rstd = rsqrt_tri(((p0 + p1) + p2) / GNORM_N + eps);
-              const float zz = (REP || zw) ? bf16lo(zr[k]) : z_[k];
-              const float y = bf16_round(((x_[k] * rstd) * wn) * (zz * sigmoid_triton(zz)));
-              const float q = fminf(fmaxf(y * inv_s, -E4M3_MAX), E4M3_MAX);
-              ac[t * 16] = (uint8_t)(f32x2_to_e4m3x2(q, 0.f) & 0xffu);
+        for (int k = 0; k < 4; k++) rstd4[k] = __shfl_sync(0xffffffffu, rstd_l, k);
+        if (has_row) {
+          float nx_[4] = {x_[0], x_[1], x_[2], x_[3]};
+          mul2(nx_[0], nx_[1], rstd4[0], rstd4[1]);
+          mul2(nx_[2], nx_[3], rstd4[2], rstd4[3]);
+          mul2(nx_[0], nx_[1], wn, wn);
+          mul2(nx_[2], nx_[3], wn, wn);
+#pragma unroll
+          for (int k = 0; k < 4; k += 2) {
+            const int t0 = tg + 4 * k, t1 = tg + 4 * (k + 1);
+            float z0 = (t0 < T) ? ((REP || zw) ? bf16lo(zr[k]) : z_[k]) : 0.f;
+            float z1 = (t1 < T) ? ((REP || zw) ? bf16lo(zr[k + 1]) : z_[k + 1]) : 0.f;
+            float g0 = z0, g1 = z1;
+            mul2(g0, g1, sigmoid_triton(z0), sigmoid_triton(z1));
+            float y0 = nx_[k], y1 = nx_[k + 1];
+            mul2(y0, y1, g0, g1);
+            y0 = bf16_round(y0), y1 = bf16_round(y1);
+            mul2(y0, y1, inv_s, inv_s);
+            if (t0 < T) ac[t0 * 16] = (uint8_t)(f32x2_to_e4m3x2(fminf(fmaxf(y0, -E4M3_MAX), E4M3_MAX), 0.f) & 0xffu);
+            if (t1 < T) ac[t1 * 16] = (uint8_t)(f32x2_to_e4m3x2(fminf(fmaxf(y1, -E4M3_MAX), E4M3_MAX), 0.f) & 0xffu);
+            if (act_stride && !(row & 1)) {
+              *reinterpret_cast<uint16_t*>(nx + t0 * 16) = SENTINEL_PAIR;
+              *reinterpret_cast<uint16_t*>(nx + t1 * 16) = SENTINEL_PAIR;
             }
-            if (act_stride && !(row & 1)) *reinterpret_cast<uint16_t*>(nx + t * 16) = SENTINEL_PAIR;
           }
         }
       }
@@ -1639,7 +1679,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       // out_proj's gated RMSNorm and FP8 operand (GT_GNORM): x = bf16(o), the item's per-token sums of squares (warps
       // 0-1) published and the head's three items' polled (rb 0, 1, 2), z of the rows (in_proj_z's words; layer 0: the
       // qkvz sums); y = bf16((x rstd) w (z sigmoid z)), its e4m3 code of y / s_in into out_proj's B layout (row pairs)
-      const uint32_t tok = epoch + 1;
+      const uint32_t tok = g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u);
       const int b = it.v0 + row;  // (the row's byte in its head's chunk: 16-byte group b / 16 of each token row)
       // the rows' z, loaded first (in flight during the sums and the partials' exchange)
       const int chz = it.hv * GT_V + it.v0 + rowc;
@@ -1696,7 +1736,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       const float wn = ms->go_wn[rowc], eps = ms->go_eps, inv_s = ms->go_inv_s;
       uint8_t* act = reinterpret_cast<uint8_t*>(ms->go_act) + (size_t)it.hv * GT_CHUNK_B;
       const uint32_t act_stride = ms->go_act_stride;
-      uint8_t* ac = act + (epoch & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
+      uint8_t* ac = act + ring3_cur(ms->go_act_cfg, epoch) * act_stride + (b >> 4) * B_GS + (b & 15);
       // the codes of the T tokens computed without a branch (four per word), then stored one byte per row: no row-pair
       // shuffle, whose convergence check per token kept the tokens' chains apart
       uint32_t cw[NM / 4];
@@ -1790,7 +1830,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           if (t < T) ac[t * 16] = (uint8_t)(cw[t >> 2] >> (8 * (t & 3)));
       }
       if (act_stride && has_row && !(row & 1)) {  // the next launch's copy back to 0xFF (every row: its T is unknown)
-        uint8_t* nx = act + ((epoch + 1) & 1) * act_stride + (b >> 4) * B_GS + (b & 15);
+        uint8_t* nx = act + ring3_nxt(ms->go_act_cfg, epoch) * act_stride + (b >> 4) * B_GS + (b & 15);
 #pragma unroll
         for (int t = 0; t < B_NT; t++) *reinterpret_cast<uint16_t*>(nx + t * 16) = SENTINEL_PAIR;  // (B's rows)
       }
@@ -1853,7 +1893,7 @@ __device__ __forceinline__ void gtt_gnorm_codes(int T, int R, int v0, int hv, in
   constexpr float E4M3_MAX = 448.f;
   const float eps = ms->go_eps, inv_s = ms->go_inv_s;
   (void)eps;
-  uint8_t* const act = reinterpret_cast<uint8_t*>(ms->go_act) + (size_t)hv * GT_CHUNK_B + (epoch & 1) * ms->go_act_stride;
+  uint8_t* const act = reinterpret_cast<uint8_t*>(ms->go_act) + (size_t)hv * GT_CHUNK_B + ring3_cur(ms->go_act_cfg, epoch) * ms->go_act_stride;
 #pragma unroll
   for (int k = 0; k < 64 * GTT_N / GT_NT; k++) {
     const int j = pt + k * GT_NT, row = j / GTT_N, t = j % GTT_N;
@@ -1983,7 +2023,7 @@ __device__ __forceinline__ void gdn_t_finish(
       if (is_direct && row < it.R) {  // (run's layout: swizzled, by the rows' threads)
         float4* run = reinterpret_cast<float4*>(reinterpret_cast<float*>(g.run) + ((size_t)it.hv * GT_V + it.v0 + row) * GT_K);
 #pragma unroll
-        for (int m = 0; m < 8; m++) run[(qd + 4 * m) ^ (row & 7)] = reinterpret_cast<const float4*>(H + row * GT_K)[qd + 4 * m];
+        for (int m = 0; m < 8; m++) run[(qd + 4 * m) ^ gt_h_sw(row)] = reinterpret_cast<const float4*>(H + row * GT_K)[qd + 4 * m];
       }
       if (pt == 0) {
         const size_t off = ((size_t)it.hv * GT_V + it.v0) * GT_K;
@@ -1994,7 +2034,7 @@ __device__ __forceinline__ void gdn_t_finish(
       float4 h[8];
 #pragma unroll
       for (int m = 0; m < 8; m++)
-        h[m] = reinterpret_cast<const float4*>(H + row * GT_K)[hnat ? qd + 4 * m : (qd + 4 * m) ^ (row & 7)];
+        h[m] = reinterpret_cast<const float4*>(H + row * GT_K)[hnat ? qd + 4 * m : (qd + 4 * m) ^ gt_h_sw(row)];
 #pragma unroll 1
       for (int i = 0; i < j; i++) {
         const float d = exp_tri(ms->g[i]), e = er[i], r = ms->rk[i];
@@ -2011,7 +2051,7 @@ __device__ __forceinline__ void gdn_t_finish(
       if (is_direct) {  // the running state: after the block (swizzled)
         float4* run = reinterpret_cast<float4*>(reinterpret_cast<float*>(g.run) + off);
 #pragma unroll
-        for (int m = 0; m < 8; m++) run[(qd + 4 * m) ^ (row & 7)] = h[m];
+        for (int m = 0; m < 8; m++) run[(qd + 4 * m) ^ gt_h_sw(row)] = h[m];
       }
       if (cy.bnd) {  // (direct: bnd = j)
         float4* dst = reinterpret_cast<float4*>(reinterpret_cast<float*>(g.ssm_state) + slot * g.ssm_slot_stride + off);

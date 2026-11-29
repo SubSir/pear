@@ -346,4 +346,18 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+
+__device__ __forceinline__ void dk_add2(float& a, float& b, float c, float d) {
+  const float2 r = __fadd2_rn(make_float2(a, b), make_float2(c, d));
+  a = r.x, b = r.y;
+}
+__device__ __forceinline__ void dk_mul2(float& a, float& b, float c, float d) {
+  const float2 r = __fmul2_rn(make_float2(a, b), make_float2(c, d));
+  a = r.x, b = r.y;
+}
+__device__ __forceinline__ void dk_fma2(float& a, float& b, float x, float y, float u, float v) {
+  const float2 r = __ffma2_rn(make_float2(x, y), make_float2(u, v), make_float2(a, b));
+  a = r.x, b = r.y;
+}
+
 }  // namespace dk

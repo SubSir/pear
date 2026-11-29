@@ -32,7 +32,7 @@ struct GtMisc16 {
   uint8_t cidx[GTT_N][4];  // node t's conv taps (3 up .. its parent): 3 + node, or the window's entry 3 + depth
   uint64_t go_act, go_zw, go_ssx;
   float go_eps, go_inv_s;
-  uint32_t go_act_stride, go_zrs;
+  uint32_t go_act_stride, go_zrs, go_act_cfg;
   float go_wn[GT_MAXR];
 };
 // smem (the 40 KB staging buffer): H [44][128] fp32 (gdn_t.cuh), GtMisc16, V [32][128] bf16 (keys at slots 0..15,
@@ -175,12 +175,18 @@ __device__ __forceinline__ void gtt_rows_mma(int T, const float* H, const uint16
   }
   const int ck = 8 * half + 2 * tg, cq = GTT_N + ck;
   if (r0 < GTT_RS_ROWS) {
-    *reinterpret_cast<float2*>(RS + gtt_rs(r0, ck)) = make_float2(dk[0][0] + dk[1][0], dk[0][1] + dk[1][1]);
-    *reinterpret_cast<float2*>(RS + gtt_rs(r0, cq)) = make_float2(dq[0][0] + dq[1][0], dq[0][1] + dq[1][1]);
+    float k0 = dk[0][0], k1 = dk[0][1], q0 = dq[0][0], q1 = dq[0][1];
+    add2(k0, k1, dk[1][0], dk[1][1]);
+    add2(q0, q1, dq[1][0], dq[1][1]);
+    *reinterpret_cast<float2*>(RS + gtt_rs(r0, ck)) = make_float2(k0, k1);
+    *reinterpret_cast<float2*>(RS + gtt_rs(r0, cq)) = make_float2(q0, q1);
   }
   if (r1 < GTT_RS_ROWS) {
-    *reinterpret_cast<float2*>(RS + gtt_rs(r1, ck)) = make_float2(dk[0][2] + dk[1][2], dk[0][3] + dk[1][3]);
-    *reinterpret_cast<float2*>(RS + gtt_rs(r1, cq)) = make_float2(dq[0][2] + dq[1][2], dq[0][3] + dq[1][3]);
+    float k0 = dk[0][2], k1 = dk[0][3], q0 = dq[0][2], q1 = dq[0][3];
+    add2(k0, k1, dk[1][2], dk[1][3]);
+    add2(q0, q1, dq[1][2], dq[1][3]);
+    *reinterpret_cast<float2*>(RS + gtt_rs(r1, ck)) = make_float2(k0, k1);
+    *reinterpret_cast<float2*>(RS + gtt_rs(r1, cq)) = make_float2(q0, q1);
   }
 }
 

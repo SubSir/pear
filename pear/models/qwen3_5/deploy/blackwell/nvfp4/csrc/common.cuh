@@ -9,6 +9,18 @@
 
 namespace mk {
 
+// General 3-slot ring indexing for pooled per-layer transient buffers (works for ANY layer count K >= 1).
+// cfg = (i % 3) | ((K % 3) << 2) | 16; if bit 4 is 0, falls back to legacy 2-slot (epoch & 1) / ((epoch & 1) ^ 1).
+__device__ __forceinline__ uint32_t ring3_cur(uint32_t cfg, uint32_t epoch) {
+  if (!(cfg & 16u)) return epoch & 1u;
+  return (epoch * ((cfg >> 2) & 3u) + (cfg & 3u)) % 3u;
+}
+__device__ __forceinline__ uint32_t ring3_nxt(uint32_t cfg, uint32_t epoch) {
+  if (!(cfg & 16u)) return (epoch & 1u) ^ 1u;
+  const uint32_t c = ring3_cur(cfg, epoch);
+  return c == 2u ? 0u : c + 1u;
+}
+
 // The GEMV width: B's rows, the MMAs' N (schedule.py B_NT). B is K-major no-swizzle core matrices [16-byte K group]
 // [B_NT rows][16 bytes]: its K groups B_GS bytes apart (the descriptor's LBO), its 8-row core matrices 128 bytes apart
 // (SBO). The per-token code (epilogue, prologue, activations: megakernel.cu NT) stays at 8-row sub-blocks.

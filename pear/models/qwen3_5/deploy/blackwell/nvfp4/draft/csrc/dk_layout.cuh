@@ -80,7 +80,7 @@ constexpr int NSUB = 8;        // timestamps per instruction and role: its start
 #ifdef DK_RING_STAGES  // (a host kernel's ring: its stage count, DK_RING_STRIDE its slots' stride)
 constexpr int NSTAGE = DK_RING_STAGES;
 #else
-constexpr int NSTAGE = 8;
+constexpr int NSTAGE = 7;
 #endif
 constexpr int A_BYTES = TILE_M * CHUNK;              // 16 KB of weights per stage (SW128)
 constexpr int SFA_BYTES = TILE_M * SF_CHUNK;         // NVFP4: the stage's weight-scale atoms, after its weights
@@ -95,9 +95,9 @@ static_assert(STAGE_BYTES % 1024 == 0, "SW128 stages");
 // the B buffer: a GEMV's B operand for the SM's K band, built once per op: per chunk a tile of codes [n rows][128 B]
 // (SW128) and the rows' scales [n rows][SF_CHUNK]; between GEMVs the workers' scratch (attention, selector)
 #ifdef DK_BBUF_EXTRA
-constexpr int BBUF_BYTES = 67584 + DK_BBUF_EXTRA;
+constexpr int BBUF_BYTES = 73728 + DK_BBUF_EXTRA;
 #else
-constexpr int BBUF_BYTES = 67584;
+constexpr int BBUF_BYTES = 73728;
 #endif
 constexpr int BBUF_CHUNKS = 64;  // B chunk tiles (BSlots' bits)
 constexpr uint32_t PACE_NS = 64;                         // the producer's poll interval on the gate word (epi_rel)

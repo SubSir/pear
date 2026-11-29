@@ -48,7 +48,7 @@ class BlackwellNvfp4T16Extension(CudaExtension):
         "-DREG_LO_VAL=64",
         "-DREG_EPI_VAL=144",
         "-DREG_HI_VAL=152",
-        "-DSHARED_B_REPOLL_NS_VAL=320",
+        "-DSHARED_B_REPOLL_NS_VAL=384",
         "-DMK_GDN_OPT",
         "-DMK_GDN_KH",
         "-DMK_OUTLINE",

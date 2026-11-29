@@ -468,7 +468,7 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
     if (d.kind == KIND_NVFP4 && d.epi != E_LOGITS) {  // (the LM head's logits apply alpha to the tile's sums)
 #pragma unroll
-      for (int i = 0; i < N; i++) v[i] *= d.alpha;
+      for (int i = 0; i < N; i += 2) dk_mul2(v[i], v[i + 1], d.alpha, d.alpha);
     }
     // (no reduction round for qkv: the attention items sum its slots)
     const bool is_qkv_part = N == NB && d.epi == E_QKV;

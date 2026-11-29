@@ -724,6 +724,8 @@ class DecodeStep:
             ba_ctr, ba_desc = schedule.add_gemv(
                 w=ba_bytes, kind=Kind.BF16, dep=dep, alpha=1.0, gs=1.0, is_exact=True, **gemv_args
             )
+            if TREE_N >= 16:
+                self.pre_at = schedule.mark()  # overlap Layer 0 OP_GDNT_PRE replay with in_proj MMA/epilogue (-15 us GDN_CORE)
             return ba_ctr, [proj_desc, ba_desc]  # ba_ctr completes after proj_ctr on every SM
 
         # in_proj_qkv (the rows the core reads; its sums as tagged words per K part, its prologue leaving the normed
@@ -816,9 +818,11 @@ class DecodeStep:
         assert conv_state.stride(1) == conv_dim and conv_state.stride(2) == 1
         assert ssm_state[0].is_contiguous(), "a slot's recurrent state [heads][v][k]"
 
-        core_output = torch.zeros(NT, GDN_HV * GDN_V, dtype=torch.bfloat16, device=device)
-        # the core's output as tagged words (gdn_t.cuh ll: a bf16 pair each)
-        tagged_output = torch.zeros(NT, GDN_HV * GDN_V // 2, dtype=torch.int64, device=device)
+        if not hasattr(schedule, "_shared_gdn_out"):
+            schedule._shared_gdn_out = torch.zeros(NT, GDN_HV * GDN_V, dtype=torch.bfloat16, device=device)
+            schedule._shared_gdn_ll = torch.zeros(NT, GDN_HV * GDN_V // 2, dtype=torch.int64, device=device)
+        core_output = schedule._shared_gdn_out
+        tagged_output = schedule._shared_gdn_ll
         # (the first layer: b / a and the qkvz sums from ops; the later ones: see in_proj)
         is_first = len(in_proj_outputs) == 2
         group = self.mamba_groups.index(core.group)
@@ -860,7 +864,7 @@ class DecodeStep:
             step=record_ptr + self.INT32_BYTES * SR_GDNT,
             group=group,
             gnorm=gated_norm,
-            pre_at=None if is_first else self.pre_at,
+            pre_at=self.pre_at,
             **ba_source,
         )
 
@@ -872,7 +876,7 @@ class DecodeStep:
             alpha=out_proj.alpha,
             gs=out_proj.input_scale,
             pro=Pro.ACT,
-            in0=out_proj_operand,
+            in0=gated_norm["act"],
             act_stride=GDN_HV * CHUNK_B,
             is_exact=True,
             val=True,

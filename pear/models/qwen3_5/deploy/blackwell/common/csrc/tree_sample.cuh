@@ -103,7 +103,7 @@ __device__ void tree_phase_a(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs&
     g.sync();  // (sh.is_last_chunk; rows[r] by thread 0; every thread past the chunk's wait on sh.bar)
     // (the SM's next item initializes sh.bar again: B = 16 runs two items an SM)
     if (g.tid == 0) asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(smem_u32(&sh.bar)) : "memory");
-    if (sh.is_last_chunk && g.tid < TB_K) {
+    if (sh.is_last_chunk && g.tid < TB_K && ta.tb->node[r].nchild != 0) {
       const SsRow o = ss_load_row(&a.rows[r]);
       const int32_t t = __ldcg(&ta.tb->child[r].cand[g.tid]);
       const float x = ss_target(a, r, t);
@@ -210,7 +210,8 @@ __device__ void tree_phase_b(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs&
 #pragma unroll 1
     for (int c = 0; c < ncs; c++)
       if (ts.cs_tok[c] == t) rl = ts.cs_lr[c];
-    const unsigned long long k = lp_key(fmaxf(rl + ss_gumbel(key, t), -INFINITY), (uint32_t)t) & lp_wide(lp_lt(t, e1));
+    const float gv = (rl == -INFINITY) ? -INFINITY : fmaxf(rl + ss_gumbel(key, t), -INFINITY);
+    const unsigned long long k = lp_key(gv, (uint32_t)t) & lp_wide(lp_lt(t, e1));
     best_key = k > best_key ? k : best_key;
   }
   TREE_STAMP(6);

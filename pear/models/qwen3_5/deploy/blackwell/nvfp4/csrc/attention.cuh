@@ -342,14 +342,15 @@ __device__ __forceinline__ void qk_norm_rope(const float (&x)[8], const float* r
 #pragma unroll
   for (int i = 0; i < 8; i++) ss = fmaf(x[i], x[i], ss);
   ss = warp_sum(ss);
-  const float rs = rsqrt_tri(ss / NORM_N + eps);
+  const float rs = rsqrt_tri(ss * (1.0f / NORM_N) + eps);
   const uint4 wv = nw[wsel * 32 + lane];
   const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
   float y[8];
 #pragma unroll
   for (int i = 0; i < 4; i++) {
-    y[2 * i] = (x[2 * i] * rs) * (bf16lo(wu[i]) + 1.0f);
-    y[2 * i + 1] = (x[2 * i + 1] * rs) * (bf16hi(wu[i]) + 1.0f);
+    y[2 * i] = x[2 * i], y[2 * i + 1] = x[2 * i + 1];
+    mul2(y[2 * i], y[2 * i + 1], rs, rs);
+    mul2(y[2 * i], y[2 * i + 1], bf16lo(wu[i]) + 1.0f, bf16hi(wu[i]) + 1.0f);
   }
   float p[8];
 #pragma unroll
@@ -896,7 +897,11 @@ __device__ void attn_split(
           tc_ld_x32(tl + ATT_T_O + 128 * hk + 32 * ch, v);
           tc_wait_ld();
 #pragma unroll
-          for (int i = 0; i < 32; i++) v[i] = __float_as_uint(__uint_as_float(v[i]) * al);
+          for (int i = 0; i < 32; i += 2) {
+            float f0 = __uint_as_float(v[i]), f1 = __uint_as_float(v[i + 1]);
+            mul2(f0, f1, al, al);
+            v[i] = __float_as_uint(f0), v[i + 1] = __float_as_uint(f1);
+          }
           tc_st_x32(tl + ATT_T_O + 128 * hk + 32 * ch, v);
         }
         tc_wait_st();
@@ -917,8 +922,10 @@ __device__ void attn_split(
         const float mz = has_max ? m_run : INFINITY;
 #pragma unroll
         for (int c2 = 0; c2 < 16; c2++) {
-          const float p0 = exp2_approx(__fmul_rn(__uint_as_float(sv[2 * c2]), sc) - mz);
-          const float p1 = exp2_approx(__fmul_rn(__uint_as_float(sv[2 * c2 + 1]), sc) - mz);
+          float s0 = __uint_as_float(sv[2 * c2]), s1 = __uint_as_float(sv[2 * c2 + 1]);
+          mul2(s0, s1, sc, sc);
+          const float p0 = exp2_approx(s0 - mz);
+          const float p1 = exp2_approx(s1 - mz);
           sum4[c2 & 3] += p0 + p1;
           pk[c2] = pack_bf16x2(p0, p1);
         }
@@ -1092,8 +1099,10 @@ __device__ void attn_combine(
     g0[k] = 0.f, g1[k] = 0.f;
     if (t < T && !is_dry_run) {
       const float2 gg = __ldcg(reinterpret_cast<const float2*>(qkv_acc + (size_t)t * ATT_QKV + qh * 2 * ATT_D + ATT_D + dim));
-      g0[k] = bf16_round(qkv_alpha * gg.x);
-      g1[k] = bf16_round(qkv_alpha * gg.y);
+      float gx = gg.x, gy = gg.y;
+      mul2(gx, gy, qkv_alpha, qkv_alpha);
+      g0[k] = bf16_round(gx);
+      g1[k] = bf16_round(gy);
     }
   }
   const uint32_t cn = att_cnt[AC_PRO_COMBINES];  // this SM's combine copies so far (the copy barrier's phase)
@@ -1190,29 +1199,17 @@ __device__ void attn_combine(
 #pragma unroll
       for (int q = 0; q < 4; q++) {
         if (wa[q] != 0.f) {
-          if (q & 1) {
-            P0a = fmaf(wa[q], bf16lo(owa[q]), P0a);
-            P1a = fmaf(wa[q], bf16hi(owa[q]), P1a);
-          } else {
-            O0[0] = fmaf(wa[q], bf16lo(owa[q]), O0[0]);
-            O1[0] = fmaf(wa[q], bf16hi(owa[q]), O1[0]);
-          }
+          if (q & 1) fma2(P0a, P1a, wa[q], wa[q], bf16lo(owa[q]), bf16hi(owa[q]));
+          else fma2(O0[0], O1[0], wa[q], wa[q], bf16lo(owa[q]), bf16hi(owa[q]));
         }
         if (wb[q] != 0.f) {
-          if (q & 1) {
-            P0b = fmaf(wb[q], bf16lo(owb[q]), P0b);
-            P1b = fmaf(wb[q], bf16hi(owb[q]), P1b);
-          } else {
-            O0[1] = fmaf(wb[q], bf16lo(owb[q]), O0[1]);
-            O1[1] = fmaf(wb[q], bf16hi(owb[q]), O1[1]);
-          }
+          if (q & 1) fma2(P0b, P1b, wb[q], wb[q], bf16lo(owb[q]), bf16hi(owb[q]));
+          else fma2(O0[1], O1[1], wb[q], wb[q], bf16lo(owb[q]), bf16hi(owb[q]));
         }
       }
     }
-    O0[0] += P0a;
-    O1[0] += P1a;
-    O0[1] += P0b;
-    O1[1] += P1b;
+    add2(O0[0], O1[0], P0a, P1a);
+    add2(O0[1], O1[1], P0b, P1b);
   } else
 #endif
   {
@@ -1315,8 +1312,11 @@ __device__ void attn_combine(
     if (t >= T || is_dry_run) continue;
     // the o_proj's operand, 2 dims per 16-bit store, in its B layout by absolute chunk (megakernel.cu PRO_ACT): value
     // D of row t at chunk D / 128 ([16-byte group][B_NT rows][16 bytes])
-    const float v0 = fminf(fmaxf(bf16_round(O0[k] / Ls[k]) * sigmoid_triton(g0[k]) * inv_s, -E4M3_MAX), E4M3_MAX);
-    const float v1 = fminf(fmaxf(bf16_round(O1[k] / Ls[k]) * sigmoid_triton(g1[k]) * inv_s, -E4M3_MAX), E4M3_MAX);
+    float q0 = bf16_round(O0[k] / Ls[k]), q1 = bf16_round(O1[k] / Ls[k]);
+    mul2(q0, q1, sigmoid_triton(g0[k]), sigmoid_triton(g1[k]));
+    mul2(q0, q1, inv_s, inv_s);
+    const float v0 = fminf(fmaxf(q0, -E4M3_MAX), E4M3_MAX);
+    const float v1 = fminf(fmaxf(q1, -E4M3_MAX), E4M3_MAX);
     const uint32_t D = qh * ATT_D + dim, b = D % 128;
     *reinterpret_cast<uint16_t*>(act + (D / 128) * (B_NT * 128) + (b / 16) * B_GS + t * 16 + b % 16) =
         (uint16_t)f32x2_to_e4m3x2(v0, v1);

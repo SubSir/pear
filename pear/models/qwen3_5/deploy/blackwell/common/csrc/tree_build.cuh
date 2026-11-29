@@ -141,4 +141,149 @@ __device__ inline void tree_build(const float* scores, const float* noise, const
   if (lane == 0) tb->n = n_nodes;
 }
 
+
+// Parallel precomputation scratch for tree_build_mt (fits inside 2 * SEL_ROWS * SEL_ROW = 118 KB of ring):
+// All 1 + (ns-1)*16 (<= 97) rows precomputed in parallel by 16 half-warps (256 threads), plus skips duplicate expf/div
+// when temp == 0 or temp == 1.0f, plus parallel ChildRow writes across all 16 half-warps (100% bit-exact).
+constexpr int TB_MAX_ROWS = TB_MAX_DEPTH * TB_K;  // 112
+struct TreeBuildMtSmem {
+  float sp[TB_MAX_ROWS][TB_K];    // 7168 B
+  float qo[TB_MAX_ROWS][TB_K];    // 7168 B
+  uint8_t so[TB_MAX_ROWS][TB_K];  // 1792 B
+  uint8_t nidx[TB_MAX_NODES];
+  uint16_t mask[TB_MAX_NODES];
+  uint8_t first[TB_MAX_NODES];
+  uint8_t row_of[TB_MAX_NODES];   // build node k -> precomputed row index (s * TB_K + rs)
+};
+
+__device__ __forceinline__ int tb_rank16_hw(float v, int lane_in_hw) {
+  int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+#pragma unroll
+  for (int j = 0; j < TB_K; j += 4) {
+    const float o0 = __shfl_sync(0xffffffffu, v, j + 0, TB_K);
+    const float o1 = __shfl_sync(0xffffffffu, v, j + 1, TB_K);
+    const float o2 = __shfl_sync(0xffffffffu, v, j + 2, TB_K);
+    const float o3 = __shfl_sync(0xffffffffu, v, j + 3, TB_K);
+    r0 += (o0 > v) || (o0 == v && (j + 0) < lane_in_hw);
+    r1 += (o1 > v) || (o1 == v && (j + 1) < lane_in_hw);
+    r2 += (o2 > v) || (o2 == v && (j + 2) < lane_in_hw);
+    r3 += (o3 > v) || (o3 == v && (j + 3) < lane_in_hw);
+  }
+  return (r0 + r1) + (r2 + r3);
+}
+__device__ __forceinline__ float tb_max16_hw(float v) {
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o, TB_K));
+  return v;
+}
+__device__ __forceinline__ float tb_sum16_hw(float v) {
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, TB_K);
+  return v;
+}
+
+__device__ inline void tree_build_mt(const float* scores, const float* noise, const int64_t* cand, int64_t anchor,
+                                     float temp, int ns, TreeBuildMtSmem& sm, TreeBuf* tb, int pt, int nwt, int bar,
+                                     bool is_dry_run = false) {
+  const int n_nodes = is_dry_run ? 2 : min(*(volatile const int32_t*)&tb->budget, TB_MAX_NODES);
+  const bool is_chain = is_dry_run ? false : (*(volatile const int32_t*)&tb->shape == TREE_SHAPE_CHAIN);
+  const float qt = temp != 0.0f ? temp : 1.0f;
+  const bool same_q = (qt == 1.0f);  // true for BOTH T=1.0 and T=0.0 (greedy): identical softmax!
+  const int hw = pt >> 4;
+  const int nhw = nwt >> 4;
+  const int c = pt & (TB_K - 1);
+  // Step 0 only uses row 0; steps 1..ns-1 can use any rs in 0..15 -> total 1 + (ns-1)*16 = 97 rows
+  const int total_rows = is_dry_run ? nhw : (1 + max(ns - 1, 0) * TB_K);
+  const int loop_rows = (total_rows + 1) & ~1;
+  for (int idx = hw; idx < loop_rows; idx += nhw) {
+    const bool valid = idx < total_rows;
+    const int vidx = valid ? idx : 0;
+    const int s = vidx == 0 ? 0 : 1 + (vidx - 1) / TB_K;
+    const int rs = vidx == 0 ? 0 : (vidx - 1) % TB_K;
+    const int row_id = s * TB_K + rs;
+    const float xu = scores[row_id * TB_K + c];
+    const float mu = tb_max16_hw(xu);
+    const float eu = expf(xu - mu);
+    const float pu = eu * __frcp_rn(tb_sum16_hw(eu));
+    const int pos_u = tb_rank16_hw(xu, c);
+    const float ys = temp != 0.0f ? __fadd_rn((temp == 1.0f ? xu : tb_div_full(xu, temp)), noise[s * TB_K + c]) : xu;
+    const int pos_s = temp != 0.0f ? tb_rank16_hw(ys, c) : pos_u;
+    float qs = pu;
+    if (!same_q) {
+      const float xq = xu * __frcp_rn(qt);
+      const float ms = tb_max16_hw(xq);
+      const float es = expf(xq - ms);
+      qs = es * __frcp_rn(tb_sum16_hw(es));
+    }
+    if (!is_dry_run && valid) {
+      sm.sp[row_id][pos_u] = pu;
+      sm.so[row_id][pos_s] = (uint8_t)c;
+      sm.qo[row_id][pos_s] = qs;
+    }
+  }
+  if (!is_dry_run) asm volatile("bar.sync %0, %1;" ::"r"(bar), "r"(nwt) : "memory");
+  if (pt < 32) {
+    const int lane = pt;
+    TreeNode* nodes = tb->node;
+    int depth = 0, cs = 0, nch = 0, par = -1, rank = 0, row_id = 0;
+    float score = 1.0f;
+    uint32_t rpath = 0u;
+    if (lane == 0 && !is_dry_run) sm.row_of[0] = 0;
+#pragma unroll 1
+    for (int n = 1; n < n_nodes; n++) {
+      const bool can = (is_chain ? lane == n - 1 : lane < n) && depth < ns && nch < TB_K;
+      const float f = can ? score * (is_dry_run ? 0.5f : sm.sp[row_id][min(nch, TB_K - 1)]) : -1.0f;
+      float best = f;
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o, 16));
+      const int j = __ffs(__ballot_sync(0xffffffffu, can && f == best) & 0xffffu) - 1;
+      const int r = __shfl_sync(0xffffffffu, nch, j, 16), d = __shfl_sync(0xffffffffu, depth, j, 16) + 1;
+      const int j_row = __shfl_sync(0xffffffffu, row_id, j, 16);
+      const uint32_t pp = __shfl_sync(0xffffffffu, rpath, j, 16);
+      const int nsamp = is_dry_run ? 0 : sm.so[j_row][r];
+      const int new_row = d < ns ? d * TB_K + nsamp : 0;
+      if (lane == j) nch++;
+      if (lane == n) {
+        depth = d, cs = nsamp, par = j, rank = r, score = best, rpath = (pp << 4) | (uint32_t)r;
+        row_id = new_row;
+        if (!is_dry_run) sm.row_of[n] = (uint8_t)new_row;
+      }
+      __syncwarp();
+    }
+    const uint32_t key = ((uint32_t)depth << 28) | (rpath << (4 * (TB_MAX_DEPTH - depth)));
+    int bfs = 0;
+#pragma unroll
+    for (int j = 0; j < TB_MAX_NODES; j++) {
+      const uint32_t o = __shfl_sync(0xffffffffu, key, j, 16);
+      bfs += j < n_nodes && o < key;
+    }
+    if (lane < n_nodes && !is_dry_run) sm.nidx[lane] = (uint8_t)bfs;
+    __syncwarp();
+    const int pb = (par < 0 || is_dry_run) ? -1 : sm.nidx[par];
+    if (lane < n_nodes && rank == 0 && par >= 0 && !is_dry_run) sm.first[pb] = (uint8_t)bfs;
+    if (lane < n_nodes && nch == 0 && !is_dry_run) sm.first[bfs] = 0;
+#pragma unroll 1
+    for (int d = 0; d <= ns; d++) {
+      if (lane < n_nodes && depth == d && !is_dry_run) sm.mask[bfs] = (uint16_t)((d == 0 ? 0u : sm.mask[pb]) | (1u << bfs));
+      __syncwarp();
+    }
+    if (lane < n_nodes && !is_dry_run) {
+      const int64_t tok = depth == 0 ? anchor : cand[(depth - 1) * TB_K + cs];
+      nodes[bfs] = TreeNode{(int32_t)tok, (int8_t)pb, (uint8_t)depth, (uint8_t)rank, (uint8_t)nch, sm.first[bfs], 0,
+                            sm.mask[bfs]};
+    }
+    if (lane < n_nodes && !is_dry_run) sm.first[lane] = (uint8_t)depth;
+    if (lane == 0 && !is_dry_run) tb->n = n_nodes;
+  }
+  if (!is_dry_run) asm volatile("bar.sync %0, %1;" ::"r"(bar), "r"(nwt) : "memory");
+  if (!is_dry_run && hw < n_nodes) {
+    const int dk = sm.first[hw];
+    const int rk = sm.row_of[hw];
+    const bool has = dk < ns;
+    ChildRow& row = tb->child[sm.nidx[hw]];
+    row.cand[c] = has ? (int32_t)cand[dk * TB_K + sm.so[rk][c]] : 0;
+    row.q[c] = has ? sm.qo[rk][c] : 0.0f;
+  }
+}
+
 }  // namespace tree
