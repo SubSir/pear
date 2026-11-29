@@ -20,7 +20,9 @@
 // the draft's proposal as instructions of this launch, after the verify step's on every CTA (draft/csrc: the draft's
 // roles, dk_roles.cuh): its op codes from DK_OP_BASE, this kernel's ring (checked below)
 #define DK_OP_BASE 32
-#ifdef MK_PURE_RES
+#ifdef MK_DRAFT_RING7
+#define DK_RING_STAGES 7
+#elif defined(MK_PURE_RES)
 #define DK_RING_STAGES 4
 #define DK_BBUF_EXTRA (2 * 18432)
 #else
@@ -1625,7 +1627,11 @@ __device__ __forceinline__ void shared_b_tail16(const Smem& sm, uint32_t mt, int
     named_sync(BAR_EPI, 128);  // (the buffers read before the next instruction's copies)
   }
 }
+#ifdef FIN_PC16_VAL
+constexpr int FIN_PC16 = FIN_PC16_VAL;
+#else
 constexpr int FIN_PC16 = 1;  // (FIN, T > SB) the later parts whose words (FIN_W each: all NT rows) are in flight at once
+#endif
 // epilogue_fin's segments at T > SB (the instruction's preamble done by the caller)
 __device__ __forceinline__ void epilogue_fin16(const Instr& in, const OpDesc& d, const Smem& sm, RingPos& seg, int q, int lane,
                                             uint32_t epoch, uint32_t T, bool builds_b, bool stores_outputs) {
@@ -3429,9 +3435,15 @@ constexpr int DRAFT_SYNC_THREADS = NTHREADS - 2 * 32;
 constexpr uint32_t DRAFT_SH_OFF = (dk::BBUF_BYTES + 15) / 16 * 16;
 constexpr uint32_t DRAFT_ARGS_OFF = (DRAFT_SH_OFF + (uint32_t)sizeof(dk::DraftShared) + 15) / 16 * 16;
 static_assert(DREG_EPI >= dk::REG_EPI && DREG_HI >= dk::REG_HI && REG_LO >= dk::REG_LO, "the draft's registers");
+#ifdef MK_DRAFT_RING7
+static_assert(dk::NSTAGE * STAGE_BYTES + DRAFT_ARGS_OFF + sizeof(dk::DkArgs) <= SMEM_BYTES,
+              "the draft's 7-stage ring + bbuf + shared + args inside SMEM_BYTES");
+static_assert(dk::STAGE_STRIDE == STAGE_BYTES && dk::STAGE_BYTES <= STAGE_BYTES, "ring stride");
+#else
 static_assert(DRAFT_ARGS_OFF + sizeof(dk::DkArgs) <= B_REGION + STG_BYTES,
               "the draft's shared memory over the B buffers and the staging buffer");
 static_assert(dk::NSTAGE == NSTAGE && dk::STAGE_STRIDE == STAGE_BYTES && dk::STAGE_BYTES <= STAGE_BYTES, "one ring");
+#endif
 static_assert(dk::T_COLS <= T_COLS && dk::NEPI == 4 * 32 && dk::NWT == NPRO, "TMEM, the epilogue and the workers");
 static_assert(sizeof(dk::Instr) == sizeof(Instr) && sizeof(dk::GemvDesc) == sizeof(OpDesc) && DK_OP_BASE > OP_PREV,
               "one instruction list and descriptor table");
@@ -3462,12 +3474,22 @@ struct DraftCtx {
 __device__ __forceinline__ DraftCtx draft_ctx(uint8_t* smem_raw, uint64_t* bars, const uint32_t& tmem_slot,
                                               volatile uint32_t* epi_count) {
   DraftCtx c;
+#ifdef MK_DRAFT_RING7
+  uint8_t* xb = smem_raw + dk::NSTAGE * STAGE_BYTES;
+  auto* dsh = reinterpret_cast<dk::DraftShared*>(xb + DRAFT_SH_OFF);
+  dsh->bind(c.sm);
+  c.sm.stages = smem_raw;
+  c.sm.bbuf = xb;
+  c.sm.full = dsh->ring_full;
+  c.sm.empty = dsh->ring_empty;
+#else
   uint8_t* xb = smem_raw + NSTAGE * STAGE_BYTES;
   reinterpret_cast<dk::DraftShared*>(xb + DRAFT_SH_OFF)->bind(c.sm);
   c.sm.stages = smem_raw;
   c.sm.bbuf = xb;
   c.sm.full = bars;
   c.sm.empty = bars + NSTAGE;
+#endif
   c.sm.dfull = bars + 3 * NSTAGE;
   c.sm.dempty = bars + 3 * NSTAGE + MBAR_DEMPTY;
   c.sm.epi_rel = epi_count;
@@ -3481,7 +3503,11 @@ __device__ __forceinline__ void draft_sync() { named_sync(BAR_DRAFT, DRAFT_SYNC_
 // epoch (read once per CTA, counted for its advance at the kernel's end), the step's counters the draft reads
 __device__ __forceinline__ void draft_setup(const MKArgs& a, uint8_t* smem_raw, int lane, const volatile uint32_t* host_epoch,
                                             volatile uint32_t* d_epoch, volatile uint32_t* epi_count) {
+#ifdef MK_DRAFT_RING7
+  uint8_t* xb = smem_raw + dk::NSTAGE * STAGE_BYTES;
+#else
   uint8_t* xb = smem_raw + NSTAGE * STAGE_BYTES;
+#endif
   const uint64_t* src = reinterpret_cast<const uint64_t*>(a.draft);
   uint64_t* dst = reinterpret_cast<uint64_t*>(xb + DRAFT_ARGS_OFF);
   for (uint32_t i = lane; i < sizeof(dk::DkArgs) / 8; i += 32) dst[i] = __ldg(src + i);
@@ -3517,7 +3543,16 @@ __device__ __forceinline__ dk::RingPos handoff_get(const volatile uint32_t* w) {
   q.n = w[0], q.slot = w[1], q.phase = w[2];
   return q;
 }
-#ifdef MK_OUTLINE
+__device__ __forceinline__ dk::RingPos handoff_get_cc(const volatile uint32_t* w) {
+#ifdef MK_DRAFT_RING7
+  dk::RingPos q;
+  q.n = 0, q.slot = 0, q.phase = 0;
+  return q;
+#else
+  return handoff_get(w);
+#endif
+}
+#if defined(MK_OUTLINE) && !defined(MK_DRAFT_NOOUT)
 __device__ __noinline__ void draft_run_wg1(const MKArgs& a, uint8_t* smem_raw, uint64_t* bars, const uint32_t& tmem_slot,
                                            volatile uint32_t* epi_count, DraftHandoff& dho, const uint32_t* irange_sh) {
   uint32_t tid;
@@ -3530,7 +3565,7 @@ __device__ __noinline__ void draft_run_wg1(const MKArgs& a, uint8_t* smem_raw, u
     const uint32_t d1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]);
     const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);
     const int d_lane = threadIdx.x & 31;
-    dk::RingPos dcc = handoff_get(dho.cc);
+    dk::RingPos dcc = handoff_get_cc(dho.cc);
     dk::ProdRole role;
     for (uint32_t ii = d1; ii < d_end; ii++) {
       const dk::Instr in = dc.a->instrs[ii];
@@ -3543,7 +3578,7 @@ __device__ __noinline__ void draft_run_wg1(const MKArgs& a, uint8_t* smem_raw, u
     const uint32_t d1 = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[1]);
     const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);
     const int d_lane = threadIdx.x & 31;
-    dk::RingPos dcc = handoff_get(dho.cc), dseg = handoff_get(dho.seg);
+    dk::RingPos dcc = handoff_get_cc(dho.cc), dseg = handoff_get(dho.seg);
     dk::MmaRole role;
     for (uint32_t ii = d1; ii < d_end; ii++) {
       const dk::Instr in = dc.a->instrs[ii];
@@ -3578,6 +3613,8 @@ __device__ __noinline__ void draft_run_wg0(uint8_t* smem_raw, uint64_t* bars, co
     role.instr(in, ii, d1, *dc.a, dc.sm, dseg, d_ept, d_epoch);
   }
 }
+#endif
+#if defined(MK_OUTLINE) && !defined(MK_DRAFT_NOOUT_ALL)
 __device__ __noinline__ void draft_run_wg23(uint8_t* smem_raw, uint64_t* bars, const uint32_t& tmem_slot,
                                             volatile uint32_t* epi_count, DraftHandoff& dho, const uint32_t* irange_sh) {
   draft_sync();
@@ -3587,7 +3624,7 @@ __device__ __noinline__ void draft_run_wg23(uint8_t* smem_raw, uint64_t* bars, c
   const uint32_t d_end = *reinterpret_cast<const volatile uint32_t*>(&irange_sh[3]);
   const uint32_t d_epoch = *reinterpret_cast<const volatile uint32_t*>(&dho.epoch);
   const int d_pt = threadIdx.x - W_PRO0 * 32;
-  dk::RingPos dcc = handoff_get(dho.cc);
+  dk::RingPos dcc = handoff_get_cc(dho.cc);
   dk::WrkRole role;
   for (uint32_t ii = d1; ii < d_end; ii++) {
     const dk::Instr in = dc.a->instrs[ii];
@@ -3941,7 +3978,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
   // (the draft's phase checked on the parameter: the shared copy's address would be live through the step's loops,
   // spilled at their split)
   if (a_param.draft) {  // the draft's phase (warps 6, 7 idle in it; the warpgroup keeps its registers)
-#ifdef MK_OUTLINE
+#if defined(MK_OUTLINE) && !defined(MK_DRAFT_NOOUT)
     draft_run_wg1(a, smem_raw, bars, tmem_slot, &epi_count, dho, irange_sh);
 #else
     uint32_t tid;  // (re-read here: the warp index is not carried through the step's loops at their split)
@@ -3953,7 +3990,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, &epi_count);
       MK_DRAFT_RANGE;
       const int d_lane = threadIdx.x & 31;
-      dk::RingPos dcc = handoff_get(dho.cc);
+      dk::RingPos dcc = handoff_get_cc(dho.cc);
       dk::ProdRole role;
       for (uint32_t ii = d1; ii < d_end; ii++) {
         const dk::Instr in = dc.a->instrs[ii];  // (in registers, as the draft's roles take it: not reloaded per use)
@@ -3965,7 +4002,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, &epi_count);
       MK_DRAFT_RANGE;
       const int d_lane = threadIdx.x & 31;
-      dk::RingPos dcc = handoff_get(dho.cc), dseg = handoff_get(dho.seg);
+      dk::RingPos dcc = handoff_get_cc(dho.cc), dseg = handoff_get(dho.seg);
       dk::MmaRole role;
       for (uint32_t ii = d1; ii < d_end; ii++) {
         const dk::Instr in = dc.a->instrs[ii];
@@ -4014,7 +4051,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     }
     if (a_param.draft) {  // the draft's phase: the finishers' registers, once the prologue warps have released theirs
       if constexpr (DREG_EPI > REG_EPI) asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(DREG_EPI));
-#ifdef MK_OUTLINE
+#if defined(MK_OUTLINE) && !defined(MK_DRAFT_NOOUT)
       draft_run_wg0(smem_raw, bars, tmem_slot, &epi_count, dho, irange_sh);
 #else
       draft_sync();
@@ -4530,7 +4567,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
     }
     if (a_param.draft) {  // the draft's phase: the workers' registers, the rest back to the pool (before any wait)
       if constexpr (DREG_HI < REG_HI) asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(DREG_HI));
-#ifdef MK_OUTLINE
+#if defined(MK_OUTLINE) && !defined(MK_DRAFT_NOOUT_ALL)
       draft_run_wg23(smem_raw, bars, tmem_slot, &epi_count, dho, irange_sh);
 #else
       draft_sync();
@@ -4538,7 +4575,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS, 1) mk_main
       const DraftCtx dc = draft_ctx(smem_raw, bars, tmem_slot, &epi_count);
       MK_DRAFT_RANGE;
       const int d_pt = threadIdx.x - W_PRO0 * 32;
-      dk::RingPos dcc = handoff_get(dho.cc);
+      dk::RingPos dcc = handoff_get_cc(dho.cc);
       dk::WrkRole role;
       for (uint32_t ii = d1; ii < d_end; ii++) {
         const dk::Instr in = dc.a->instrs[ii];

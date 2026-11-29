@@ -515,6 +515,10 @@ struct DraftShared {
   AttnSmem att;
   uint64_t bbar[BBUF_CHUNKS];  // a B chunk built (every worker warp's rows)
   uint64_t base_bar[BASE_BARS];
+#ifdef MK_DRAFT_RING7
+  uint64_t ring_full[NSTAGE];
+  uint64_t ring_empty[NSTAGE];
+#endif
   uint32_t eflag;
   volatile uint32_t prod_n, wrk_gemv;
   __device__ __forceinline__ void bind(Smem& sm) {
@@ -539,6 +543,12 @@ struct DraftShared {
       mbar_init(&base_bar[b], WG_WARPS);
       mbar_init(&base_bar[N_BASE + b], NWRK);
     }
+#ifdef MK_DRAFT_RING7
+    for (int j = t; j < NSTAGE; j += nt) {
+      mbar_init(&ring_full[j], 1);
+      mbar_init(&ring_empty[j], 1);
+    }
+#endif
     if (t == 0) wrk_gemv = 0, prod_n = 0;
   }
 };

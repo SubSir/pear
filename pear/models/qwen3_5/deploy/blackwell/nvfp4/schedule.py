@@ -785,7 +785,9 @@ class Schedule:
             fields[-2:] = [path.data_ptr(), num_sampled.data_ptr()]
             self.descs[desc] = ATTN.pack(*fields)
             for h in range(ATT_KV_HEADS):  # (from the last SM down: SS_C runs on SM 0)
-                self.sm_instrs[self.nsm - 1 - i % self.nsm].append(INSTR.pack(Op.KVC, desc, sampler_ctr, NO_CTR, h, 0, i, 0, 0, 0))
+                self.sm_instrs[self.nsm - 1 - i % self.nsm].append(
+                    INSTR.pack(Op.KVC, desc, getattr(self, "ss_b_ctr", sampler_ctr), NO_CTR, h, 0, i, 0, 0, 0)
+                )
                 i += 1
 
     def add_spec_sample(self, *, lm_ctr: int, logits: torch.Tensor, ring: dict, rec: int) -> int:
@@ -839,6 +841,7 @@ class Schedule:
         for sm in range(self.nsm):
             self.sm_instrs[sm].append(INSTR.pack(Op.SS_B, desc, c_a, c_b, sm, 0, sm, 0, 0, 0))
         self.sm_instrs[0].append(INSTR.pack(Op.SS_C, desc, c_b, c_c, 0, 0, 0, 0, 0, 0))
+        self.ss_b_ctr = c_b
 
         return c_c
 
