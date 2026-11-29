@@ -63,9 +63,11 @@ __device__ inline void tree_build(const float* scores, const float* noise, const
   ChildRow* rows = tb->child;
   const int c = lane & (TB_K - 1);
   const float qt = temp != 0.0f ? temp : 1.0f;
-  // a node's rows: the unperturbed row ru (shape) and the sampled row rs (tokens) of step s, into slot k
+  // a node's row of step s for its actual sampled parent rs: unperturbed scores (shape, unbiased: independent of
+  // noise[s]) and Gumbel-noised draws (tokens / q), into slot k
   auto prep = [&](int k, int s, int ru, int rs) {
-    const float xu = scores[(s * TB_K + ru) * TB_K + c];
+    (void)ru;
+    const float xu = scores[(s * TB_K + rs) * TB_K + c];
     const float mu = tb_max16(xu), eu = expf(xu - mu), pu = eu / tb_sum16(eu);
     const int pos_u = tb_rank16(xu, c);
     const float xs = scores[(s * TB_K + rs) * TB_K + c];
