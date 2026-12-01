@@ -252,7 +252,7 @@ __device__ __forceinline__ void store_base(const __nv_bfloat16* base, uint32_t k
 // c_tap = base[0][tap] + coef[t][0][tap][g] in fp32, rounded to bf16; xn[t], xn[t - 1] read back from the staging (the
 // block is the query block: row 0's previous value is the zero pad, so the mask's product is c1 * 0 already)
 __device__ __forceinline__ void conv_values(const ConvIn& in, const uint8_t* stg, int t, uint32_t b, float (&v)[BLK_K]) {
-  static_assert(QB == 8, "the conv's block is the query block");
+  static_assert(QB == 8 || QB == 16, "the conv's block is the query block");
   float b0[BLK_K], b1[BLK_K], n[BLK_K], p[BLK_K];
   const uint32_t* w = in.base;
   bf16x8(make_uint4(w[0], w[1], w[2], w[3]), b0), bf16x8(make_uint4(w[4], w[5], w[6], w[7]), b0 + 8);

@@ -850,13 +850,18 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     if (pt == 0) {
       const int j = sp.B - P % sp.B;  // (this block's tokens up to the next block boundary)
       ms->prm[GP_POS] = P;
+#ifdef MK_DRAFT_B16
+      const bool is_tree_step = *reinterpret_cast<const volatile int32_t*>(rec_sh + SR_TREE) != 0;
+      ms->prm[GP_BND] = !is_tree_step && it.has_work && j <= T ? j : 0;
+#else
       ms->prm[GP_BND] = !TREE && it.has_work && j <= T ? j : 0;  // (TREE: none, tree/TREE_IFACE.md section 5)
+#endif
       ms->prm[GP_HNAT] = TT == 1;
       ms->prm[GP_HPOST] = TT == 1;
     }
   };
 
-  if constexpr (TREE) {  // the tree (TreeBuf, the previous launch's draft): node t's ancestors, conv taps (thread t);
+  if constexpr (TREE && MODE == 0) {  // the tree (TreeBuf, the previous launch's draft): node t's ancestors, conv taps (thread t);
     // a chain step of T > GT_MAXT tokens (SR_TREE = 0): the chain's (parent t - 1)
     const bool is_tree = *reinterpret_cast<const volatile int32_t*>(rec_sh + SR_TREE) != 0;
     const TreeNode* nodes = is_tree ? reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR))->node : nullptr;
@@ -1856,7 +1861,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       }
     }
     if (ms->prm[GP_BND] && has_row) {  // the corrections, for the boundary candidate (over the key products)
-      float* er = RS + row * GT_RS;
+      float* er = RS + row * (TREE ? GTT_RS : GT_RS);
 #pragma unroll
       for (int t = 0; t < NM; t++)
         if (t < T) er[t] = e[t];
@@ -1963,7 +1968,9 @@ __device__ __forceinline__ void gdn_t_replay_any(
                                                  uint32_t& stg_phase, int pt, int bar) {
   GtCarry cy;
   const GtDep dep{nullptr, 0, 0, nullptr, nullptr, 0, nullptr};
-#ifdef MK_T16_ONLY
+#ifdef MK_DRAFT_B16
+  gdn_t_core<GTT_N, 1, 0, 0, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
+#elif defined(MK_T16_ONLY)
   gdn_t_core<8, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
 #else
   const int T = gt_word(GS_T);
@@ -2006,19 +2013,34 @@ __device__ __forceinline__ void gdn_t_finish(
   }
   const int j = is_direct ? T : cy.bnd;
   if (j) {  // (CTA-uniform)
+    GtMisc16* mt = reinterpret_cast<GtMisc16*>(ms);
     if (cy.bnd) {
       if (pt == 0) {  // vLLM's slot of the block ending there (a dependent load: here, off the critical path)
         const GtStep sp = gt_step(g);
+#ifdef MK_DRAFT_B16
+        (cy.tree ? mt->prm : ms->prm)[GP_BSLOT] = __ldcg(sp.bt + (cy.P + cy.bnd - 1) / sp.B);
+#else
         ms->prm[GP_BSLOT] = __ldcg(sp.bt + (cy.P + cy.bnd - 1) / sp.B);
+#endif
       }
       named_sync(bar, GT_NT);
     }
+#ifdef MK_DRAFT_B16
+    const int64_t slot = (cy.tree ? mt->prm : ms->prm)[GP_BSLOT];
+    const bool hnat = !cy.tree && ms->prm[GP_HNAT], hpost = !cy.tree && ms->prm[GP_HPOST] && j == T;
+#else
     const int64_t slot = ms->prm[GP_BSLOT];
     const bool hnat = ms->prm[GP_HNAT], hpost = ms->prm[GP_HPOST] && j == T;
+#endif
     const int row = pt >> 2, qd = pt & 3;
     const float* H = reinterpret_cast<const float*>(stg);
+#ifdef MK_DRAFT_B16
+    const uint16_t* V = reinterpret_cast<const uint16_t*>(stg + (cy.tree ? GTT_V_OFF : GT_V_OFF));
+    const float* er = reinterpret_cast<const float*>(stg + (cy.tree ? GTT_RS_OFF : GT_RS_OFF)) + row * (cy.tree ? GTT_RS : GT_RS);
+#else
     const uint16_t* V = reinterpret_cast<const uint16_t*>(stg + GT_V_OFF);
     const float* er = reinterpret_cast<const float*>(stg + GT_RS_OFF) + row * GT_RS;
+#endif
     if (hpost) {  // H holds the state after the block (rows in the natural layout): bulk copies, thread 0
       if (is_direct && row < it.R) {  // (run's layout: swizzled, by the rows' threads)
         float4* run = reinterpret_cast<float4*>(reinterpret_cast<float*>(g.run) + ((size_t)it.hv * GT_V + it.v0 + row) * GT_K);
@@ -2031,13 +2053,25 @@ __device__ __forceinline__ void gdn_t_finish(
         bulk_wait_read();  // (the staging buffer read: the SM's next instruction may overwrite it)
       }
     } else if (row < it.R) {  // h after the first j tokens: h <- exp(g_i) h + e_i (normed k_i), from the block's start
+      const size_t off = ((size_t)it.hv * GT_V + it.v0 + row) * GT_K;
       float4 h[8];
+#ifdef MK_DRAFT_B16
+      const float4* hsrc = cy.tree ? reinterpret_cast<const float4*>(reinterpret_cast<const float*>(g.run) + off)
+                                   : reinterpret_cast<const float4*>(H + row * GT_K);
+#pragma unroll
+      for (int m = 0; m < 8; m++) h[m] = hsrc[hnat ? qd + 4 * m : (qd + 4 * m) ^ gt_h_sw(row)];
+#else
 #pragma unroll
       for (int m = 0; m < 8; m++)
         h[m] = reinterpret_cast<const float4*>(H + row * GT_K)[hnat ? qd + 4 * m : (qd + 4 * m) ^ gt_h_sw(row)];
+#endif
 #pragma unroll 1
       for (int i = 0; i < j; i++) {
+#ifdef MK_DRAFT_B16
+        const float d = exp_tri(cy.tree ? mt->g[i] : ms->g[i]), e = er[i], r = cy.tree ? mt->rk[i] : ms->rk[i];
+#else
         const float d = exp_tri(ms->g[i]), e = er[i], r = ms->rk[i];
+#endif
 #pragma unroll
         for (int m = 0; m < 8; m++) {
           const uint2 kb = *reinterpret_cast<const uint2*>(V + gt_v(i, 4 * (qd + 4 * m)));
@@ -2047,7 +2081,6 @@ __device__ __forceinline__ void gdn_t_finish(
           h[m].w = fmaf(e, bf16hi(kb.y) * r, h[m].w * d);
         }
       }
-      const size_t off = ((size_t)it.hv * GT_V + it.v0 + row) * GT_K;
       if (is_direct) {  // the running state: after the block (swizzled)
         float4* run = reinterpret_cast<float4*>(reinterpret_cast<float*>(g.run) + off);
 #pragma unroll

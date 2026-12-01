@@ -1,7 +1,10 @@
+import os
 import struct
 from enum import IntEnum
 
 import torch
+
+DRAFT_B16 = os.environ.get("PEAR_DRAFT_B16") == "1"
 
 # the packed layouts of csrc/: Instr, GemvDesc, StepArgs, Tables (dk_layout.cuh), the attention's and the selector's
 # descriptors
@@ -19,26 +22,27 @@ KIND_NVFP4 = 1  # csrc Kind: the GEMVs' weights and B operands are NVFP4
 F_NOGATE = 1  # a GEMV whose weights stream without waiting for the SM's previous GEMV's release
 F_XN = 2  # a kernel projection writing its normed rows (bf16) / a two-phase GEMV whose first phase copies them
 TILE_M = 128
-ACC_FLOATS = 64  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
+ACC_FLOATS = 128 if DRAFT_B16 else 64  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
 PIECE_SLOTS = 5  # a pieced tile's accumulator slots at most (its parts: twice as many)
-QKV_SLOTS = 2  # csrc QKV_SLOTS: the qkv op's slots (its tiles' parts at most twice as many)
+QKV_SLOTS = 4 if DRAFT_B16 else 2  # csrc QKV_SLOTS: the qkv op's slots (its tiles' parts at most twice as many)
 BAND_SLOT = 1 << 15  # csrc part_slot: the instruction's slot field holds its band and the band count (a table lookup)
 CHUNK = 128  # K bytes per ring stage
 CHUNK_K = 2 * CHUNK  # NVFP4: K values per chunk
 FP4_BLK = 16  # NVFP4: values per e4m3 scale
 SFB_ROW, SFB_SLACK = 16, 512  # the B scales' planes (csrc dk_layout.cuh sfb_plane): a row's bytes, a copy's reach
 STG_ROW = 2 * CHUNK_K  # a two-phase operand's staged bf16 row of a chunk (bytes)
-QB = 8  # the query block (B rows of every op but qkv)
-NB = 16  # B rows of qkv (8 query + 8 committed tokens)
+QB = 16 if DRAFT_B16 else 8  # the query block (B rows of every op but qkv)
+NB = 32 if DRAFT_B16 else 16  # B rows of qkv (QB query + QB committed tokens)
 # a B build's input staging per (chunk, row) (csrc dk_operand.cuh in_row): copies, normed rows; the conv's coefficients
 # per chunk (CONV_REC)
 IN_COPY, IN_NORM, CONV_REC = 32 * 16, 32 * 32 + 32 * 16, 16 * 2 * QB * 2
 NROLE = 5  # the warp roles' progress words per SM (producer, MMA, scales, epilogue, workers)
 BSLOTS = 64  # B slot barriers per SM (dk_layout.cuh BBUF_CHUNKS)
 # a two-phase B operand's offset (bytes) and first B slot: the previous op's B fits below
-PREP_OFF, PREP_SLOT0 = 4096, 8
+PREP_OFF, PREP_SLOT0 = (6144, 4) if DRAFT_B16 else (4096, 8)
 CTX_STEPS = 6  # csrc dk_layout.cuh CTX_STEPS: qkv's context rows' TMEM cache holds 2 x CTX_STEPS chunks
-SEL_SS_OFF = 32768  # csrc dk_select.cuh SEL_SS_OFF: the selector's scratch in the B buffer (the lists below it)
+SEL_SS_OFF = 52224 if DRAFT_B16 else 32768  # csrc dk_select.cuh SEL_SS_OFF: the selector's scratch in the B buffer
+SEL_LIST_BATCH = 5  # csrc dk_select.cuh SEL_LIST_BATCH: steps per list-merge batch under DRAFT_B16
 HEADS_PER_LANE = 5  # csrc dk_select.cuh HEADS_PER_LANE: the SMs' list heads a lane takes in the merge (32 lanes)
 
 
@@ -149,7 +153,9 @@ class DraftSchedule:
         # chunk position its codes tile, its scales and (two-phase) its staged rows; B_FP4's image is the whole operand
         is_two_phase, is_image = bsrc in (BSrc.NORM_CONV, BSrc.QKV), bsrc == BSrc.FP4
         b_off, b_slot0 = (PREP_OFF, PREP_SLOT0) if is_two_phase else (0, 0)
-        per_chunk = n * (CHUNK + 2 * SFB_ROW) + (QB * STG_ROW if is_two_phase else 0)
+        per_chunk = n * (CHUNK + 2 * SFB_ROW) + (
+            QB * STG_ROW + (CONV_REC if DRAFT_B16 else 0) if is_two_phase else 0
+        )
         band_chunks = kchunks if is_image else (max_band or self.MAX_BAND_CHUNKS)  # (max_band: the op's own bound)
         max_chunks = min((self.bbuf_bytes - b_off - 2 * SFB_SLACK) // per_chunk, BSLOTS - b_slot0, band_chunks)
         max_parts = 2 * (QKV_SLOTS if epi == Epi.QKV else min(PIECE_SLOTS, ACC_FLOATS // n))
@@ -363,7 +369,12 @@ class DraftSchedule:
         """OP_SELECT on SM 0: the candidates' merge, the selector's scores, the walk and the proposal's outputs."""
         # the SMs' lists from the ring's start, reaching into the B buffer below the selector's scratch
         ring_bytes = torch.ops.pear_deploy_blackwell_nvfp4_draft.sizes()[SizesField.RING_BYTES]
-        assert part.numel() * part.element_size() <= ring_bytes + SEL_SS_OFF, "the lists' smem"
+        list_bytes = (
+            SEL_LIST_BATCH * n_part * part.shape[-1] * part.element_size()
+            if DRAFT_B16
+            else part.numel() * part.element_size()
+        )
+        assert list_bytes <= ring_bytes + SEL_SS_OFF, "the lists' smem"
         assert n_part <= 32 * HEADS_PER_LANE, "the merge's list heads per lane"
 
         self.keep += [part, cand, unary, hsel, scores]

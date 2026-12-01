@@ -13,9 +13,15 @@ constexpr int NQH = 32, NKVH = 8, HDIM = 128;      // query heads, KV heads, hea
 constexpr int GQA = NQH / NKVH;                    // query heads per KV head
 constexpr int QROWS = NQH * HDIM;                  // q rows of qkv_proj (4096)
 constexpr int KVROWS = NKVH * HDIM;                // k (or v) rows of qkv_proj (1024)
+#ifdef MK_DRAFT_B16
+constexpr int QB = 16;                             // the query block: the anchor and 15 mask tokens
+constexpr int NSTEP = QB - 1;                      // drafts per proposal at most (15)
+constexpr int NCTX = 16;                           // context tokens a step commits at most (up to TREE_FRAME=16)
+#else
 constexpr int QB = 8;                              // the query block: the anchor and the mask tokens
 constexpr int NSTEP = QB - 1;                      // drafts per proposal at most (Tables.nstep: the engine's)
 constexpr int NCTX = 8;                            // context tokens a step commits at most (the verify step's tokens)
+#endif
 constexpr int NAUX = 5;                            // target layers the fc reads
 constexpr int CONV_GSIZE = 16;                     // channels per grouped-conv coefficient
 constexpr int CONV_GROUPS = HID / CONV_GSIZE;      // 320
@@ -23,7 +29,11 @@ constexpr int KPROJ = 4 * CONV_GROUPS;             // kernel projection outputs 
 // the kernel projections' outputs: coef[parity][row r = side * 640 + tap * 320 + group][token], the fp32 sums (E_COEF's
 // finisher stores them into the launch's parity in the GEMV's row order), rounded to bf16 where the convs read them
 constexpr int COEF_HALF = KPROJ * QB;  // floats per parity
+#ifdef MK_DRAFT_B16
+constexpr uint32_t QKV_SLOTS = 4;      // E_QKV: 4 bands of 5 chunks at NB=32 -> up to 4 slots per tile
+#else
 constexpr uint32_t QKV_SLOTS = 2;      // E_QKV: a tile's slots (its parts: at most two per slot; schedule.py)
+#endif
 __host__ __device__ constexpr uint32_t coef_row(uint32_t side, uint32_t tap, uint32_t g) {
   return (side * 2 + tap) * CONV_GROUPS + g;
 }
@@ -45,7 +55,7 @@ constexpr int SFB_SLACK = 32 * SFB_ROW;
 __host__ __device__ constexpr uint32_t sfb_plane(uint32_t nch, uint32_t n) { return nch * n * SFB_ROW + SFB_SLACK; }
 // the place of a chunk row's block b (0..15) in the planes (plane stride `plane`)
 __host__ __device__ constexpr uint32_t sfb_pos(uint32_t b, uint32_t plane) { return (b >> 3) * plane + ((b >> 2) & 1) * 8 + (b & 3); }
-constexpr int NB = 16;                             // B rows at most (qkv: 8 query + 8 context tokens)
+constexpr int NB = QB + NCTX;                        // B rows at most (qkv: QB query + NCTX context tokens: 16 or 32)
 constexpr int KSTEP_BYTES = 32;                    // K bytes per MMA instruction
 constexpr int KSTEPS = CHUNK / KSTEP_BYTES;        // MMAs per stage
 
@@ -79,6 +89,8 @@ constexpr int NSUB = 8;        // timestamps per instruction and role: its start
 // ---- shared memory ----
 #ifdef DK_RING_STAGES  // (a host kernel's ring: its stage count, DK_RING_STRIDE its slots' stride)
 constexpr int NSTAGE = DK_RING_STAGES;
+#elif defined(MK_DRAFT_B16)
+constexpr int NSTAGE = 5;
 #else
 constexpr int NSTAGE = 7;
 #endif
@@ -94,7 +106,9 @@ static_assert(STAGE_STRIDE >= STAGE_BYTES && STAGE_STRIDE % 1024 == 0, "a stage 
 static_assert(STAGE_BYTES % 1024 == 0, "SW128 stages");
 // the B buffer: a GEMV's B operand for the SM's K band, built once per op: per chunk a tile of codes [n rows][128 B]
 // (SW128) and the rows' scales [n rows][SF_CHUNK]; between GEMVs the workers' scratch (attention, selector)
-#ifdef DK_BBUF_EXTRA
+#ifdef MK_DRAFT_B16
+constexpr int BBUF_BYTES = 101376;  // 99 KB: fits QB=16/NB=32 two-phase B, ATT_MAXK=128 (80 KB), SelectSmem (74 KB)
+#elif defined(DK_BBUF_EXTRA)
 constexpr int BBUF_BYTES = 73728 + DK_BBUF_EXTRA;
 #else
 constexpr int BBUF_BYTES = 73728;
@@ -108,17 +122,17 @@ constexpr int XCHG_FLOATS = TILE_M * NB;             // the epilogue's exchange 
 // ---- TMEM: two accumulator buffers, then two NVFP4 scale slots (stage k's in slot k % 2: written by the MMA warp's
 // copies right before the stage's MMAs, executed in order with them) ----
 constexpr uint32_t T_COLS = 512;
-constexpr uint32_t T_ACC = 16;                       // columns per accumulator buffer (>= NB)
+constexpr uint32_t T_ACC = NB;                       // columns per accumulator buffer (>= NB: 16 for b8, 32 for b16)
 constexpr int N_ACC = 2;  // accumulator buffers (the MMA fills one while the epilogue reads the other)
-constexpr uint32_t T_SC = 32, SC_COLS = 32, N_SC = 2;  // a slot: SFA (4 k-steps x 4 columns) at +0, SFB (4 x 2) at +16
+constexpr uint32_t T_SC = N_ACC * T_ACC, SC_COLS = 32, N_SC = 2;  // a slot: SFA (4 k-steps x 4 cols) +0, SFB (4 x 2) +16
 constexpr uint32_t SC_SFB = 16;
 static_assert(T_SC + N_SC * SC_COLS <= T_COLS, "TMEM columns");
 // qkv's context rows (hidden_norm of the fc output, quantized: the same in every layer) cached by layer 0's first
-// phase: per worker warp's lane quadrant (two warps each) and step of CPS chunks, a lane's code words and scale
-constexpr uint32_t T_CTX = T_SC + N_SC * SC_COLS, CTX_STEPS = 6, CTX_WORDS = 4;
+// phase: per worker warp's lane quadrant (two warps each) and step of CPS chunks, RPW = QB/NWRK rows' code words + scale
+constexpr uint32_t T_CTX = T_SC + N_SC * SC_COLS, CTX_STEPS = 6, CTX_WORDS = 4, CTX_RPW = QB / NWRK;
 // the two-phase operands' base conv taps (side 0), loaded by warpgroup 0 ahead of the conv phase: N_BASE regions,
 // per step of CPS chunks a lane's 16 words (taps 0, 1 of its block's channels)
-constexpr uint32_t T_BASE = T_CTX + 2 * CTX_STEPS * CTX_WORDS, BASE_WORDS = 16, BASE_REGION = CTX_STEPS * BASE_WORDS;
+constexpr uint32_t T_BASE = T_CTX + 2 * CTX_STEPS * CTX_RPW * CTX_WORDS, BASE_WORDS = 16, BASE_REGION = CTX_STEPS * BASE_WORDS;
 constexpr int N_BASE = 2;  // base-tap regions (the SM's two-phase GEMVs alternate)
 static_assert(T_BASE + N_BASE * BASE_REGION <= T_COLS, "TMEM columns");
 

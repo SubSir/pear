@@ -118,22 +118,28 @@ __device__ __forceinline__ float tile_sum_tok(const float (&x)[T], const Smem& s
 // ---- the convs' coefficients of group g, side s, every token: c[t] = tap 0 (low) | tap 1 (high) as bf16 ----
 // (the launch's half of the fp32 sums, rounded to bf16 as the convs read them)
 __device__ __forceinline__ void load_coefs(const float* coef, uint32_t g, uint32_t side, uint32_t (&c)[QB]) {
-  const float4* p0 = reinterpret_cast<const float4*>(coef + coef_row(side, 0, g) * QB);  // tap 0's 8 tokens
+  const float4* p0 = reinterpret_cast<const float4*>(coef + coef_row(side, 0, g) * QB);  // tap 0's QB tokens
   const float4* p1 = reinterpret_cast<const float4*>(coef + coef_row(side, 1, g) * QB);  // tap 1's
-  const float4 a0 = __ldcg(p0), a1 = __ldcg(p0 + 1), b0 = __ldcg(p1), b1 = __ldcg(p1 + 1);
-  const float t0[QB] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, t1[QB] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 #pragma unroll
-  for (int t = 0; t < QB; t++) c[t] = pack_bf16x2(t0[t], t1[t]);
+  for (int q = 0; q < QB / 4; q++) {
+    const float4 a = __ldcg(p0 + q), b = __ldcg(p1 + q);
+    c[4 * q + 0] = pack_bf16x2(a.x, b.x);
+    c[4 * q + 1] = pack_bf16x2(a.y, b.y);
+    c[4 * q + 2] = pack_bf16x2(a.z, b.z);
+    c[4 * q + 3] = pack_bf16x2(a.w, b.w);
+  }
 }
 
-// ---- E_COEF: the tile's sums (row r's 8 tokens) into the launch's parity of the kernel projection's output (fp32,
-// 32 contiguous bytes; a tile's rows contiguous): the readers round them to bf16 ----
+// ---- E_COEF: the tile's sums (row r's QB tokens) into the launch's parity of the kernel projection's output (fp32,
+// contiguous; a tile's rows contiguous): the readers round them to bf16 ----
 __device__ __forceinline__ void finish_coef(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB],
                                             uint32_t epoch) {
   const uint32_t r = mt * TILE_M + ept;
   if (r >= d.rows) return;
   float4* coef_dst = reinterpret_cast<float4*>(reinterpret_cast<float*>(d.e[0]) + (epoch & 1) * COEF_HALF + r * QB);
-  __stcg(coef_dst, make_float4(v[0], v[1], v[2], v[3])), __stcg(coef_dst + 1, make_float4(v[4], v[5], v[6], v[7]));
+#pragma unroll
+  for (int q = 0; q < QB / 4; q++)
+    __stcg(coef_dst + q, make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]));
 }
 
 // ---- E_BF16: the sums as bf16 (cuBLAS's output), out [n_out][rows] ----
@@ -231,26 +237,20 @@ __device__ __forceinline__ void finish_resid(const GemvDesc& d, uint32_t mt, int
                                              const FinIn& f, uint32_t epoch) {
   const uint32_t c = mt * TILE_M + ept;
   float* xo = reinterpret_cast<float*>(d.e[0]);
-  float sq[QB], xarr[QB], oarr[QB], c0arr[QB], c1arr[QB];
+  float sq[QB];
   const float b0 = f.base0(), b1 = f.base1();
+  float prev_o = 0.f;
 #pragma unroll
   for (int t = 0; t < QB; t++) {
-    oarr[t] = bf16_round(v[t]);
-    c0arr[t] = bf16lo(f.c[t]), c1arr[t] = bf16hi(f.c[t]);
-    dk_add2(c0arr[t], c1arr[t], b0, b1);
-  }
-#pragma unroll
-  for (int t = 0; t < QB; t++) {
-    const float prev_o = t > 0 ? oarr[t - 1] : 0.f;
-    const float tail = t > 0 ? __fmul_rn(c1arr[t], prev_o) : 0.f;
-    const float y = d.conv_fma ? __fmaf_rn(c0arr[t], oarr[t], tail) : __fadd_rn(__fmul_rn(c0arr[t], oarr[t]), tail);
-    xarr[t] = __fadd_rn(y, f.resid(t, d.resid));
-    xo[(size_t)t * HID + c] = xarr[t];
-  }
-#pragma unroll
-  for (int t = 0; t < QB; t += 2) {
-    sq[t] = xarr[t], sq[t + 1] = xarr[t + 1];
-    dk_mul2(sq[t], sq[t + 1], xarr[t], xarr[t + 1]);
+    const float ot = bf16_round(v[t]);
+    float c0 = bf16lo(f.c[t]), c1 = bf16hi(f.c[t]);
+    dk_add2(c0, c1, b0, b1);
+    const float tail = t > 0 ? __fmul_rn(c1, prev_o) : 0.f;
+    const float y = d.conv_fma ? __fmaf_rn(c0, ot, tail) : __fadd_rn(__fmul_rn(c0, ot), tail);
+    const float xt = __fadd_rn(y, f.resid(t, d.resid));
+    xo[(size_t)t * HID + c] = xt;
+    sq[t] = xt * xt;
+    prev_o = ot;
   }
   const float tot = tile_sum_tok<QB>(sq, sm, ept, ept);
   if (ept < QB) red_add_ssq(reinterpret_cast<long long*>(d.e[1]) + (epoch & 1) * QB + ept, tot);

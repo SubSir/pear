@@ -6,9 +6,13 @@
 
 namespace dk {
 
-constexpr int ATT_ROWS = GQA * QB;               // 32 query rows per KV head: row = g * QB + t
+constexpr int ATT_ROWS = GQA * QB;               // query rows per KV head: row = g * QB + t (32 for b8, 64 for b16)
 constexpr int ATT_KC = 16;                       // keys per chunk (two mma n-tiles)
+#ifdef MK_DRAFT_B16
+constexpr int ATT_KG = 1;                        // 4 m-tiles x 1 key group x 2 dim halves = 8 worker warps
+#else
 constexpr int ATT_KG = 2;                        // key groups: warp w the chunks c % 2 == (w / 2) % 2
+#endif
 constexpr int ATT_DH = 2;                        // dim halves: warp w the output dims of half w / 4
 constexpr int ATT_MAXK = 128;                    // keys per item at most (the window and the block over the splits)
 constexpr int ATT_MAX_SPLITS = 32;               // items per KV head at most
@@ -74,15 +78,20 @@ __device__ __forceinline__ uint32_t att_piece(uint32_t j, uint32_t p, uint32_t r
 // at row g QB + t), then 16 k and 16 v rows (the block's tokens, then the committed ones). The query rows into qs, this
 // item's keys among the step's ([k0, k1)) into kv, the committed ones also into the draft KV cache.
 constexpr int ATT_IN_DIMS = HDIM / 2 / 4;  // dims per thread in each half
-static_assert((ATT_ROWS + 2 * NB) * 4 == NWT, "four threads per row");
-static_assert(QKV_SLOTS == 2, "attn_inputs: two slots of the qkv sums");
+constexpr int ATT_IN_ROWS_PER_PASS = NWT / 4;  // 64 rows per pass (four threads per row)
+constexpr int ATT_IN_PASSES = (ATT_ROWS + 2 * NB) / ATT_IN_ROWS_PER_PASS;
+static_assert((ATT_ROWS + 2 * NB) * 4 == ATT_IN_PASSES * NWT, "four threads per row");
 __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState& s, const AttnKeys& ks, uint32_t h,
                             uint32_t sp, uint32_t k0, uint32_t k1, uint8_t* kv, uint8_t* qs, int pt, uint32_t epoch) {
   // four threads per row, each the 16 dims of a quarter of the first half and their rope partners
-  const int r = pt >> 2, qd = pt & 3, d0 = qd * ATT_IN_DIMS;
+  const int qd = pt & 3, d0 = qd * ATT_IN_DIMS;
   constexpr int ROW_Q = 0;  // the row's kind: q
   constexpr int ROW_K = 1;  // k
   constexpr int ROW_V = 2;  // v
+  const size_t plane = (size_t)g.mtiles * NB * TILE_M;  // (a slot's: the qkv op's sums, qkv_part)
+#pragma unroll 1
+  for (int pass = 0; pass < ATT_IN_PASSES; pass++) {
+  const int r = pass * ATT_IN_ROWS_PER_PASS + (pt >> 2);
   const int kind = r < ATT_ROWS ? ROW_Q : (r < ATT_ROWS + NB ? ROW_K : ROW_V);
   const int t = kind == ROW_Q ? r % QB : (r - ATT_ROWS) % NB;
   const uint32_t tile = kind == ROW_Q ? GQA * h + r / QB : (kind == ROW_K ? NQH + h : NQH + NKVH + h);
@@ -95,20 +104,22 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
   const uint32_t j = is_ctx_row ? (uint32_t)(pos - ks.lo) : ks.nc + (uint32_t)t;
   // (every row computed: the norm's shuffles take each warp)
   const bool is_item_key = kind != ROW_Q && has_token && j >= k0 && j < k1;
-  const size_t plane = (size_t)g.mtiles * NB * TILE_M;  // (a slot's: the qkv op's sums, qkv_part)
   const float* src = reinterpret_cast<const float*>(g.sums) + ((epoch + g.layer) & 1u) * QKV_SLOTS * plane +
                      ((size_t)tile * NB + (size_t)t) * TILE_M;
-  // the two slots' sums, rounded to bf16 as the GEMM's output
+  // the QKV_SLOTS slots' sums, rounded to bf16 as the GEMM's output
   float x[2][ATT_IN_DIMS];
 #pragma unroll
   for (int half = 0; half < 2; half++) {
 #pragma unroll
     for (int i = 0; i < ATT_IN_DIMS; i += 4) {
-      const float4 f = __ldcg(reinterpret_cast<const float4*>(src + half * ROPE_HALF + d0 + i));
-      const float4 f1 = __ldcg(reinterpret_cast<const float4*>(src + plane + half * ROPE_HALF + d0 + i));
-      float a0 = f.x, a1 = f.y, a2 = f.z, a3 = f.w;
-      dk_add2(a0, a1, f1.x, f1.y);
-      dk_add2(a2, a3, f1.z, f1.w);
+      const float4 f0 = __ldcg(reinterpret_cast<const float4*>(src + half * ROPE_HALF + d0 + i));
+      float a0 = f0.x, a1 = f0.y, a2 = f0.z, a3 = f0.w;
+#pragma unroll
+      for (uint32_t sl = 1; sl < QKV_SLOTS; sl++) {
+        const float4 fs = __ldcg(reinterpret_cast<const float4*>(src + sl * plane + half * ROPE_HALF + d0 + i));
+        dk_add2(a0, a1, fs.x, fs.y);
+        dk_add2(a2, a3, fs.z, fs.w);
+      }
       x[half][i] = bf16_round(a0), x[half][i + 1] = bf16_round(a1);
       x[half][i + 2] = bf16_round(a2), x[half][i + 3] = bf16_round(a3);
     }
@@ -183,6 +194,7 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
 #pragma unroll
       for (int i = 0; i < ATT_IN_DIMS / 8; i++) dst[half * 8 + p0 + i] = o[half][i];
   }
+  }  // end pass loop
 }
 
 // the head's merge, distributed over its items once all are stored: item sp merges rows [32 sp / n, 32 (sp + 1) / n),
@@ -263,7 +275,11 @@ __device__ void attn_item(const Instr& in, const AttnDesc& g_ref, const DkArgs& 
   uint8_t* kv = sm.bbuf;
   uint8_t* qs = sm.bbuf + ATT_Q_OFF;
   const int w = pt >> 5, lane = pt & 31;
+#ifdef MK_DRAFT_B16
+  const int mt = w & 3, kg = 0, dh = w >> 2;
+#else
   const int mt = w & 1, kg = (w >> 1) & 1, dh = w >> 2;
+#endif
   // the rows of the keys written before this step (block-table lookups in parallel): before the dependency
   const uint32_t n_old = ks.old_end > k0 ? min(nk, ks.old_end - k0) : 0u;
   for (uint32_t j = k0 + pt; j < k0 + n_old; j += NWT) {

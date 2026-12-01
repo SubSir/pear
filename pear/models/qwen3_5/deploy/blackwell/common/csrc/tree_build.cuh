@@ -11,7 +11,7 @@ namespace tree {
 
 constexpr int TB_K = 16;          // candidates per position (the selector's TOPK)
 constexpr int TB_MAX_NODES = TREE_MAX;  // nodes of a tree at most (the root included): a half warp's lanes
-constexpr int TB_MAX_DEPTH = 7;   // the selector's steps at most (NSTEP)
+constexpr int TB_MAX_DEPTH = TREE_FRAME - 1;  // the selector's steps at most (NSTEP: 7 for b8, 15 for b16)
 
 __device__ __forceinline__ float tb_div_full(float a, float b) {  // (dk_select.cuh's walk: Triton's fp32 '/')
   float r;
@@ -83,7 +83,7 @@ __device__ inline void tree_build(const float* scores, const float* noise, const
   // so far, parent, rank, the rank path (4 bits a depth: BFS order = (depth, rank path))
   int depth = 0, cs = 0, nch = 0, par = -1, rank = 0;
   float score = 1.0f;
-  uint32_t rpath = 0u;
+  uint64_t rpath = 0ull;
   prep(0, 0, 0, 0);
   __syncwarp();
 #pragma unroll 1
@@ -96,15 +96,15 @@ __device__ inline void tree_build(const float* scores, const float* noise, const
     for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
     const int j = __ffs(__ballot_sync(0xffffffffu, can && f == best)) - 1;
     const int r = __shfl_sync(0xffffffffu, nch, j), d = __shfl_sync(0xffffffffu, depth, j) + 1;
-    const uint32_t pp = __shfl_sync(0xffffffffu, rpath, j);
+    const uint64_t pp = __shfl_sync(0xffffffffu, rpath, j);
     const int nu = sm.su[j][r], nsamp = sm.so[j][r];
     if (lane == j) nch++;
-    if (lane == n) depth = d, cs = nsamp, par = j, rank = r, score = best, rpath = (pp << 4) | (uint32_t)r;
+    if (lane == n) depth = d, cs = nsamp, par = j, rank = r, score = best, rpath = (pp << 4) | (uint64_t)r;
     if (d < ns) prep(n, d, nu, nsamp);
     __syncwarp();
   }
-  // BFS indices: (depth, rank path) ascending (rank paths of one depth: equal lengths)
-  const uint64_t key = ((uint64_t)depth << 32) | (rpath << (4 * (TB_MAX_DEPTH - depth)));
+  // BFS indices: (depth, rank path) ascending (rank paths of one depth: equal lengths; 4-bit depth + 60-bit rpath)
+  const uint64_t key = ((uint64_t)depth << 60) | (rpath << (4 * (TB_MAX_DEPTH - depth)));
   int bfs = 0;
 #pragma unroll
   for (int j = 0; j < TB_MAX_NODES; j++) {
@@ -228,7 +228,7 @@ __device__ inline void tree_build_mt(const float* scores, const float* noise, co
     TreeNode* nodes = tb->node;
     int depth = 0, cs = 0, nch = 0, par = -1, rank = 0, row_id = 0;
     float score = 1.0f;
-    uint32_t rpath = 0u;
+    uint64_t rpath = 0ull;
     if (lane == 0 && !is_dry_run) sm.row_of[0] = 0;
 #pragma unroll 1
     for (int n = 1; n < n_nodes; n++) {
@@ -240,22 +240,22 @@ __device__ inline void tree_build_mt(const float* scores, const float* noise, co
       const int j = __ffs(__ballot_sync(0xffffffffu, can && f == best) & 0xffffu) - 1;
       const int r = __shfl_sync(0xffffffffu, nch, j, 16), d = __shfl_sync(0xffffffffu, depth, j, 16) + 1;
       const int j_row = __shfl_sync(0xffffffffu, row_id, j, 16);
-      const uint32_t pp = __shfl_sync(0xffffffffu, rpath, j, 16);
+      const uint64_t pp = __shfl_sync(0xffffffffu, rpath, j, 16);
       const int nsamp = is_dry_run ? 0 : sm.so[j_row][r];
       const int new_row = d < ns ? d * TB_K + nsamp : 0;
       if (lane == j) nch++;
       if (lane == n) {
-        depth = d, cs = nsamp, par = j, rank = r, score = best, rpath = (pp << 4) | (uint32_t)r;
+        depth = d, cs = nsamp, par = j, rank = r, score = best, rpath = (pp << 4) | (uint64_t)r;
         row_id = new_row;
         if (!is_dry_run) sm.row_of[n] = (uint8_t)new_row;
       }
       __syncwarp();
     }
-    const uint32_t key = ((uint32_t)depth << 28) | (rpath << (4 * (TB_MAX_DEPTH - depth)));
+    const uint64_t key = ((uint64_t)depth << 60) | (rpath << (4 * (TB_MAX_DEPTH - depth)));
     int bfs = 0;
 #pragma unroll
     for (int j = 0; j < TB_MAX_NODES; j++) {
-      const uint32_t o = __shfl_sync(0xffffffffu, key, j, 16);
+      const uint64_t o = __shfl_sync(0xffffffffu, key, j, 16);
       bfs += j < n_nodes && o < key;
     }
     if (lane < n_nodes && !is_dry_run) sm.nidx[lane] = (uint8_t)bfs;

@@ -11,8 +11,10 @@ class BlackwellNvfp4Extension(CudaExtension):
     # no fast math: the kernel reproduces the lowerings of the kernels it replaces (div.full, ex2.approx, rsqrt.approx)
     # no -std: torch adds the C++ standard its headers need
     # PEAR_MK_DEBUG_BSENT=1 (debug): the MMA issuer traps on a sentinel in a landed B stage of a validated operand
-    CUDA_FLAGS = ("-O3", "-lineinfo", "-DMK_PARK9") + (
-        ("-DMK_DEBUG_BSENT",) if os.environ.get("PEAR_MK_DEBUG_BSENT") == "1" else ()
+    CUDA_FLAGS = (
+        ("-O3", "-lineinfo", "-DMK_PARK9")
+        + (("-DMK_DEBUG_BSENT",) if os.environ.get("PEAR_MK_DEBUG_BSENT") == "1" else ())
+        + (("-DMK_DRAFT_B16",) if os.environ.get("PEAR_DRAFT_B16") == "1" else ())
     )
     LINK_FLAGS = ()
 

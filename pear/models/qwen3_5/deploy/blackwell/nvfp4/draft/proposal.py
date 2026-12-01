@@ -4,6 +4,7 @@ import torch
 
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.quant import Fp4Weight
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.schedule import (
+    DRAFT_B16,
     NB,
     NO_CTR,
     QB,
@@ -155,7 +156,11 @@ class DraftProposal:
         self.hsel = buffer(NSTEP, RANK)
         lm_k = 2 * self.weights.lm_weight.shape[1]
         self.fp4_image = buffer(DraftSchedule.fp4_image_bytes(lm_k), dtype=torch.uint8)  # the LM head's NVFP4 B operand
-        self.topk_part = buffer(self.num_sms, NSTEP, TOPK, dtype=torch.int64)
+        self.topk_part = (
+            buffer(NSTEP, self.num_sms, TOPK, dtype=torch.int64)
+            if DRAFT_B16
+            else buffer(self.num_sms, NSTEP, TOPK, dtype=torch.int64)
+        )
         self.candidates = buffer(NSTEP, TOPK, dtype=torch.int64)
         self.unary_scores = buffer(NSTEP, TOPK, dtype=torch.float32)
         self.scores = buffer(NSTEP, TOPK, TOPK, dtype=torch.float32)

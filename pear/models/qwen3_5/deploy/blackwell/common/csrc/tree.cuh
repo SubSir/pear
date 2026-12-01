@@ -5,7 +5,11 @@
 #include <cstdint>
 
 constexpr int TREE_MAX = 16;   // nodes at most (the GEMVs' B_NT)
-constexpr int TREE_FRAME = 8;  // vLLM's rows of a step (the token and 7 drafts) = the tree's depth at most + 1
+#ifdef MK_DRAFT_B16
+constexpr int TREE_FRAME = 16;  // vLLM's rows of a step (the token and 15 drafts) = the tree's depth at most + 1
+#else
+constexpr int TREE_FRAME = 8;   // vLLM's rows of a step (the token and 7 drafts) = the tree's depth at most + 1
+#endif
 constexpr int TREE_SHAPE_BEST = 0, TREE_SHAPE_CHAIN = 1;  // TreeBuf::shape
 
 struct TreeNode {       // 12 bytes

@@ -49,7 +49,9 @@ SR_TREE = 92  # a tree step's nodes (0: a chain step), its flags, its TreeBuf (u
 SR_TREE_FLAGS = 93
 SR_TREE_PTR = 94
 TREE_GREEDY = 1  # SR_TREE_FLAGS: temperature 0
-TREE_MAX, TREE_FRAME, TREE_BYTES = 16, 8, 2256  # common/csrc/tree.cuh
+TREE_MAX = 16
+TREE_FRAME = 16 if os.environ.get("PEAR_DRAFT_B16") == "1" else 8
+TREE_BYTES = 2256  # common/csrc/tree.cuh
 TREE_SHAPES = {"best": 0, "chain": 1}  # TreeBuf::shape
 # tree mode: PEAR_TREE=N nodes per verify step (unset / 0: chain steps only, as without the tree), PEAR_TREE_SHAPE
 TREE_N = int(os.environ.get("PEAR_TREE", "0"))

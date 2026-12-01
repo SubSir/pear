@@ -213,7 +213,11 @@ __device__ __forceinline__ void mma_gemv(const Instr& in, const GemvDesc& d, con
 // a tile's accumulator slots at most
 template <int N>
 __host__ __device__ constexpr uint32_t acc_slots() {
-  constexpr int ACC_FLOATS = 64;  // fp32 slot values a finisher holds per row (schedule.py ACC_FLOATS)
+#ifdef MK_DRAFT_B16
+  constexpr int ACC_FLOATS = 128;  // b16: up to 8 slots at N=16, 4 slots at N=32 (schedule.py ACC_FLOATS)
+#else
+  constexpr int ACC_FLOATS = 64;   // fp32 slot values a finisher holds per row (schedule.py ACC_FLOATS)
+#endif
   return ACC_FLOATS / N;
 }
 // a split-K part's place in its tile: the tile's parts, its accumulator slots in use, the part's slot
@@ -262,7 +266,7 @@ __device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& p
   if (!*reinterpret_cast<volatile uint32_t*>(sm.eflag)) return false;
   // the slots summed in slot order, a group of GROUP_VALUES values per row in flight at once
   constexpr int GROUP_VALUES = 16;  // a row's values in flight at once (the registers' limit: no spills)
-  constexpr uint32_t G = GROUP_VALUES / N;
+  constexpr uint32_t G = GROUP_VALUES >= N ? GROUP_VALUES / N : 1u;
   float4 t[N / 4];
 #pragma unroll
   for (uint32_t k0 = 0; k0 < acc_slots<N>(); k0 += G) {
@@ -295,14 +299,13 @@ __device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& p
 // this thread's accumulator row of buffer `slot` (N columns)
 template <int N>
 __device__ __forceinline__ void load_acc(const Smem& sm, uint32_t slot, float (&v)[N]) {
-  float h[8];
-  tc_ld8(sm.tmem + slot * T_ACC, h);
+  static_assert(N % 8 == 0, "load_acc: multiple of 8 columns");
 #pragma unroll
-  for (int i = 0; i < 8; i++) v[i] = h[i];
-  if (N > 8) {
-    tc_ld8(sm.tmem + slot * T_ACC + 8, h);
+  for (int q = 0; q < N; q += 8) {
+    float h[8];
+    tc_ld8(sm.tmem + slot * T_ACC + q, h);
 #pragma unroll
-    for (int i = 0; i < 8; i++) v[(8 + i) % N] = h[i];
+    for (int i = 0; i < 8; i++) v[q + i] = h[i];
   }
 }
 

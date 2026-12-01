@@ -79,12 +79,12 @@ __device__ void tree_prep(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a,
   for (int n = tid; n < B; n += NTH) ts.nodes[n] = ta.tb->node[n];
   const int64_t pos0 = tree_pos0(a);
   const uint64_t seed = (uint64_t)*a.seed;
-  if (tid < (TB_MAX_DEPTH + 1) * TB_K) {
-    const uint64_t pos = (uint64_t)(pos0 + tid / TB_K);
-    ts.coin[tid / TB_K][tid % TB_K] = tl_rand32(seed, pos | ((uint64_t)(tid % TB_K) << 32));
+  for (int k = tid; k < (TB_MAX_DEPTH + 1) * TB_K; k += NTH) {
+    const uint64_t pos = (uint64_t)(pos0 + k / TB_K);
+    ts.coin[k / TB_K][k % TB_K] = tl_rand32(seed, pos | ((uint64_t)(k % TB_K) << 32));
   }
-  if (tid >= NTH - (TB_MAX_DEPTH + 1))  // (threads past the coins')
-    ts.key[NTH - 1 - tid] = (uint64_t)philox_randint(seed, (uint64_t)(pos0 + NTH - 1 - tid)) | SS_NOISE_KEY_HI;
+  if (tid < TB_MAX_DEPTH + 1)
+    ts.key[tid] = (uint64_t)philox_randint(seed, (uint64_t)(pos0 + tid)) | SS_NOISE_KEY_HI;
   if (tid == 0) ts.pos0 = pos0;
 }
 
