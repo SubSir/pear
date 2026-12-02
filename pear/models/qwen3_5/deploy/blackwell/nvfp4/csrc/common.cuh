@@ -24,10 +24,7 @@ __device__ __forceinline__ uint32_t ring3_nxt(uint32_t cfg, uint32_t epoch) {
 // The GEMV width: B's rows, the MMAs' N (schedule.py B_NT). B is K-major no-swizzle core matrices [16-byte K group]
 // [B_NT rows][16 bytes]: its K groups B_GS bytes apart (the descriptor's LBO), its 8-row core matrices 128 bytes apart
 // (SBO). The per-token code (epilogue, prologue, activations: megakernel.cu NT) stays at 8-row sub-blocks.
-#ifndef MK_B_NT  // 8: the b8 draft's chain build (extension.py B_NT)
-#define MK_B_NT 16
-#endif
-constexpr int B_NT = MK_B_NT;
+constexpr int B_NT = 16;
 constexpr int B_GS = B_NT * 16;
 static_assert(B_NT % 8 == 0 && B_NT <= 256, "the MMAs' N: 8-row core matrices, the descriptor's 6-bit N >> 3");
 
