@@ -117,10 +117,14 @@ class DraftProposal:
         # the kernel projections' outputs [parity 2][side 2][tap 2][group 320][token] (the GEMV's rows): the fp32 sums
         # (csrc E_COEF), each launch's in its parity's half
         # Pool sequential draft layer scratch across layers to keep transient activations L2-resident (~160 MB -> 26 MB)
-        c_a = buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32)
-        c_m = buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32)
-        self.c_attn = [c_a] * num_layers
-        self.c_mlp = [c_m] * num_layers
+        if num_layers % 2 == 1:
+            c_a = buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32)
+            c_m = buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32)
+            self.c_attn = [c_a] * num_layers
+            self.c_mlp = [c_m] * num_layers
+        else:
+            self.c_attn = [buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32) for _ in range(num_layers)]
+            self.c_mlp = [buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32) for _ in range(num_layers)]
         q_s = buffer(QB, NQH, HDIM)
         self.queries = [q_s] * num_layers
         # qkv's sums [parity 2][slot][tile 48][column NB][row 128] (fp32, csrc E_QKV): the attention items sum the slots

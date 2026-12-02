@@ -41,15 +41,18 @@ __device__ __forceinline__ int64_t query_pos(const DkArgs& a, const StepState& s
 }
 
 // the step's tables the finishers read, filled once per launch by the epilogue warps (fill_step) before their first op
-struct alignas(16) StepSmem {  // (16: the rotary rows are written in 16-byte pieces)
+struct alignas(16) StepSmem {
   StepState st;
-  int64_t ctx_pos[NCTX];  // the committed tokens' positions (0 past n_valid)
-  int64_t ctx_row[NCTX];  // their draft-cache row of KV head 0 (+ kvh * kv_block for head kvh), -1: no write
-  uint16_t cs[NB][HDIM];  // the rotary cos | sin rows (bf16) of the query block's positions, then the committed tokens'
+#ifndef MK_DRAFT_B16
+  int64_t ctx_pos[NCTX];
+  int64_t ctx_row[NCTX];
+  uint16_t cs[NB][HDIM];
+#endif
 };
 __device__ void fill_step(const DkArgs& a, StepSmem& ss, int ept) {
   if (ept == 0) ss.st = step_state(a);
   named_sync(BAR_EPI, NEPI);
+#ifndef MK_DRAFT_B16
   const StepState s = ss.st;
   const uint32_t kvb = a.tab.kv_block;
   if (ept < NCTX) {
@@ -57,19 +60,20 @@ __device__ void fill_step(const DkArgs& a, StepSmem& ss, int ept) {
     if ((uint32_t)ept < s.n_valid) {
       pos = __ldcg(a.step.positions + ept);
       const int32_t blk = __ldcg(a.step.block_table + pos / kvb);
-      if (blk != 0) row = (int64_t)blk * NKVH * kvb + pos % kvb;  // the null block takes no write
+      if (blk != 0) row = (int64_t)blk * NKVH * kvb + pos % kvb;
     }
     ss.ctx_pos[ept] = pos;
     ss.ctx_row[ept] = row;
   }
   named_sync(BAR_EPI, NEPI);
-  constexpr int PIECES = HDIM * 2 / 16;  // 16-byte pieces of a row
+  constexpr int PIECES = HDIM * 2 / 16;
   for (int i = ept; i < NB * PIECES; i += NEPI) {
     const int r = i / PIECES, piece = i % PIECES;
     const int64_t pos = r < QB ? query_pos(a, s, r) : ss.ctx_pos[r - QB];
     *reinterpret_cast<uint4*>(&ss.cs[r][piece * 8]) = __ldg(reinterpret_cast<const uint4*>(a.tab.cos_sin + (size_t)pos * HDIM) + piece);
   }
   named_sync(BAR_EPI, NEPI);
+#endif
 }
 
 // a warp's per-token sums of T values per lane over its 32 lanes by a transposing butterfly: each step pairs lanes l
@@ -132,6 +136,25 @@ __device__ __forceinline__ void load_coefs(const float* coef, uint32_t g, uint32
 
 // ---- E_COEF: the tile's sums (row r's QB tokens) into the launch's parity of the kernel projection's output (fp32,
 // contiguous; a tile's rows contiguous): the readers round them to bf16 ----
+#ifdef MK_DRAFT_B16
+// Direct E_COEF accumulation (like E_QKV): every split-K part atomically adds its float4 sums straight into
+// c_attn/c_mlp[(epoch + d.layer) & 1] with NO reduce_part, NO tile_ctr, NO finisher read-back; first part zeroes next parity!
+__device__ __forceinline__ void coef_part(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB],
+                                          uint32_t epoch, bool is_first_part) {
+  const uint32_t r = mt * TILE_M + ept;
+  if (r >= d.rows) return;
+  const uint32_t par = (epoch + d.layer) & 1u;
+  float* dst = reinterpret_cast<float*>(d.e[0]) + par * COEF_HALF + r * QB;
+#pragma unroll
+  for (int i = 0; i < QB; i += 4) red_add_v4(dst + i, v[i], v[i + 1], v[i + 2], v[i + 3]);
+  if (is_first_part) {
+    float4* nxt = reinterpret_cast<float4*>(reinterpret_cast<float*>(d.e[0]) + (par ^ 1u) * COEF_HALF + r * QB);
+    const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int q = 0; q < QB / 4; q++) __stcg(nxt + q, z);
+  }
+}
+#endif
 __device__ __forceinline__ void finish_coef(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB],
                                             uint32_t epoch) {
   const uint32_t r = mt * TILE_M + ept;
@@ -206,6 +229,32 @@ struct FinIn {
     return mode == 0 ? bf16lo(r[t]) : mode == 1 ? bf16_round(__uint_as_float(r[t])) : __uint_as_float(r[t]);
   }
 };
+#ifdef MK_DRAFT_B16
+__device__ __forceinline__ void prefetch_l2(const void* p) {
+  asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+}
+__device__ __forceinline__ void prefetch_fin(const GemvDesc& d, uint32_t mt, int ept, const Smem& sm, const DkArgs& a,
+                                             uint32_t epoch) {
+  constexpr int RESID_IN = 2, COEF_IN = 3, BASE_IN = 4;
+  const uint32_t c = mt * TILE_M + ept, g = c / CONV_GSIZE;
+  const float* coef = reinterpret_cast<const float*>(d.e[COEF_IN]) + ((epoch + d.layer) & 1u) * COEF_HALF;
+  const unsigned short* base = reinterpret_cast<const unsigned short*>(d.e[BASE_IN]) + 2 * HID;
+  prefetch_l2(base + c);
+  prefetch_l2(base + HID + c);
+  if ((ept & 15) == 0) {
+    prefetch_l2(coef + coef_row(1, 0, g) * QB);
+    prefetch_l2(coef + coef_row(1, 1, g) * QB);
+  }
+  if (d.resid == 0) {
+    prefetch_l2(a.tab.embed + (size_t)query_id(a, sm.step->st, 0) * HID + c);
+    prefetch_l2(a.tab.embed + (size_t)query_id(a, sm.step->st, 1) * HID + c);
+  } else {
+    const unsigned int* rf = reinterpret_cast<const unsigned int*>(d.e[RESID_IN]);
+#pragma unroll
+    for (int t = 0; t < QB; t++) prefetch_l2(rf + (size_t)t * HID + c);
+  }
+}
+#endif
 __device__ __forceinline__ FinIn load_fin(const GemvDesc& d, uint32_t mt, int ept, const Smem& sm, const DkArgs& a,
                                           uint32_t epoch) {
   constexpr int RESID_IN = 2;  // e[RESID_IN]: E_RESID's residual (finish_resid)
@@ -215,11 +264,27 @@ __device__ __forceinline__ FinIn load_fin(const GemvDesc& d, uint32_t mt, int ep
   f.b = 0;
   if (d.epi == E_RESID) {
     const uint32_t c = mt * TILE_M + ept, g = c / CONV_GSIZE;
+#ifdef MK_DRAFT_B16
+    const float* coef = reinterpret_cast<const float*>(d.e[COEF_IN]) + ((epoch + d.layer) & 1u) * COEF_HALF;
+#else
     const float* coef = reinterpret_cast<const float*>(d.e[COEF_IN]) + (epoch & 1) * COEF_HALF;
+#endif
     const unsigned short* base = reinterpret_cast<const unsigned short*>(d.e[BASE_IN]) + 2 * HID;  // side 1
     const unsigned int* rf = reinterpret_cast<const unsigned int*>(d.e[RESID_IN]);
     f.b = (uint32_t)__ldg(base + c) | ((uint32_t)__ldg(base + HID + c) << 16);
     load_coefs(coef, g, 1, f.c);
+#ifdef MK_DRAFT_B16
+    if (d.resid == 0) {
+      const unsigned short* emb = reinterpret_cast<const unsigned short*>(a.tab.embed);
+      f.r[0] = __ldg(emb + (size_t)query_id(a, sm.step->st, 0) * HID + c);
+      const uint32_t m_emb = __ldg(emb + (size_t)query_id(a, sm.step->st, 1) * HID + c);
+#pragma unroll
+      for (int t = 1; t < QB; t++) f.r[t] = m_emb;
+    } else {
+#pragma unroll
+      for (int t = 0; t < QB; t++) f.r[t] = __ldcg(rf + (size_t)t * HID + c);
+    }
+#else
 #pragma unroll
     for (int t = 0; t < QB; t++) {
       if (d.resid == 0)
@@ -227,6 +292,7 @@ __device__ __forceinline__ FinIn load_fin(const GemvDesc& d, uint32_t mt, int ep
       else
         f.r[t] = __ldcg(rf + (size_t)t * HID + c);
     }
+#endif
   }
   return f;
 }
@@ -241,6 +307,28 @@ __device__ __forceinline__ void finish_resid(const GemvDesc& d, uint32_t mt, int
   float sq[QB];
   const float b0 = f.base0(), b1 = f.base1();
   float prev_o = 0.f;
+#ifdef MK_DRAFT_B16
+#pragma unroll
+  for (int t = 0; t < QB; t += 2) {
+    const uint32_t o2 = pack_bf16x2(v[t], v[t + 1]);
+    const float ot0 = bf16lo(o2), ot1 = bf16hi(o2);
+    float c0a = bf16lo(f.c[t]), c1a = bf16hi(f.c[t]);
+    dk_add2(c0a, c1a, b0, b1);
+    const float tail0 = t > 0 ? __fmul_rn(c1a, prev_o) : 0.f;
+    const float y0 = d.conv_fma ? __fmaf_rn(c0a, ot0, tail0) : __fadd_rn(__fmul_rn(c0a, ot0), tail0);
+    const float xt0 = __fadd_rn(y0, f.resid(t, d.resid));
+    xo[(size_t)t * HID + c] = xt0;
+    sq[t] = xt0 * xt0;
+    float c0b = bf16lo(f.c[t + 1]), c1b = bf16hi(f.c[t + 1]);
+    dk_add2(c0b, c1b, b0, b1);
+    const float tail1 = __fmul_rn(c1b, ot0);
+    const float y1 = d.conv_fma ? __fmaf_rn(c0b, ot1, tail1) : __fadd_rn(__fmul_rn(c0b, ot1), tail1);
+    const float xt1 = __fadd_rn(y1, f.resid(t + 1, d.resid));
+    xo[(size_t)(t + 1) * HID + c] = xt1;
+    sq[t + 1] = xt1 * xt1;
+    prev_o = ot1;
+  }
+#else
 #pragma unroll
   for (int t = 0; t < QB; t++) {
     const float ot = bf16_round(v[t]);
@@ -253,6 +341,7 @@ __device__ __forceinline__ void finish_resid(const GemvDesc& d, uint32_t mt, int
     sq[t] = xt * xt;
     prev_o = ot;
   }
+#endif
   const float tot = tile_sum_tok<QB>(sq, sm, ept, ept);
   if (ept < QB) red_add_ssq(reinterpret_cast<long long*>(d.e[1]) + (epoch & 1) * QB + ept, tot);
 }

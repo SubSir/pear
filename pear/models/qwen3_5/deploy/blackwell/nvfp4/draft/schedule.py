@@ -24,7 +24,7 @@ F_XN = 2  # a kernel projection writing its normed rows (bf16) / a two-phase GEM
 TILE_M = 128
 ACC_FLOATS = 128 if DRAFT_B16 else 64  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
 PIECE_SLOTS = 5  # a pieced tile's accumulator slots at most (its parts: twice as many)
-QKV_SLOTS = 2  # csrc QKV_SLOTS: the qkv op's slots (its tiles' parts at most twice as many)
+QKV_SLOTS = 1 if DRAFT_B16 else 2  # csrc QKV_SLOTS: b16 uses 1 FP32 atomic slot
 BAND_SLOT = 1 << 15  # csrc part_slot: the instruction's slot field holds its band and the band count (a table lookup)
 CHUNK = 128  # K bytes per ring stage
 CHUNK_K = 2 * CHUNK  # NVFP4: K values per chunk
@@ -35,7 +35,7 @@ QB = 16 if DRAFT_B16 else 8  # the query block (B rows of every op but qkv)
 NB = 32 if DRAFT_B16 else 16  # B rows of qkv (QB query + QB committed tokens)
 # a B build's input staging per (chunk, row) (csrc dk_operand.cuh in_row): copies, normed rows; the conv's coefficients
 # per chunk (CONV_REC)
-IN_COPY, IN_NORM, CONV_REC = 32 * 16, 32 * 32 + 32 * 16, 16 * 2 * QB * 2
+IN_COPY, IN_NORM, CONV_REC = 32 * 16, (32 * 32 if DRAFT_B16 else 32 * 32 + 32 * 16), 16 * 2 * QB * 2
 NROLE = 5  # the warp roles' progress words per SM (producer, MMA, scales, epilogue, workers)
 BSLOTS = 64  # B slot barriers per SM (dk_layout.cuh BBUF_CHUNKS)
 # a two-phase B operand's offset (bytes) and first B slot: the previous op's B fits below
@@ -43,7 +43,7 @@ PREP_OFF, PREP_SLOT0 = (6144, 4) if DRAFT_B16 else (4096, 8)
 CTX_STEPS = 6  # csrc dk_layout.cuh CTX_STEPS: qkv's context rows' TMEM cache holds 2 x CTX_STEPS chunks
 SEL_SS_OFF = 53248 if DRAFT_B16 else 32768  # csrc dk_select.cuh SEL_SS_OFF: the selector's scratch in the B buffer
 SEL_LIST_BATCH = 8  # csrc dk_select.cuh SEL_LIST_BATCH: steps per list-merge batch under DRAFT_B16
-STG_STREAM_CHUNKS = 4  # csrc finish_operand: double-buffered 2*CPS (32 KB) staging for F_XN under DRAFT_B16
+STG_STREAM_CHUNKS = 0  # csrc finish_operand: F_XN reads directly via L2 __ldcg (no SMEM staging under DRAFT_B16)
 HEADS_PER_LANE = 5  # csrc dk_select.cuh HEADS_PER_LANE: the SMs' list heads a lane takes in the merge (32 lanes)
 
 
@@ -165,7 +165,7 @@ class DraftSchedule:
         max_chunks = min(
             (self.bbuf_bytes - b_off - 2 * SFB_SLACK - fixed_stg) // per_chunk, BSLOTS - b_slot0, band_chunks
         )
-        max_parts = 2 * (QKV_SLOTS if epi == Epi.QKV else min(PIECE_SLOTS, ACC_FLOATS // n))
+        max_parts = (4 if epi == Epi.QKV else 2 * min(PIECE_SLOTS, ACC_FLOATS // n))
         piece_ranges = self.pieces(mtiles, kchunks, max_chunks, max_parts)
         is_pieced = piece_ranges is not None
         ranges = piece_ranges if is_pieced else self.bands(mtiles, kchunks, max_chunks)
@@ -203,17 +203,22 @@ class DraftSchedule:
 
         parts, slots, slot_of, per_slot = [0] * mtiles, [0] * mtiles, [], {}
         slot_table = [0] * (mtiles * n_bands * 2)
+        single_slot = DRAFT_B16
         if not is_pieced:
             for mt in range(mtiles):
                 k = 0
                 for band in range(n_bands):
                     for j in range(band_parts.get((mt, band), 0)):
-                        slot_table[(mt * n_bands + band) * 2 + j] = k // 2
+                        slot_table[(mt * n_bands + band) * 2 + j] = 0 if single_slot else (k // 2)
                         k += 1
-                slots[mt] = -(-k // 2)
+                slots[mt] = (1 if k > 0 else 0) if single_slot else -(-k // 2)
 
         for kb0, kbw, r0, r1 in ranges:
-            slot = parts[r0 // kbw] // 2 if is_pieced else BAND_SLOT | (n_bands << self.N_BANDS_SHIFT) | band_index[kb0]
+            slot = (
+                (0 if single_slot else (parts[r0 // kbw] // 2))
+                if is_pieced
+                else BAND_SLOT | (n_bands << self.N_BANDS_SHIFT) | band_index[kb0]
+            )
             slot_of.append(slot)
             for mt in range(r0 // kbw, (r1 - 1) // kbw + 1) if r0 < r1 else ():
                 if is_pieced:
@@ -224,7 +229,7 @@ class DraftSchedule:
                 if is_pieced:
                     slots[mt] = max(slots[mt], slot + 1)
                 per_slot[mt, part_slot] = per_slot.get((mt, part_slot), 0) + 1
-        assert max(parts) < self.TILE_PARTS_BOUND and max(per_slot.values()) <= 2 and max(slots) <= ACC_FLOATS // n, (
+        assert max(parts) < self.TILE_PARTS_BOUND and (single_slot or max(per_slot.values()) <= 2) and max(slots) <= ACC_FLOATS // n, (
             "split-K slots"
         )
         assert epi != Epi.QKV or max(slots) <= QKV_SLOTS, "the qkv sums' slots (csrc qkv_part)"
@@ -234,7 +239,7 @@ class DraftSchedule:
         acc_stride = 1 << (max(1, max(slots)) - 1).bit_length()
         acc_sh = acc_stride.bit_length()
         acc_elems = mtiles * acc_stride * TILE_M * n
-        if epi == Epi.QKV or max(parts) <= 1:
+        if epi == Epi.QKV or (DRAFT_B16 and epi == Epi.COEF) or max(parts) <= 1:
             acc = torch.zeros(1, dtype=torch.float32, device=self.device)
         elif epi == Epi.LOGITS:
             acc = torch.zeros(acc_elems, dtype=torch.float32, device=self.device)
@@ -389,7 +394,17 @@ class DraftSchedule:
             SELECT.pack(part.data_ptr(), cand.data_ptr(), unary.data_ptr(), hsel.data_ptr(), scores.data_ptr(), n_part)
         )
         desc = len(self.descs) - 1
-        self.sm_instrs[0].append(INSTR.pack(Op.SELECT, desc, dep, NO_CTR, 0, 0, 0, 0, 0, dep2 + 1, 0, 0, 0))
+        if DRAFT_B16:
+            nstep = part.shape[0]
+            assert nstep <= self.nsm
+            cand_base = self.new_counter(1)
+            for _ in range(1, nstep):
+                self.new_counter(1)
+            scores_ctr = self.new_counter(nstep)
+            for s_i in range(nstep):
+                self.sm_instrs[s_i].append(INSTR.pack(Op.SELECT, desc, dep, NO_CTR, cand_base, scores_ctr, 0, 0, s_i, dep2 + 1, 0, 0, 0))
+        else:
+            self.sm_instrs[0].append(INSTR.pack(Op.SELECT, desc, dep, NO_CTR, 0, 0, 0, 0, 0, dep2 + 1, 0, 0, 0))
 
     def finalize(self) -> dict:
         """The schedule's device tensors."""
