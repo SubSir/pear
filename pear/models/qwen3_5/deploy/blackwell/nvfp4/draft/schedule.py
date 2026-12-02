@@ -22,7 +22,9 @@ KIND_NVFP4 = 1  # csrc Kind: the GEMVs' weights and B operands are NVFP4
 F_NOGATE = 1  # a GEMV whose weights stream without waiting for the SM's previous GEMV's release
 F_XN = 2  # a kernel projection writing its normed rows (bf16) / a two-phase GEMV whose first phase copies them
 TILE_M = 128
-ACC_FLOATS = 128 if DRAFT_B16 else 64  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
+ACC_FLOATS = (
+    128 if DRAFT_B16 else 64
+)  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
 PIECE_SLOTS = 5  # a pieced tile's accumulator slots at most (its parts: twice as many)
 QKV_SLOTS = 2  # csrc QKV_SLOTS: the qkv op's slots (its tiles' parts at most twice as many)
 BAND_SLOT = 1 << 15  # csrc part_slot: the instruction's slot field holds its band and the band count (a table lookup)

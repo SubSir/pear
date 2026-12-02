@@ -52,11 +52,11 @@ TREE_GREEDY = 1  # SR_TREE_FLAGS: temperature 0
 TREE_MAX = 16
 TREE_FRAME = 16 if os.environ.get("PEAR_DRAFT_B16") == "1" else 8
 TREE_BYTES = 2256  # common/csrc/tree.cuh
-TREE_SHAPES = {"best": 0, "chain": 1}  # TreeBuf::shape
-# tree mode: PEAR_TREE=N nodes per verify step (unset / 0: chain steps only, as without the tree), PEAR_TREE_SHAPE
+# tree mode: PEAR_TREE=N nodes per verify step (unset / 0: chain steps only, as without the tree)
 TREE_N = int(os.environ.get("PEAR_TREE", "0"))
-TREE_SHAPE = TREE_SHAPES[os.environ.get("PEAR_TREE_SHAPE", "best")]
-SS_ROWS = max(TREE_FRAME, TREE_N)  # the spec sampler's logits rows = its ring slots' sampled rows (SsDesc nt: their stride)
+SS_ROWS = max(
+    TREE_FRAME, TREE_N
+)  # the spec sampler's logits rows = its ring slots' sampled rows (SsDesc nt: their stride)
 SR_SS = 96  # the spec sampler's step words (spec_sample.cuh SsStepWord)
 SR_BK = 108  # the step's inputs written by the launch (step.cuh BookWord)
 # BookWord: the request's row, whether OP_BOOK writes the step's inputs, the previous launched step, its host flag value
@@ -385,7 +385,7 @@ class DecodeStep:
         # the tree a tree step verifies (common/csrc/tree.cuh TreeBuf): the draft phase of a launch builds the next one
         assert TREE_N == 0 or TREE_FRAME <= TREE_N <= min(NT, TREE_MAX), f"PEAR_TREE={TREE_N}: 8..{min(NT, TREE_MAX)}"
         self.tree = torch.zeros(TREE_BYTES, dtype=torch.uint8, device=device)
-        self.tree[:8].view(torch.int32).copy_(torch.tensor([TREE_N, TREE_SHAPE], dtype=torch.int32))
+        self.tree[:8].view(torch.int32).copy_(torch.tensor([TREE_N, 0], dtype=torch.int32))  # TreeBuf::shape 0: best
         self.schedule = self.build(view, device)
 
         # the draft's proposal (draft.proposal.DraftProposal) after the step on every SM, the spec sampler's tokens its
@@ -699,8 +699,14 @@ class DecodeStep:
             assert pro["pro"] != Pro.NORM_IN, "the first layer is a Gated DeltaNet layer (OP_PUB's operands)"
             qkv = layer.core.qkv
             proj_ctr, proj_desc = schedule.add_gemv(
-                w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, lighten=pro.get("src"),
-                is_attn_qkv=True, **gemv_args,
+                w=qkv.weight,
+                kind=Kind.FP8,
+                dep=dep,
+                alpha=qkv.alpha,
+                gs=qkv.input_scale,
+                lighten=pro.get("src"),
+                is_attn_qkv=True,
+                **gemv_args,
             )
             return proj_ctr, [proj_desc]
 
@@ -727,7 +733,9 @@ class DecodeStep:
                 w=ba_bytes, kind=Kind.BF16, dep=dep, alpha=1.0, gs=1.0, is_exact=True, **gemv_args
             )
             if TREE_N >= 16:
-                self.pre_at = schedule.mark()  # overlap Layer 0 OP_GDNT_PRE replay with in_proj MMA/epilogue (-15 us GDN_CORE)
+                self.pre_at = (
+                    schedule.mark()
+                )  # overlap Layer 0 OP_GDNT_PRE replay with in_proj MMA/epilogue (-15 us GDN_CORE)
             return ba_ctr, [proj_desc, ba_desc]  # ba_ctr completes after proj_ctr on every SM
 
         # in_proj_qkv (the rows the core reads; its sums as tagged words per K part, its prologue leaving the normed

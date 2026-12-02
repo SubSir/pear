@@ -1,6 +1,5 @@
 import collections
 import math
-import os
 import struct
 from enum import IntEnum
 
@@ -253,10 +252,6 @@ class Schedule:
 
     def __init__(self, nsm: int, device: torch.device) -> None:
         self.nsm, self.device = nsm, device
-        # (tuning: PEAR_SCHED_OVERRIDES="SEG_PEN=4,FIN_PEN=24" sets this schedule's cost-model constants)
-        for item in filter(None, os.environ.get("PEAR_SCHED_OVERRIDES", "").split(",")):
-            name, value = item.split("=")
-            setattr(self, name, type(getattr(Schedule, name))(float(value)))
         self.descs: list[bytes] = []
         self.sm_instrs: list[list[bytes]] = [[] for _ in range(nsm)]
         self.ctr_count: list[int] = []
@@ -458,7 +453,8 @@ class Schedule:
         is_aligned: bool = False,  # order-independent sums: a split with at most two parts per M tile (0 + a + b)
         val: bool = False,  # ACC_CNT: the validated hand-off (its consumers are RMSNorm prologues)
         balance: int | None = None,  # exact ops: a split evening out each SM's stages of this op and of op balance
-        lighten: int | None = None,  # a FIN op whose finisher SMs (its M tiles' first parts) get this op's lighter shares
+        lighten: int
+        | None = None,  # a FIN op whose finisher SMs (its M tiles' first parts) get this op's lighter shares
         has_ll_out: bool = False,  # ACC_CNT: each output also as a tagged word {bf16, launch token & 0xffff}
         has_ll_parts: bool = False,  # ACC_F32: each part's sums as tagged words {fp32, token} a GDN core polls
         act_stride: int = 0,  # PRO_ACT: the operand validated, 2 copies act_stride bytes apart (GT_GNORM), dep NO_CTR
@@ -498,8 +494,12 @@ class Schedule:
                 )
             fmt, nbytes = AccFmt.F32, 0
             # the down op's operand in its B layout by absolute K chunk: codes [n_out / 256][CHUNK_B], scales after
-            if not hasattr(self, "_shared_silu_act") or self._shared_silu_act.numel() < n_out // 256 * (CHUNK_B + SFB_CHUNK):
-                self._shared_silu_act = torch.zeros(n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device)
+            if not hasattr(self, "_shared_silu_act") or self._shared_silu_act.numel() < n_out // 256 * (
+                CHUNK_B + SFB_CHUNK
+            ):
+                self._shared_silu_act = torch.zeros(
+                    n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device
+                )
             act = self._shared_silu_act
             if not hasattr(self, "_shared_silu_sums") or self._shared_silu_sums.numel() < mtiles * NT * TILE_ROWS:
                 self._shared_silu_sums = torch.zeros(mtiles * NT * TILE_ROWS, dtype=torch.float32, device=self.device)
@@ -528,7 +528,8 @@ class Schedule:
             if is_aligned and parts > 2:
                 ranges = self.split_aligned(spm, mtiles, n_inst)
                 parts = max(self.parts_per_tile(ranges, spm, mtiles))
-            if is_exact and not is_aligned and not has_ll_parts and parts > 2:  # (ACC_CNT)
+            if is_exact and not is_aligned and not has_ll_parts and parts > 2:
+                # (ACC_CNT)
                 penalty = self.SEG_PEN if kind == Kind.NVFP4 else self.SEG_PEN_FP8
                 ranges = self.split_seg(stages, spm, penalty, load or [0] * n_inst)
                 # ponytail: a PRO_COPY_B op (in_proj_z) empty on an SM behind its active twin gets no AUX_TWIN and
@@ -537,7 +538,8 @@ class Schedule:
                     ranges = self.split(stages, n_inst)
                 parts = max(self.parts_per_tile(ranges, spm, mtiles))
                 assert parts > 2
-            if fin_load is not None and balance is None:  # the shortest ranges to the most loaded SMs
+            if fin_load is not None and balance is None:
+                # the shortest ranges to the most loaded SMs
                 ranges = self.lighter_on(ranges, fin_load)
             fmt = AccFmt.CNT if is_exact and parts > 2 else AccFmt.F32
             fin = fin and fmt == AccFmt.CNT
@@ -546,19 +548,21 @@ class Schedule:
             if has_ll_parts:
                 assert fmt == AccFmt.F32 and parts <= 2, "ll_parts: <= 2 parts per M tile, fp32 sums"
                 self._gdn_qll_idx += 1
-                qstash_val = (self._gdn_qll_idx << 8)
+                qstash_val = self._gdn_qll_idx << 8
                 need_qw = 2 * NT * mtiles * TILE_ROWS
                 if not hasattr(self, "_shared_qw") or self._shared_qw.numel() < need_qw:
                     self._shared_qw = torch.zeros(need_qw, dtype=torch.int64, device=self.device)
                 qw = self._shared_qw
                 self.keep.append(qw)
                 p = [0, 0, 0, qw.data_ptr()]
-            if fmt == AccFmt.CNT:  # the bf16 output the completing parts store, the parts per M tile
+            if fmt == AccFmt.CNT:
+                # the bf16 output the completing parts store, the parts per M tile
                 assert parts < MAX_PARTS
                 tile_parts = torch.tensor(
                     self.parts_per_tile(ranges, spm, mtiles), dtype=torch.uint8, device=self.device
                 )
-                if val:  # two copies by launch parity, at the sentinel 0xFFFF until written
+                if val:
+                    # two copies by launch parity, at the sentinel 0xFFFF until written
                     assert not x_out and not r_out, (
                         "a validated op: no prologue stores (its count does not release them)"
                     )
@@ -585,7 +589,8 @@ class Schedule:
             else:
                 assert not val and not has_ll_out, "the validated hand-off and the tagged words are ACC_CNT's"
 
-        if is_paired:  # the weight scales in the paired tiles' order (one 2 KB atom group per stage)
+        if is_paired:
+            # the weight scales in the paired tiles' order (one 2 KB atom group per stage)
             sf = self.paired_scales(sf, n_out, K)
             self.keep.append(sf)
         self.check_prologue(pro, K, kind, src, ranges, spm, res_bf16)
@@ -601,8 +606,13 @@ class Schedule:
             acc = self._shared_inz_acc
         elif is_attn_qkv:
             assert (
-                not is_paired and logits is None and not has_ll_parts and fmt == AccFmt.F32
-                and nbytes > 0 and kind == Kind.FP8 and rows == ATT_QKV_ROWS
+                not is_paired
+                and logits is None
+                and not has_ll_parts
+                and fmt == AccFmt.F32
+                and nbytes > 0
+                and kind == Kind.FP8
+                and rows == ATT_QKV_ROWS
             ), "is_attn_qkv: FP8 full-attention QKV projection with FP32 split-K accumulator"
             self._attnqkv_idx += 1
             par_a = (self._attnqkv_idx - 1) & 1
@@ -642,7 +652,8 @@ class Schedule:
         self.acc[desc] = dict(t=acc, fmt=fmt, rows=rows, spm=spm, ranges=ranges, act=act, val=val, llw=llw, qw=qw)
         if has_ll_parts:
             self.polled_epi_descs.add(desc)
-        if pro == Pro.COPY_B:  # the previous op's prologue encodes this op's B (its twin)
+        if pro == Pro.COPY_B:
+            # the previous op's prologue encodes this op's B (its twin)
             prev_op = INSTR.unpack(self.sm_instrs[0][-1])[InstrField.DESC_INDEX]
             self.set_field(prev_op, DESC_TWIN, 1)
             self._twin_of = getattr(self, "_twin_of", {})
@@ -720,7 +731,9 @@ class Schedule:
         if reads_src_words:
             self._gdn_core_idx += 1
             gdn_tag = self._gdn_core_idx
-            assert gdn_tag == self._gdn_qll_idx == self._inz_idx, f"tag mismatch {gdn_tag} {self._gdn_qll_idx} {self._inz_idx}"
+            assert gdn_tag == self._gdn_qll_idx == self._inz_idx, (
+                f"tag mismatch {gdn_tag} {self._gdn_qll_idx} {self._inz_idx}"
+            )
             if not hasattr(self, "_shared_kh"):
                 self._shared_kh = torch.zeros((GDN_V_HEADS // 3, 2 * 128, NT), dtype=torch.int32, device=self.device)
             kh = self._shared_kh
@@ -730,7 +743,9 @@ class Schedule:
             act_stride = int(gnorm["act_stride"])
             if act_stride > 0:
                 if not hasattr(self, "_shared_gnorm_act"):
-                    self._shared_gnorm_act = torch.full((3, act_stride), self.B_SENTINEL, dtype=torch.uint8, device=self.device)
+                    self._shared_gnorm_act = torch.full(
+                        (3, act_stride), self.B_SENTINEL, dtype=torch.uint8, device=self.device
+                    )
                 gnorm["act"] = self._shared_gnorm_act
                 gidx = self._pool_counts.get("gdn_act", 0)
                 self._pool_counts["gdn_act"] = gidx + 1
@@ -753,7 +768,8 @@ class Schedule:
         )  # fmt: skip
 
         desc = len(self.descs) - 1
-        if ba_w is not None:  # in_proj_qkv's prologue computes the b / a sums of this SM's item
+        if ba_w is not None:
+            # in_proj_qkv's prologue computes the b / a sums of this SM's item
             self.set_field(src_qkvz, DESC_XN, 1 + desc)
 
         ctr = self.new_counter(2 * self.nsm)  # every instruction twice: prologue warps and epilogue warps
@@ -887,7 +903,9 @@ class Schedule:
         ]
         tree_scratch = [
             torch.zeros(SS_MAX_T * 16, dtype=torch.float32, device=device),  # pc (a tree's p at each node's candidates)
-            torch.zeros(SS_MAX_T, dtype=torch.int64, device=device),  # gmax (T = 0: the rows' argmax keys; zero between)
+            torch.zeros(
+                SS_MAX_T, dtype=torch.int64, device=device
+            ),  # gmax (T = 0: the rows' argmax keys; zero between)
         ]
         outs = [ring[k] for k in SS_RING]
         self.keep += scratch + tree_scratch + outs
@@ -985,7 +1003,11 @@ class Schedule:
         ):
             xs_pool = "sb_xs16" if x_bf16 else "sb_xs32"
             if not hasattr(self, f"_pool_{xs_pool}"):
-                setattr(self, f"_pool_{xs_pool}", torch.full((3, NT, K_NORM), -1, dtype=torch.int16 if x_bf16 else torch.int32, device=self.device))
+                setattr(
+                    self,
+                    f"_pool_{xs_pool}",
+                    torch.full((3, NT, K_NORM), -1, dtype=torch.int16 if x_bf16 else torch.int32, device=self.device),
+                )
             xsb = getattr(self, f"_pool_{xs_pool}")
             xs_idx = self._pool_counts.get(xs_pool, 0)
             self._pool_counts[xs_pool] = xs_idx + 1
@@ -1110,39 +1132,43 @@ class Schedule:
                 self.descs[target] = GDNT.pack(*vals)
             elif kind_rec == "op_b":
                 vals = list(DESC.unpack(self.descs[target]))
-                vals[DESC_QSTASH] |= (cfg << 16)
+                vals[DESC_QSTASH] |= cfg << 16
                 self.descs[target] = DESC.pack(*vals)
             elif kind_rec == "sb_b":
                 ext_t, cons_d = target
                 eid = id(ext_t)
-                if eid not in ext_outs: ext_outs[eid] = [ext_t, 0]
-                ext_outs[eid][1] |= (cfg << 8)
+                if eid not in ext_outs:
+                    ext_outs[eid] = [ext_t, 0]
+                ext_outs[eid][1] |= cfg << 8
                 vals = list(DESC.unpack(self.descs[cons_d]))
-                vals[DESC_QSTASH] |= (cfg << 16)
+                vals[DESC_QSTASH] |= cfg << 16
                 self.descs[cons_d] = DESC.pack(*vals)
                 if cons_d in getattr(self, "_twin_of", {}):
                     tw_d = self._twin_of[cons_d]
                     tv = list(DESC.unpack(self.descs[tw_d]))
-                    tv[DESC_QSTASH] |= (cfg << 16)
+                    tv[DESC_QSTASH] |= cfg << 16
                     self.descs[tw_d] = DESC.pack(*tv)
             elif kind_rec == "sb_xs":
                 eid = id(target)
-                if eid not in ext_outs: ext_outs[eid] = [target, 0]
-                ext_outs[eid][1] |= (cfg << 13)
+                if eid not in ext_outs:
+                    ext_outs[eid] = [target, 0]
+                ext_outs[eid][1] |= cfg << 13
             elif kind_rec == "sb_rin":
                 eid = id(target)
-                if eid not in ext_outs: ext_outs[eid] = [target, 0]
-                ext_outs[eid][1] |= (cfg << 18)
+                if eid not in ext_outs:
+                    ext_outs[eid] = [target, 0]
+                ext_outs[eid][1] |= cfg << 18
             elif kind_rec == "sb_xn":
                 ext_t, cons_d = target
                 eid = id(ext_t)
-                if eid not in ext_outs: ext_outs[eid] = [ext_t, 0]
-                ext_outs[eid][1] |= (cfg << 23)
+                if eid not in ext_outs:
+                    ext_outs[eid] = [ext_t, 0]
+                ext_outs[eid][1] |= cfg << 23
                 vals = list(DESC.unpack(self.descs[cons_d]))
-                vals[DESC_QSTASH] |= (cfg << 21)
+                vals[DESC_QSTASH] |= cfg << 21
                 self.descs[cons_d] = DESC.pack(*vals)
         for ext_t, bits in ext_outs.values():
-            cur_outs = int(ext_t[96:100].view(torch.int32).item()) & 0xffffffff
+            cur_outs = int(ext_t[96:100].view(torch.int32).item()) & 0xFFFFFFFF
             new_outs = cur_outs | bits
             ext_t[96:100].copy_(torch.tensor([new_outs], dtype=torch.int64).to(torch.uint32).view(torch.uint8))
 
