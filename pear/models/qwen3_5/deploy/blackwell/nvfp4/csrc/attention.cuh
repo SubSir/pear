@@ -25,7 +25,7 @@ constexpr uint32_t ATT_SLOTS = 4;                      // ring stages per page
 // extension stages: ATT_XS more 16 KB stages, slot e at xb + e * ATT_SLOT (the B buffers' region, the last reaching
 // into the staging buffer); one below the query rows' slots streams once the earlier MMAs are done (AB_XB), any other
 // once Q is in TMEM (AB_Q). An item's stage k is the ring's when k % (NST + ATT_XS) < NST, else an extension stage's
-#ifdef MK_ATTN_QBF16
+#ifdef MK_T16_ONLY
 constexpr uint32_t ATT_XS = 4;
 #else
 constexpr uint32_t ATT_XS = 5;
@@ -39,7 +39,7 @@ constexpr int ATT_MAX_SPLITS = 40;                     // splits per kv head at 
 constexpr int ATT_BAR_PRO = 1;                         // the prologue warps' named barrier (megakernel.cu BAR_PRO)
 // the query rows' fp32 sums, copied by cp.async (one round trip) into slots of ATT_QSLOT bytes, normed in place; the
 // slots end at the rope rows (stg + ATT_RT_OFF): in the staging buffer at T <= 4, into the B buffers' region past it
-#ifdef MK_ATTN_QBF16
+#ifdef MK_T16_ONLY
 constexpr uint32_t ATT_QSLOT = 512 + 16;               // bf16 transpose slot (528 B/row: conflict-free TMEM reads)
 constexpr uint32_t ATT_QTMP_BYTES = 16384;             // 2 x 8 warps x 1024 B double-buffered fp32 cp.async scratch
 constexpr uint32_t ATT_XB_BYTES = 71680, ATT_STG_BYTES = 40960;
@@ -174,7 +174,7 @@ __device__ __forceinline__ uint32_t attn_anc(const TreeNode* tr, int t) { return
 __device__ __forceinline__ void attn_range(const AttnDesc& g, const int32_t* rec, uint32_t s, uint32_t& pg0, uint32_t& pg1) {
   const uint32_t L = (uint32_t)attn_step(rec).L;
   const uint32_t np = (L + ATT_PAGE - 1) / ATT_PAGE;  // (32-bit: np * n_splits < 2^32; no 64-bit division routine)
-#ifdef MK_ATTN_CONTIG_EXACT
+#ifdef MK_T16_ONLY
   if (np < g.n_splits) {
     pg0 = min(s, np);
     pg1 = min(s + 1, np);
@@ -527,7 +527,7 @@ __device__ __forceinline__ void attn_mask(uint32_t (&sv)[32], int32_t off, uint3
 // stg: >= 33 KB of smem scratch (rope rows, norm weights, softmax exchange at ATT_*_OFF; the query rows' slots below);
 // xb: the B buffers' region, followed by stg (the extension stages); cc: the item's first ring position, then past it
 template <int NST, int NPRO_T>
-#ifdef MK_OUTLINE
+#ifdef MK_T16_ONLY
 __device__ __noinline__ void attn_split(
 #else
 __device__ void attn_split(
@@ -599,7 +599,7 @@ __device__ void attn_split(
       if (in.dep != INSTR_NO_CTR && pt == 0) wait_counter(counters + in.dep, dep_target);
       named_sync(ATT_BAR_PRO, NPRO_T);
       if (n > 0) {
-#ifdef MK_ATTN_KVW_EARLY
+#ifdef MK_T16_ONLY
         // Issue k, v loads FIRST so they overlap the 96 query cp.async issues; write k, v + fence + att_kvw = seq
         // BEFORE waiting on query cp.async and running 96-row qk_norm_rope, hiding the last page's KV TMA load!
         float4 xa[KV_PAIRS][2];
@@ -612,7 +612,7 @@ __device__ void attn_split(
           xa[m][0] = in_pages[m] ? __ldcg(src + lane * 2) : z4;
           xa[m][1] = in_pages[m] ? __ldcg(src + lane * 2 + 1) : z4;
         }
-#ifdef MK_ATTN_QBF16
+#ifdef MK_T16_ONLY
         // Issue first 2 batches (16 rows = 2 rows/warp) into double-buffered 16 KB qtmp overlapped with k,v write
         if (wp < R) {
           uint8_t* dst0 = qtmp + wp * 1024 + lane * 32;
@@ -664,14 +664,14 @@ __device__ void attn_split(
         asm volatile("fence.proxy.async.global;" ::: "memory");  // the cache rows, for the producer's TMA loads
         named_sync(ATT_BAR_PRO, NPRO_T);
         if (pt == 0) att_kvw = seq;  // wake W_PROD immediately to TMA-load the last page during Q norm+RoPE!
-#ifndef MK_ATTN_QBF16
+#ifndef MK_T16_ONLY
         cp_async_wait_all();
 #endif
 #else
         // the query rows' fp32 sums (1 KB each) into their slots, by the warps that norm them (warp w: rows w, w + 8,
         // ..), through the LSU (cp.async: not queued behind the KV stages' bulk loads in the SM's TMA unit); lane l
         // copies the 32 bytes of each row it reads (one round trip)
-#ifdef MK_ATTN_QBF16
+#ifdef MK_T16_ONLY
         // Issue first 2 batches (16 rows = 2 rows/warp) into double-buffered 16 KB qtmp overlapped with k,v write
         if (wp < R) {
           uint8_t* dst0 = qtmp + wp * 1024 + lane * 32;
@@ -732,7 +732,7 @@ __device__ void attn_split(
               make_uint4(o[0], o[1], o[2], o[3]);
         }
         asm volatile("fence.proxy.async.global;" ::: "memory");  // the cache rows, for the producer's TMA loads
-#ifndef MK_ATTN_QBF16
+#ifndef MK_T16_ONLY
         cp_async_wait_all();  // (this lane's own bytes)
 #endif
 #endif
@@ -742,7 +742,7 @@ __device__ void attn_split(
       // the query rows: bf16, q_norm, M-RoPE (warp w: rows w, w + 8, ...), over their slot's first 512 bytes (the
       // warp's loads precede its stores: the norm's shuffles order them); dry: row w only (stale), no store
       // (two rows rq, rq + NW at a time: their norms' shuffle chains interleave)
-#ifdef MK_ATTN_QBF16
+#ifdef MK_T16_ONLY
       if (is_dry_run) {
         const uint8_t* tbuf = qtmp + wp * 1024;
         const float4 a0 = reinterpret_cast<const float4*>(tbuf)[lane * 2],
@@ -849,7 +849,7 @@ __device__ void attn_split(
       const uint32_t ts = tl + ATT_T_S + 64 * b + 32 * hk;
       // pass 1: the half's max (S in base 2, the mask), the pair's max from the partner's half
       float mx = -INFINITY;
-#ifdef MK_ATTN_SINGLE_S
+#ifdef MK_T16_ONLY
       uint32_t sv[32];
       {
         tc_ld_x32(ts, sv);
@@ -910,7 +910,7 @@ __device__ void attn_split(
       {
         const bool has_max = m_run != -INFINITY;
         float sum4[4] = {0.f, 0.f, 0.f, 0.f};
-#ifdef MK_ATTN_SINGLE_S
+#ifdef MK_T16_ONLY
         uint32_t pk[16];
 #else
         uint32_t sv[32], pk[16];
@@ -976,7 +976,7 @@ __device__ void attn_split(
     const int q = wp & 3, rr = 4 * lane + q, jr = rr % ATT_G, tr = rr / ATT_G;
     const bool has_o_row = lane < QUAD_ROWS && rr < R;
     const uint32_t tq = tmem + ((uint32_t)(32 * q) << 16) + ATT_T_O;
-#ifdef MK_ATTN_O_TMA
+#ifdef MK_T16_ONLY
     // Stage packed bf16 O into free xb (48 KB), free TMEM (AB_OT) immediately, then 24 contiguous 2 KB TMA bulk_s2g
 #pragma unroll 1
     for (int k2 = 0; k2 < 2; k2++) {
@@ -1061,7 +1061,7 @@ static_assert(ATT_MAX_SPLITS <= 64 && ATT_MAX_SPLITS % 4 == 0, "the splits' m, l
 static_assert(ATT_NT * ATT_MAX_SPLITS * 4 + ATT_MAX_SPLITS * ATT_PO_BLOCK <= ATT_XB_BYTES + ATT_STG_BYTES,
               "the combine's weights and partial blocks");
 template <int NPRO_T>
-#ifdef MK_OUTLINE
+#ifdef MK_T16_ONLY
 __device__ __noinline__ void attn_combine(
 #else
 __device__ void attn_combine(
@@ -1072,7 +1072,7 @@ __device__ void attn_combine(
   const uint32_t qh = in.r0 >> 2, qd = in.r0 & 3;
   const int wp = pt >> 5, lane = pt & 31;
   const uint32_t dim = qd * 64 + 2 * lane, ns = g.n_splits;
-#ifdef MK_ATTN_CONTIG_EXACT
+#ifdef MK_T16_ONLY
   const uint32_t np_comb = ((uint32_t)attn_step(reinterpret_cast<const int32_t*>(g.rec)).L + ATT_PAGE - 1) / ATT_PAGE;
   const uint32_t eff_ns = min(ns, np_comb);
 #else
@@ -1117,7 +1117,7 @@ __device__ void attn_combine(
   }
   if (wp >= T && !is_dry_run) mbar_wait(&att_bar[AB_C], cn & 1);  // (no token: every thread waits on the barrier's phase)
   float Ls[TPW], O0[TPW], O1[TPW];
-#ifdef MK_ATTN_CONTIG_EXACT
+#ifdef MK_T16_ONLY
   // Overlapped k=0..TPW-1 attn_ml loads before AB_C + fast 4-wide unrolled loop over eff_ns,
   // preserving BOTH original O0/P0 parity AND warp_sum(Ls) lane order for 100% bit-exactness!
   const uint32_t orig_s0 = (np_comb < ns && (uint32_t)lane < np_comb) ? ((((uint32_t)lane + 1u) * ns - 1u) / np_comb) : (uint32_t)lane;
@@ -1176,7 +1176,7 @@ __device__ void attn_combine(
     __syncwarp();
   }
   if (wp < T && !is_dry_run) mbar_wait(&att_bar[AB_C], cn & 1);
-#ifdef MK_ATTN_COMB_FAST
+#ifdef MK_T16_ONLY
   if (np_comb >= ns && TPW == 2 && wp + NWC < T) {
     const int t0 = wp, t1 = wp + NWC;
     float* const ws0 = reinterpret_cast<float*>(xb) + t0 * ATT_MAX_SPLITS;
@@ -1330,7 +1330,7 @@ __device__ void attn_combine(
 // source row is loaded before any store: a row can be one copy's source and a later one's destination (path 0, 2, 3).
 // K was rotated at P + depth = P + j: moved as it is. Chain mode (SR_TREE = 0): nothing ----
 template <int NPRO_T>
-#ifdef MK_OUTLINE
+#ifdef MK_T16_ONLY
 __device__ __noinline__ void attn_kv_compact(
 #else
 __device__ void attn_kv_compact(
@@ -1355,7 +1355,7 @@ __device__ void attn_kv_compact(
     const int idx = pt + i * NPRO_T, j = 1 + idx / ROW_U4, c = idx % ROW_U4;
     const int nj = j < ns ? __ldcg(path + j) : j;
     dst[i] = 0;
-#ifdef MK_KV_INIT
+#ifdef MK_T16_ONLY
     v[i] = make_uint4(0u, 0u, 0u, 0u);
 #endif
     if (nj != j) {

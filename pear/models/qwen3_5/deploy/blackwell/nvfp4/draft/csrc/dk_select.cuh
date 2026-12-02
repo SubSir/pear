@@ -362,8 +362,6 @@ constexpr int HEADS_PER_LANE = 5;  // the SMs' list heads a lane takes in the me
 constexpr uint32_t SEL_SS_OFF = 53248;  // >= fp4_image_bytes(5120)=52224 (% 128==0); ring(110592)+53248=163840=8*160*16*8
 constexpr uint32_t SEL_LIST_BATCH = 8;  // 8 steps per list merge batch (2 batches for ns=15: 8+7, all 8 worker warps active)
 constexpr uint32_t SEL_ROW_BATCH = 8;   // 8 steps per codebook/MMA batch: (128*2+8)*528 = 139.4 KB <= ring + SEL_SS_OFF
-#elif defined(DK_BBUF_EXTRA)
-constexpr uint32_t SEL_SS_OFF = 32768 + DK_BBUF_EXTRA;
 #else
 constexpr uint32_t SEL_SS_OFF = 32768;
 #endif

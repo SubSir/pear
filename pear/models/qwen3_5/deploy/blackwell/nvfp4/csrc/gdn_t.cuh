@@ -434,7 +434,7 @@ __device__ __forceinline__ void gt_coeffs(int T, const uint16_t* V, GtMisc* ms, 
 #include "gdn_tree.cuh"  // (the tree step's core: on gdn_t.cuh's helpers above)
 namespace mk {
 
-#ifdef MK_GDN_KH
+#ifdef MK_T16_ONLY
 constexpr int GTTN_KH = GTT_N;
 __device__ __forceinline__ void gtt_kh_range(const GtItem& it, int& lo, int& hi) {
   const int j = 3 * (it.hv - 3 * it.ih) + it.rb;
@@ -450,19 +450,19 @@ __device__ __forceinline__ void gtt_kh_stage(const GdnTDesc& g, const GtItem& it
   const uint32_t tok = (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) << 1;
   const uint32_t qpart = g.qw_part, qwt = g.qw_t;
   const float qalpha = g.q_alpha;
-#if defined(MK_GDN_FAST)
+#ifdef MK_T16_ONLY
   // Issue BOTH k=0 and k=1 global loads in flight simultaneously before polling!
   const uint64_t* ps[2] = {nullptr, nullptr};
   int ccs[2], ts[2], chcs[2];
   uint64_t a[2] = {0, 0}, b[2] = {0, 0};
   bool act[2] = {false, false};
-#ifdef MK_KH_V2
+#ifdef MK_T16_ONLY
   const int nch = hi - lo;
 #endif
 #pragma unroll
   for (int k = 0; k < 2; k++) {
     const int j = pt + k * GT_NT;
-#ifdef MK_KH_V2
+#ifdef MK_T16_ONLY
     ts[k] = j / nch;
     ccs[k] = lo + (j - ts[k] * nch);
     if (ts[k] < GTTN_KH) {
@@ -551,13 +551,13 @@ __device__ __forceinline__ void gtt_kh_conv(const GdnTDesc& g, const GtItem& it,
   uint32_t* const kh = reinterpret_cast<uint32_t*>(g.kh) + (size_t)it.ih * 2 * GT_K * GTTN_KH;
   const uint32_t tok16 = (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) & 0xffffu;
   auto tap = [&](uint32_t off) { return gt_bfu(*reinterpret_cast<const uint16_t*>(stg + off)); };
-#ifdef MK_KH_V2
+#ifdef MK_T16_ONLY
   const int nch = hi - lo;
 #endif
 #pragma unroll
   for (int k = 0; k < 2; k++) {
     const int j = pt + k * GT_NT;
-#ifdef MK_KH_V2
+#ifdef MK_T16_ONLY
     const int t = j / nch, cc = lo + (j - t * nch);
     if (t < T) {
 #else
@@ -573,7 +573,7 @@ __device__ __forceinline__ void gtt_kh_conv(const GdnTDesc& g, const GtItem& it,
       const float y = gt_conv(tap(ka.x + (tqc ^ sw.x)), tap(ka.y + (tqc ^ sw.y)), tap(ka.z + (tqc ^ sw.z)),
                               gt_bfu(V[gt_v((q ? GTTN_KH : 0) + t, col)]), wq);
       const uint16_t yb = __bfloat16_as_ushort(__float2bfloat16(y));
-#ifdef MK_KH_V2
+#ifdef MK_T16_ONLY
       st_relaxed_b32(kh + (size_t)(t >> 2) * (2 * GT_K * 4) + (size_t)cc * 4 + (t & 3), (uint32_t)yb | (tok16 << 16));
 #else
       st_relaxed_b32(kh + (size_t)cc * GTTN_KH + t, (uint32_t)yb | (tok16 << 16));
@@ -586,7 +586,7 @@ __device__ __forceinline__ void gtt_kh_poll_store(const GdnTDesc& g, const GtIte
                                                   uint16_t* V, int slot0, int c, float (&sq)[NM]) {
   static_assert(NM == GTTN_KH, "16 nodes");
   const uint32_t tok16 = (g.pad[0] ? (epoch * 64u + g.pad[0]) : (epoch + 1u)) & 0xffffu;
-#ifdef MK_KH_V2
+#ifdef MK_T16_ONLY
   // Coalesced [ih][k4][cc][4]: 4 uint4 loads/thread, 16-byte stride across lanes -> 100% coalesced 128B cache lines!
   const uint32_t* const p = reinterpret_cast<const uint32_t*>(g.kh) + (size_t)it.ih * 2 * GT_K * GTTN_KH + (size_t)pt * 4;
   uint4 v[4];
@@ -661,7 +661,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
                                            uint32_t& stg_phase, uint32_t epoch, int pt, int bar, int bar2, const GtDep& dep,
                                            GtCarry& cy) {
   const GtItem it = gt_item(item);
-#ifdef MK_GDN_KH
+#ifdef MK_T16_ONLY
   constexpr bool KH = REP && TREE;
 #else
   constexpr bool KH = false;
@@ -720,7 +720,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
   int c = 0;
   float rb = 0.f, ra = 0.f;  // (threads pt < c: token pt's b, a)
   if (it.has_work) {
-#ifdef MK_GDN_FAST
+#ifdef MK_T16_ONLY
     if constexpr (!KH) wqp = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + ch);
     if constexpr (!REP) {
       if (has_v) wvp = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + chv);
@@ -736,7 +736,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       for (int e = 0; e < NE; e++) {
         if (e < 3 || (!is_direct && !is_replayed)) {  // (direct, replayed: the window only)
           const size_t ee = e < 3 ? e : 3 + rnode(e - 3);
-#ifdef MK_GDN_FAST
+#ifdef MK_T16_ONLY
           if constexpr (!KH) eq[e] = __bfloat162float(__ldcg(sin + ee * GT_CONV + ch));
 #else
           eq[e] = __bfloat162float(__ldcg(sin + ee * GT_CONV + ch));
@@ -1174,7 +1174,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         }
       };
       if constexpr (KH) {
-#ifdef MK_GDN_KH
+#ifdef MK_T16_ONLY
         if (it.has_work) gtt_kh_stage(g, it, pt, T, epoch, stg, V, so, sin);
 #endif
       } else {
@@ -1215,7 +1215,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       // q / k: every node's conv into registers (all taps loaded before the first output is stored over them)
       const uint32_t tqc = (is_q ? GTT_CW_Q : 0u) + 2u * c;
       if constexpr (KH) {
-#ifdef MK_GDN_KH
+#ifdef MK_T16_ONLY
         // 1. Owned 1/9 q/k conv published as 32-bit epoch-tagged words into g.kh
         if (it.has_work) gtt_kh_conv(g, it, pt, T, epoch, stg, V, tab);
         // 2. Overlap v poll + v_stores + barrier + v conv while sibling SMs' kh outputs travel through L2!
@@ -1335,7 +1335,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     }
   }
   store_params();
-#ifdef MK_GDN_FAST
+#ifdef MK_T16_ONLY
   if constexpr (TREE) {
     if (it.has_work) {
       uint8_t* rout = reinterpret_cast<uint8_t*>(g.rec) + (size_t)parity * GTR_BYTES;
@@ -1458,7 +1458,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     rs1[0] = d0[2] + d1[2], rs1[1] = d0[3] + d1[3];
   }
   named_sync(bar, GT_NT);
-#ifdef MK_GDN_OPT
+#ifdef MK_T16_ONLY
   const bool gdn_opt_done = TREE && (REP || (g.flags & GT_GNORM));
   if constexpr (TREE) {
     if (REP || (g.flags & GT_GNORM)) {
@@ -1492,7 +1492,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           }
         };
         // Warps 0-1 compute e[0..15] and stage into H (dead past rows_mma); warps 2-7 overlap z loads!
-#ifdef MK_GDN_NOSPILL
+#ifdef MK_T16_ONLY
         constexpr int HE_STRIDE = GTT_N + 1;  // 17 floats: ZERO 16-way shared-memory bank conflicts!
 #else
         constexpr int HE_STRIDE = GTT_N;
@@ -1502,7 +1502,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
           float e[GTT_N];
           gtt_solve_e(T, rowc, VV, RS, ms, e);
           if (has_row) {
-#ifdef MK_GDN_NOSPILL
+#ifdef MK_T16_ONLY
 #pragma unroll
             for (int i = 0; i < GTT_N; i++) H[row * HE_STRIDE + i] = e[i];
 #else
@@ -1516,7 +1516,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
         }
         named_sync(bar, GT_NT);
         float e[GTT_N];
-#ifdef MK_GDN_NOSPILL
+#ifdef MK_T16_ONLY
 #pragma unroll
         for (int i = 0; i < GTT_N; i++) e[i] = H[rowc * HE_STRIDE + i];
 #else
@@ -1884,7 +1884,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
       if (it.has_work) gtt_gnorm_codes(T, it.R, it.v0, it.hv, pt, H, ms, epoch);
     }
   }
-#ifdef MK_GDN_OPT
+#ifdef MK_T16_ONLY
   }
 #endif
   }
@@ -1986,7 +1986,7 @@ __device__ __noinline__ void gdn_t_replay_16(uint32_t item, const GdnTDesc& g, u
   gdn_t_core<GTT_N, 1, 0, 0, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
 }
 #endif
-#ifdef MK_OUTLINE
+#ifdef MK_T16_ONLY
 __device__ __noinline__ void gdn_t_replay_any(
 #else
 __device__ __forceinline__ void gdn_t_replay_any(
@@ -2019,7 +2019,7 @@ __device__ __forceinline__ void gdn_t_replay_any(
 // After the release: this block's record header and b / a; the state after the first j tokens of the block: a direct
 // step's (j = T = 1) into the running state, a boundary candidate's (j = bnd, a block of vLLM's ends there) into vLLM's
 // slot of that block with its window. bar: the 256 threads' named barrier.
-#ifdef MK_OUTLINE
+#ifdef MK_T16_ONLY
 __device__ __noinline__ void gdn_t_finish(
 #else
 __device__ __forceinline__ void gdn_t_finish(
@@ -2137,7 +2137,7 @@ __device__ __forceinline__ void gdn_t_finish(
       const int chv = GT_VOFF + it.hv * GT_V + it.v0 + pt;
       const __nv_bfloat16* so = reinterpret_cast<const __nv_bfloat16*>(rout + GTR_SEQ);
       __nv_bfloat16* cs = reinterpret_cast<__nv_bfloat16*>(g.conv_state) + slot * g.conv_slot_stride;
-#if defined(MK_DRAFT_B16) && defined(MK_GDN_KH)
+#if defined(MK_DRAFT_B16) && defined(MK_T16_ONLY)
       const bool kh_split = cy.tree && (g.flags & GT_REPLAYED) && (g.flags & GT_GNORM) &&
                             g.in_mode == GT_IN_LL && g.ba_mode == GT_BA_SMEM && g.zw != 0 && g.qw_t > 1;
       int lo = 0, hi = 0;

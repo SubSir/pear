@@ -108,8 +108,6 @@ static_assert(STAGE_BYTES % 1024 == 0, "SW128 stages");
 // (SW128) and the rows' scales [n rows][SF_CHUNK]; between GEMVs the workers' scratch (attention, selector)
 #ifdef MK_DRAFT_B16
 constexpr int BBUF_BYTES = 93184;  // 91 KB: down gets ist_n=4 (2*CPS double-buffered ring), fits NSTAGE=6 in host/draft
-#elif defined(DK_BBUF_EXTRA)
-constexpr int BBUF_BYTES = 73728 + DK_BBUF_EXTRA;
 #else
 constexpr int BBUF_BYTES = 73728;
 #endif
