@@ -29,11 +29,7 @@ constexpr int KPROJ = 4 * CONV_GROUPS;             // kernel projection outputs 
 // the kernel projections' outputs: coef[parity][row r = side * 640 + tap * 320 + group][token], the fp32 sums (E_COEF's
 // finisher stores them into the launch's parity in the GEMV's row order), rounded to bf16 where the convs read them
 constexpr int COEF_HALF = KPROJ * QB;  // floats per parity
-#ifdef MK_DRAFT_B16
-constexpr uint32_t QKV_SLOTS = 4;      // E_QKV: 4 bands of 5 chunks at NB=32 -> up to 4 slots per tile
-#else
 constexpr uint32_t QKV_SLOTS = 2;      // E_QKV: a tile's slots (its parts: at most two per slot; schedule.py)
-#endif
 __host__ __device__ constexpr uint32_t coef_row(uint32_t side, uint32_t tap, uint32_t g) {
   return (side * 2 + tap) * CONV_GROUPS + g;
 }
@@ -71,7 +67,11 @@ constexpr int NWRK = NW - W_WRK0, NWT = NWRK * 32;
 constexpr int NEPI = 128;
 // setmaxnreg per warpgroup: REG_IDLE for 0 (base taps), REG_LO for 2 (producer, MMA), REG_EPI for 1 (epilogue),
 // REG_HI for 3-4 (workers)
+#ifdef MK_DRAFT_B16
+constexpr int REG_LAUNCH = 96, REG_IDLE = 24, REG_LO = 64, REG_EPI = 120, REG_HI = 136;
+#else
 constexpr int REG_LAUNCH = 96, REG_IDLE = 32, REG_LO = 56, REG_EPI = 120, REG_HI = 136;
+#endif
 constexpr int SM_REGS = 65536;  // 32-bit registers per SM
 static_assert(NTHREADS * REG_LAUNCH <= SM_REGS, "launch registers");
 // a warpgroup's register count from the launch's (setmaxnreg: inc above it, dec below)
@@ -90,7 +90,7 @@ constexpr int NSUB = 8;        // timestamps per instruction and role: its start
 #ifdef DK_RING_STAGES  // (a host kernel's ring: its stage count, DK_RING_STRIDE its slots' stride)
 constexpr int NSTAGE = DK_RING_STAGES;
 #elif defined(MK_DRAFT_B16)
-constexpr int NSTAGE = 5;
+constexpr int NSTAGE = 6;
 #else
 constexpr int NSTAGE = 7;
 #endif
@@ -107,7 +107,7 @@ static_assert(STAGE_BYTES % 1024 == 0, "SW128 stages");
 // the B buffer: a GEMV's B operand for the SM's K band, built once per op: per chunk a tile of codes [n rows][128 B]
 // (SW128) and the rows' scales [n rows][SF_CHUNK]; between GEMVs the workers' scratch (attention, selector)
 #ifdef MK_DRAFT_B16
-constexpr int BBUF_BYTES = 101376;  // 99 KB: fits QB=16/NB=32 two-phase B, ATT_MAXK=128 (80 KB), SelectSmem (74 KB)
+constexpr int BBUF_BYTES = 86016;  // 84 KB: fits qkv PIECES (4-chunk stg) + gate_up BANDS(2) + NSTAGE=6 in host/draft
 #elif defined(DK_BBUF_EXTRA)
 constexpr int BBUF_BYTES = 73728 + DK_BBUF_EXTRA;
 #else
@@ -117,7 +117,11 @@ constexpr int BBUF_CHUNKS = 64;  // B chunk tiles (BSlots' bits)
 constexpr uint32_t PACE_NS = 64;                         // the producer's poll interval on the gate word (epi_rel)
 constexpr uint32_t SMEM_ALIGN = 1024;  // the dynamic shared memory's base (SW128 tiles)
 constexpr int SMEM_BYTES = NSTAGE * STAGE_STRIDE + BBUF_BYTES + SMEM_ALIGN;  // (+ SMEM_ALIGN: the base's alignment)
-constexpr int XCHG_FLOATS = TILE_M * NB;             // the epilogue's exchange buffer
+#ifdef MK_DRAFT_B16
+constexpr int XCHG_FLOATS = 2560;                        // 10 KB: fits E_LOGITS (9840 B) and E_SILU (4096 B), saves 6 KB SMEM
+#else
+constexpr int XCHG_FLOATS = TILE_M * NB;                 // the epilogue's exchange buffer
+#endif
 
 // ---- TMEM: two accumulator buffers, then two NVFP4 scale slots (stage k's in slot k % 2: written by the MMA warp's
 // copies right before the stage's MMAs, executed in order with them) ----

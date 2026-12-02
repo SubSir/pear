@@ -528,7 +528,7 @@ class DecodeStep:
         tensors = self.tensors
         ops = (
             torch.ops.pear_deploy_blackwell_nvfp4_t16
-            if n_tok == NT and tree_n == NT and BlackwellNvfp4T16Extension.is_loaded
+            if n_tok == NT and (tree_n == NT or TREE_FRAME == NT) and BlackwellNvfp4T16Extension.is_loaded
             else torch.ops.pear_deploy_blackwell_nvfp4
         )
         ops.run(

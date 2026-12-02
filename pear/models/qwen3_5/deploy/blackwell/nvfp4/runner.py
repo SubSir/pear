@@ -291,7 +291,7 @@ class DecodeLaunch:
                     f"the decode megakernel runs the verify steps of a DFlash 2 draft of {TREE_FRAME - 1} tokens"
                 )
             BlackwellNvfp4Extension.load()
-            if TREE_N == NT:
+            if TREE_N == NT or TREE_FRAME == NT:
                 BlackwellNvfp4T16Extension.load()
             cls.step = DecodeStep(view, runner.device, proposal)
             ProposalLaunch.tree = cls.step.tree if TREE_N else None

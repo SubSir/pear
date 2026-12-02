@@ -91,6 +91,10 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
   const size_t plane = (size_t)g.mtiles * NB * TILE_M;  // (a slot's: the qkv op's sums, qkv_part)
 #pragma unroll 1
   for (int pass = 0; pass < ATT_IN_PASSES; pass++) {
+#ifdef MK_DRAFT_B16
+  // pass 1 covers all K and V rows; any split whose key range ends <= ks.old_end uses none of them
+  if (pass == 1 && k1 <= ks.old_end) continue;
+#endif
   const int r = pass * ATT_IN_ROWS_PER_PASS + (pt >> 2);
   const int kind = r < ATT_ROWS ? ROW_Q : (r < ATT_ROWS + NB ? ROW_K : ROW_V);
   const int t = kind == ROW_Q ? r % QB : (r - ATT_ROWS) % NB;
@@ -104,6 +108,10 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
   const uint32_t j = is_ctx_row ? (uint32_t)(pos - ks.lo) : ks.nc + (uint32_t)t;
   // (every row computed: the norm's shuffles take each warp)
   const bool is_item_key = kind != ROW_Q && has_token && j >= k0 && j < k1;
+#ifdef MK_DRAFT_B16
+  // r is uniform across the 4 lanes (pt & ~3) sharing each row; skip unused K/V rows in pass 1 safely
+  if (pass == 1 && !is_item_key) continue;
+#endif
   const float* src = reinterpret_cast<const float*>(g.sums) + ((epoch + g.layer) & 1u) * QKV_SLOTS * plane +
                      ((size_t)tile * NB + (size_t)t) * TILE_M;
   // the QKV_SLOTS slots' sums, rounded to bf16 as the GEMM's output
@@ -131,8 +139,14 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
     for (int half = 0; half < 2; half++)
 #pragma unroll
       for (int i = 0; i < ATT_IN_DIMS; i++) ss += x[half][i] * x[half][i];
+#ifdef MK_DRAFT_B16
+    const uint32_t m4 = 0xfu << ((pt & 31) & ~3);
+    ss += __shfl_xor_sync(m4, ss, 1);
+    ss += __shfl_xor_sync(m4, ss, 2);
+#else
     ss += __shfl_xor_sync(0xffffffffu, ss, 1);
     ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+#endif
     const float rstd = rsqrt_tri(ss * (1.0f / (float)HDIM) + NORM_EPS);
     const __nv_bfloat16* wn = reinterpret_cast<const __nv_bfloat16*>(kind == ROW_Q ? g.q_norm : g.k_norm);
     const __nv_bfloat16* cs = a.tab.cos_sin + (size_t)pos * HDIM;
@@ -185,7 +199,8 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
       }
     }
   }
-  if (sp == 0 && !is_ctx_row) {  // the block's q and k | v rows
+#ifndef MK_DRAFT_B16
+  if (sp == 0 && !is_ctx_row) {  // the block's q and k | v rows (debug buffers; unused by draft/verify)
     uint4* dst = kind == ROW_Q
         ? reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(g.q) + ((size_t)t * NQH + tile) * HDIM)
         : reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(g.kvq) + ((size_t)t * NKVH + h) * (2 * HDIM)) + vp;
@@ -194,6 +209,7 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
 #pragma unroll
       for (int i = 0; i < ATT_IN_DIMS / 8; i++) dst[half * 8 + p0 + i] = o[half][i];
   }
+#endif
   }  // end pass loop
 }
 

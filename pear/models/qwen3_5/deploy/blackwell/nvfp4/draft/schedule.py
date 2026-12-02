@@ -24,7 +24,7 @@ F_XN = 2  # a kernel projection writing its normed rows (bf16) / a two-phase GEM
 TILE_M = 128
 ACC_FLOATS = 128 if DRAFT_B16 else 64  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
 PIECE_SLOTS = 5  # a pieced tile's accumulator slots at most (its parts: twice as many)
-QKV_SLOTS = 4 if DRAFT_B16 else 2  # csrc QKV_SLOTS: the qkv op's slots (its tiles' parts at most twice as many)
+QKV_SLOTS = 2  # csrc QKV_SLOTS: the qkv op's slots (its tiles' parts at most twice as many)
 BAND_SLOT = 1 << 15  # csrc part_slot: the instruction's slot field holds its band and the band count (a table lookup)
 CHUNK = 128  # K bytes per ring stage
 CHUNK_K = 2 * CHUNK  # NVFP4: K values per chunk
@@ -41,8 +41,9 @@ BSLOTS = 64  # B slot barriers per SM (dk_layout.cuh BBUF_CHUNKS)
 # a two-phase B operand's offset (bytes) and first B slot: the previous op's B fits below
 PREP_OFF, PREP_SLOT0 = (6144, 4) if DRAFT_B16 else (4096, 8)
 CTX_STEPS = 6  # csrc dk_layout.cuh CTX_STEPS: qkv's context rows' TMEM cache holds 2 x CTX_STEPS chunks
-SEL_SS_OFF = 52224 if DRAFT_B16 else 32768  # csrc dk_select.cuh SEL_SS_OFF: the selector's scratch in the B buffer
-SEL_LIST_BATCH = 5  # csrc dk_select.cuh SEL_LIST_BATCH: steps per list-merge batch under DRAFT_B16
+SEL_SS_OFF = 53248 if DRAFT_B16 else 32768  # csrc dk_select.cuh SEL_SS_OFF: the selector's scratch in the B buffer
+SEL_LIST_BATCH = 8  # csrc dk_select.cuh SEL_LIST_BATCH: steps per list-merge batch under DRAFT_B16
+STG_STREAM_CHUNKS = 4  # csrc finish_operand: double-buffered 2*CPS (32 KB) staging for F_XN under DRAFT_B16
 HEADS_PER_LANE = 5  # csrc dk_select.cuh HEADS_PER_LANE: the SMs' list heads a lane takes in the merge (32 lanes)
 
 
@@ -152,12 +153,18 @@ class DraftSchedule:
         # a two-phase B operand (built mostly during the previous op) keeps clear of that op's tiles and B slots; per
         # chunk position its codes tile, its scales and (two-phase) its staged rows; B_FP4's image is the whole operand
         is_two_phase, is_image = bsrc in (BSrc.NORM_CONV, BSrc.QKV), bsrc == BSrc.FP4
+        is_stream_stg = DRAFT_B16 and is_two_phase and xn
         b_off, b_slot0 = (PREP_OFF, PREP_SLOT0) if is_two_phase else (0, 0)
+        fixed_stg = STG_STREAM_CHUNKS * QB * STG_ROW if is_stream_stg else 0
         per_chunk = n * (CHUNK + 2 * SFB_ROW) + (
-            QB * STG_ROW + (CONV_REC if DRAFT_B16 else 0) if is_two_phase else 0
+            (CONV_REC if DRAFT_B16 else 0)
+            if is_stream_stg
+            else (QB * STG_ROW + (CONV_REC if DRAFT_B16 else 0) if is_two_phase else 0)
         )
         band_chunks = kchunks if is_image else (max_band or self.MAX_BAND_CHUNKS)  # (max_band: the op's own bound)
-        max_chunks = min((self.bbuf_bytes - b_off - 2 * SFB_SLACK) // per_chunk, BSLOTS - b_slot0, band_chunks)
+        max_chunks = min(
+            (self.bbuf_bytes - b_off - 2 * SFB_SLACK - fixed_stg) // per_chunk, BSLOTS - b_slot0, band_chunks
+        )
         max_parts = 2 * (QKV_SLOTS if epi == Epi.QKV else min(PIECE_SLOTS, ACC_FLOATS // n))
         piece_ranges = self.pieces(mtiles, kchunks, max_chunks, max_parts)
         is_pieced = piece_ranges is not None
@@ -165,12 +172,12 @@ class DraftSchedule:
         b_chunks = kchunks if is_image else max(min(kbw, r1 - r0) for _, kbw, r0, r1 in ranges)
         sfb_off, sfb_plane = b_off + b_chunks * n * CHUNK, b_chunks * n * SFB_ROW + SFB_SLACK
         stg_off = sfb_off + 2 * sfb_plane
-        end = stg_off + (b_chunks * QB * STG_ROW if is_two_phase else 0)
+        stg_chunks = min(b_chunks, STG_STREAM_CHUNKS) if is_stream_stg else b_chunks
+        end = stg_off + (stg_chunks * QB * STG_ROW if is_two_phase else 0)
         assert end <= self.bbuf_bytes, "the B operand fits the B buffer"
         assert bsrc != BSrc.QKV or b_chunks <= 2 * CTX_STEPS, "qkv's context rows' TMEM cache"
 
-        # the build's input staging after it: batches of chunks (two-phase: every chunk's coefficients at once), its
-        # offset in bits 0..19 of GemvDesc.ist and its chunks per batch above
+        # the build's input staging after it: batches of chunks (two-phase: every chunk's coefficients at once)
         if is_image:
             per_in = 0
         elif is_two_phase:

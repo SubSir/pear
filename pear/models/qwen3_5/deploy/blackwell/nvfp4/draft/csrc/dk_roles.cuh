@@ -78,8 +78,28 @@ __device__ void op_prep(const Instr& in, const DkArgs& a, WorkerConst& wc, float
   const StepState s = step_state(a);
   if (pt < QB) wc.ids[pt] = query_id(a, s, pt);
   named_sync(BAR_WRK, NWT);
-  // one warp per token (or QB/NWRK tokens per warp for b16): fp32 sum of bf16 row's squares, 1 / rms
+  // one warp per token (for b16: tokens 1..QB-1 are all mask_token, compute anchor + mask once and broadcast)
   const int w = pt >> 5, lane = pt & 31;
+#ifdef MK_DRAFT_B16
+  if (w < 2) {
+    const uint4* row = reinterpret_cast<const uint4*>(a.tab.embed + (size_t)wc.ids[w] * HID);
+    float ss = 0.f;
+    for (int i = lane; i < HID / 8; i += 32) {
+      const uint4 u = __ldg(row + i);
+      const uint32_t uu[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        ss = fmaf(bf16lo(uu[j]), bf16lo(uu[j]), ss);
+        ss = fmaf(bf16hi(uu[j]), bf16hi(uu[j]), ss);
+      }
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) wc.rstd_emb[w] = rsqrt_tri(div_full(ss, (float)HID) + NORM_EPS);
+  }
+  named_sync(BAR_WRK, NWT);
+  if (pt >= 2 && pt < QB) wc.rstd_emb[pt] = wc.rstd_emb[1];
+  named_sync(BAR_WRK, NWT);
+#else
   for (int t = w; t < QB; t += NWRK) {
     const uint4* row = reinterpret_cast<const uint4*>(a.tab.embed + (size_t)wc.ids[t] * HID);
     float ss = 0.f;
@@ -96,6 +116,7 @@ __device__ void op_prep(const Instr& in, const DkArgs& a, WorkerConst& wc, float
     if (lane == 0) wc.rstd_emb[t] = rsqrt_tri(div_full(ss, (float)HID) + NORM_EPS);
   }
   named_sync(BAR_WRK, NWT);
+#endif
 }
 
 // the B rows' 1 / rms for this op (from the producing ops' sums of squares, parity of this launch: fixed point)
@@ -289,6 +310,31 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
     }
   };
   load(pt);
+#ifdef MK_DRAFT_B16
+  // Double-buffered 4-chunk (2 * CPS = 32 KB) staging for F_XN: enables qkv PIECES (b_ck=7, QKV_SLOTS=2) and
+  // gate_up BANDS(2) (b_ck=10, slots=1) inside BBUF_BYTES=86016 alongside NSTAGE=6 ring stages.
+  const __nv_bfloat16* xn = reinterpret_cast<const __nv_bfloat16*>(d.b[BT_X]);
+  auto issue_xn = [&](uint32_t c0) {
+    const uint32_t buf = (c0 / CPS) & 1u;
+#pragma unroll
+    for (uint32_t k = 0; k < CPS; k++) {
+      const uint32_t i = c0 + k;
+      if (i < nch) {
+#pragma unroll
+        for (int rp = 0; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          cp_async16(sm.bbuf + d.stg_off + ((buf * CPS + k) * QB + t) * STG_ROW + 16 * lane,
+                     xn + (size_t)t * HID + cs.at(i) * CHUNK_K + 8 * lane);
+        }
+      }
+    }
+    cp_async_commit();
+  };
+  if (in.flags & F_XN) {
+    issue_xn(0);
+    if (CPS < nch) issue_xn(CPS);
+  }
+#else
   if (in.flags & F_XN) {  // the projection's normed rows (its counter, the dependency, covers them): this warp's rows
     const __nv_bfloat16* xn = reinterpret_cast<const __nv_bfloat16*>(d.b[BT_X]);
 #pragma unroll 1
@@ -301,11 +347,19 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
       }
     cp_async_commit();
   }
+#endif
   store(pt);
   for (uint32_t q0 = pt + PT_PIECES * NWT; q0 < npc; q0 += PT_PIECES * NWT) load(q0), store(q0);
   const uint32_t r = conv_n & 1;
   if (pt == 0) mbar_wait(&sm.base_full[r], (conv_n >> 1) & 1);
+#ifdef MK_DRAFT_B16
+  if (in.flags & F_XN) {
+    if (CPS < nch) cp_async_wait<1>();
+    else cp_async_wait<0>();
+  }
+#else
   cp_async_wait<0>();
+#endif
   named_sync(BAR_WRK, NWT);
   tc_fence_after();
   const uint32_t tbase = sm.tmem + T_BASE + r * BASE_REGION, last_step = (nch - 1) / CPS;  // (the last step's taps)
@@ -313,11 +367,23 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
   ConvIn conv_in = load_conv(coefs + min(h, nch - 1) * CONV_REC, tbase, wid, b);
 #pragma unroll 1
   for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
+#ifdef MK_DRAFT_B16
+    if (i0 > 0 && (in.flags & F_XN)) {
+      if (i0 + CPS < nch) cp_async_wait<1>();
+      else cp_async_wait<0>();
+      named_sync(BAR_WRK, NWT);
+    }
+#endif
     const uint32_t i = i0 + h;
     const ConvIn next_conv_in = load_conv(coefs + min(i + CPS, nch - 1) * CONV_REC,
                                           tbase + min((i0 + CPS) / CPS, last_step) * BASE_WORDS, wid, b);
     if (i < nch) {
+#ifdef MK_DRAFT_B16
+      const uint32_t stg_idx = (in.flags & F_XN) ? (((i0 / CPS) & 1u) * CPS + h) : i;
+      const uint8_t* stg_i = sm.bbuf + d.stg_off + stg_idx * (QB * STG_ROW);
+#else
       const uint8_t* stg_i = sm.bbuf + d.stg_off + i * (QB * STG_ROW);
+#endif
       float v[BLK_K];
       conv_values(conv_in, stg_i, wid, b, v);
       ChunkOut(d, sm, i).put(wid, b, v, f);
@@ -334,6 +400,12 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
       }
     }
     rows_done(d, sm, i0, nch, lane);
+#ifdef MK_DRAFT_B16
+    if ((in.flags & F_XN) && i0 + 2 * CPS < nch) {
+      named_sync(BAR_WRK, NWT);
+      issue_xn(i0 + 2 * CPS);
+    }
+#endif
     conv_in = next_conv_in;
   }
   tc_fence_before();
@@ -526,20 +598,19 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
 #pragma unroll
       for (int i = 0; i < N; i += 2) dk_mul2(v[i], v[i + 1], d.alpha, d.alpha);
     }
-    // (no reduction round for qkv: the attention items sum its slots)
-    const bool is_qkv_part = N == NB && d.epi == E_QKV;
+    // (no reduction round for qkv: the attention items sum its slots; if constexpr avoids instantiating reduce_part<NB>)
     if constexpr (N == NB) {
-      if (is_qkv_part) qkv_part(d, mt, ept, v, epoch, in.r0 <= mt * in.kbw, ps.slot);
-    }
-    const bool is_finisher = !is_qkv_part && reduce_part<N>(d, ps, mt, ept, v, sm);
-    if (is_last_seg) tr.stamp(is_finisher || is_qkv_part ? TS_EPI_SUMS : TS_EPI_PART);
-    if (is_finisher) {
-      if constexpr (N == QB) {
+      qkv_part(d, mt, ept, v, epoch, in.r0 <= mt * in.kbw, ps.slot);
+      if (is_last_seg) tr.stamp(TS_EPI_SUMS);
+    } else {
+      const bool is_finisher = reduce_part<N>(d, ps, mt, ept, v, sm);
+      if (is_last_seg) tr.stamp(is_finisher ? TS_EPI_SUMS : TS_EPI_PART);
+      if (is_finisher) {
         switch (d.epi) {
           case E_FC: finish_fc<N>(d, mt, ept, v, sm, epoch); break;
           case E_RESID: finish_resid(d, mt, ept, v, sm, fin_in, epoch); break;
           case E_SILU: finish_silu(d, mt, ept, v, sm); break;
-          case E_LOGITS: finish_logits(d, mt, ept, v, sm, run, cand, ncand, a.tab.topk_chunk, a.tab.nstep); break;
+          case E_LOGITS: finish_logits(d, mt, ept, v, sm, run, cand, ncand, a.tab.topk_chunk, a.tab.nstep, nseg); break;
           case E_COEF: finish_coef(d, mt, ept, v, epoch); break;
           default: finish_bf16<N>(d, mt, ept, v); break;
         }

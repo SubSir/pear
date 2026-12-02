@@ -300,6 +300,18 @@ __device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& p
 template <int N>
 __device__ __forceinline__ void load_acc(const Smem& sm, uint32_t slot, float (&v)[N]) {
   static_assert(N % 8 == 0, "load_acc: multiple of 8 columns");
+#ifdef MK_DRAFT_B16
+  if constexpr (N % 16 == 0) {
+#pragma unroll
+    for (int q = 0; q < N; q += 16) {
+      uint32_t h[16];
+      tc_ld16_u32(sm.tmem + slot * T_ACC + q, h);
+#pragma unroll
+      for (int i = 0; i < 16; i++) v[q + i] = __uint_as_float(h[i]);
+    }
+    return;
+  }
+#endif
 #pragma unroll
   for (int q = 0; q < N; q += 8) {
     float h[8];

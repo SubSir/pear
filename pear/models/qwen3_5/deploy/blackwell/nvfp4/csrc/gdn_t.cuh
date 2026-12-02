@@ -729,7 +729,7 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
     wqp = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + ch);
     if (has_v) wvp = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + chv);
 #endif
-    if (TREE && pt < 5 * GT_MAXR && pt % GT_MAXR < it.R)  // (the tree conv's v pair rows: row pt % 44)
+    if (TREE && MODE == 0 && pt < 5 * GT_MAXR && pt % GT_MAXR < it.R)  // (the tree conv's v pair rows: row pt % 44)
       wvd = __ldg(reinterpret_cast<const uint2*>(g.conv_w) + GT_VOFF + it.hv * GT_V + it.v0 + pt % GT_MAXR);
     if (!is_first) {  // (the committed count: constant during the launch, the same for every layer: L1)
 #pragma unroll
@@ -1638,6 +1638,17 @@ __device__ __forceinline__ void gdn_t_core(uint32_t item, const GdnTDesc& g, uin
             }
           }
         }
+#ifdef MK_DRAFT_B16
+        if (ms->prm[GP_BND]) {  // chain-16 boundary step: save e[0..T-1] into RS for gdn_t_finish
+          named_sync(bar, GT_NT);
+          if (tg == 0 && has_row) {
+            float* er = RS + row * GTT_RS;
+#pragma unroll
+            for (int i = 0; i < GTT_N; i++)
+              if (i < T) er[i] = e[i];
+          }
+        }
+#endif
       }
     }
   }
@@ -1959,6 +1970,22 @@ __device__ __forceinline__ void gdn_t_core_any(uint32_t item, const GdnTDesc& g,
 
 // The replay alone (split mode, OP_GDNT_PRE): the state at the start of this step's block into `run`, this block's
 // window into its record copy (entries 0..2); the core then runs with GT_REPLAYED. The staging buffer is free after it.
+#ifdef MK_DRAFT_B16
+// Split into c <= 8 (zero-spill gdn_t_core<8, 1>, ~72% of steps) and c > 8 (gdn_t_core<16, 1, 0, 0, 1>)
+// so the 54-float eq/ev/sq register frame of the 16-token replay never penalizes c <= 8 steps across 48 layers.
+__device__ __noinline__ void gdn_t_replay_8(uint32_t item, const GdnTDesc& g, uint8_t* stg, uint64_t* stg_full,
+                                            uint32_t& stg_phase, int pt, int bar) {
+  GtCarry cy;
+  const GtDep dep{nullptr, 0, 0, nullptr, nullptr, 0, nullptr};
+  gdn_t_core<8, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
+}
+__device__ __noinline__ void gdn_t_replay_16(uint32_t item, const GdnTDesc& g, uint8_t* stg, uint64_t* stg_full,
+                                             uint32_t& stg_phase, int pt, int bar) {
+  GtCarry cy;
+  const GtDep dep{nullptr, 0, 0, nullptr, nullptr, 0, nullptr};
+  gdn_t_core<GTT_N, 1, 0, 0, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
+}
+#endif
 #ifdef MK_OUTLINE
 __device__ __noinline__ void gdn_t_replay_any(
 #else
@@ -1966,13 +1993,18 @@ __device__ __forceinline__ void gdn_t_replay_any(
 #endif
                                                  uint32_t item, const GdnTDesc& g, uint8_t* stg, uint64_t* stg_full,
                                                  uint32_t& stg_phase, int pt, int bar) {
+#ifdef MK_DRAFT_B16
+  const GtStep sp = gt_step(g);
+  const int craw = sp.first ? 0 : (sp.c_host ? sp.c_host - 1 : __ldg(sp.cp));
+  if (craw <= 8) gdn_t_replay_8(item, g, stg, stg_full, stg_phase, pt, bar);
+  else gdn_t_replay_16(item, g, stg, stg_full, stg_phase, pt, bar);
+#elif defined(MK_T16_ONLY)
   GtCarry cy;
   const GtDep dep{nullptr, 0, 0, nullptr, nullptr, 0, nullptr};
-#ifdef MK_DRAFT_B16
-  gdn_t_core<GTT_N, 1, 0, 0, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
-#elif defined(MK_T16_ONLY)
   gdn_t_core<8, 1>(item, g, stg, stg_full, stg_phase, 0, pt, bar, bar, dep, cy);
 #else
+  GtCarry cy;
+  const GtDep dep{nullptr, 0, 0, nullptr, nullptr, 0, nullptr};
   const int T = gt_word(GS_T);
   if (T == 1 && gt_word(GS_DIRECT) && gt_word(GS_C_HOST) == 1) return;  // (a direct step: nothing to replay)
   // (the replay reads the previous block, not this one's T: a tree step's, T > 8, takes the T = 8 instance)
@@ -2105,11 +2137,27 @@ __device__ __forceinline__ void gdn_t_finish(
       const int chv = GT_VOFF + it.hv * GT_V + it.v0 + pt;
       const __nv_bfloat16* so = reinterpret_cast<const __nv_bfloat16*>(rout + GTR_SEQ);
       __nv_bfloat16* cs = reinterpret_cast<__nv_bfloat16*>(g.conv_state) + slot * g.conv_slot_stride;
+#if defined(MK_DRAFT_B16) && defined(MK_GDN_KH)
+      const bool kh_split = cy.tree && (g.flags & GT_REPLAYED) && (g.flags & GT_GNORM) &&
+                            g.in_mode == GT_IN_LL && g.ba_mode == GT_BA_SMEM && g.zw != 0 && g.qw_t > 1;
+      int lo = 0, hi = 0;
+      if (kh_split) gtt_kh_range(it, lo, hi);
+#pragma unroll
+      for (int e = 0; e < 3; e++) {
+        if (kh_split) {
+          if (pt >= lo && pt < hi) cs[(size_t)e * GT_CONV + ch] = so[(size_t)(e0 + e) * GT_CONV + ch];
+        } else if (it.hv % 3 == 0 && it.rb == 0) {
+          cs[(size_t)e * GT_CONV + ch] = so[(size_t)(e0 + e) * GT_CONV + ch];
+        }
+        if (pt < it.R) cs[(size_t)e * GT_CONV + chv] = so[(size_t)(e0 + e) * GT_CONV + chv];
+      }
+#else
 #pragma unroll
       for (int e = 0; e < 3; e++) {
         if (it.hv % 3 == 0 && it.rb == 0) cs[(size_t)e * GT_CONV + ch] = so[(size_t)(e0 + e) * GT_CONV + ch];
         if (pt < it.R) cs[(size_t)e * GT_CONV + chv] = so[(size_t)(e0 + e) * GT_CONV + chv];
       }
+#endif
     }
   }
   named_sync(bar, GT_NT);  // (every read of the staging buffer done: the SM's next instruction may overwrite it)

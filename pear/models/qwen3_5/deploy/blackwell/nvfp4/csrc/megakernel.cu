@@ -21,7 +21,7 @@
 // roles, dk_roles.cuh): its op codes from DK_OP_BASE, this kernel's ring (checked below)
 #define DK_OP_BASE 32
 #ifdef MK_DRAFT_B16
-#define DK_RING_STAGES 5
+#define DK_RING_STAGES 6
 #ifndef MK_DRAFT_RING7
 #define MK_DRAFT_RING7
 #endif

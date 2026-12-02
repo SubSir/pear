@@ -89,10 +89,87 @@ __device__ __forceinline__ uint64_t list_insert(uint64_t c, uint64_t k, int lane
 }
 // ncand: [NSTEP][WG_WARPS] the warps' candidate counts (| CAND_SORTED)
 __device__ __forceinline__ void finish_logits(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB], const Smem& sm,
-                                              uint64_t* run, uint64_t* cand, uint32_t* ncand, uint32_t chunk, uint32_t ns) {
+                                              uint64_t* run, uint64_t* cand, uint32_t* ncand, uint32_t chunk, uint32_t ns,
+                                              uint32_t nseg = 0) {
   const int w = ept >> 5, lane = ept & 31;
   const uint32_t id = mt * TILE_M + ept;
   const uint32_t rank = ~tie_rank(id, chunk);  // (the key's low word: the same at every position)
+#ifdef MK_DRAFT_B16
+  // Vectorized threshold scan (dk_mul2 + pack_bf16x2) and double-buffered wh so zero-hit segments (~99% of LM head
+  // tiles) skip the 2nd named_sync(BAR_EPI, NEPI). All inline (no ABI stack frame in dk_main).
+  const bool valid = id < d.rows;
+  const float alpha = d.alpha;
+  uint32_t hit_mask = 0u;
+  auto check_one = [&](int t, uint32_t b16) {
+    const uint32_t bo = bf16_order(b16);
+    const uint64_t thr = run[t * TOPK + TOPK - 1];
+    const uint32_t thr_hi = (uint32_t)(thr >> 32);
+    const bool is_above = valid && (t < (int)ns) && (bo > thr_hi || (bo == thr_hi && rank > (uint32_t)thr));
+    const uint32_t m = __ballot_sync(0xffffffffu, is_above);
+    if (m) hit_mask |= (1u << t);
+    if (lane == 0) ncand[t * WG_WARPS + w] = m;
+  };
+#pragma unroll
+  for (int t = 0; t + 1 < NSTEP; t += 2) {
+    float a0 = v[t], a1 = v[t + 1];
+    dk_mul2(a0, a1, alpha, alpha);
+    const uint32_t p = pack_bf16x2(a0, a1);
+    check_one(t, p & 0xffffu);
+    check_one(t + 1, p >> 16);
+  }
+  if constexpr ((NSTEP & 1) != 0) {
+    check_one(NSTEP - 1, __bfloat16_as_ushort(__float2bfloat16(alpha * v[NSTEP - 1])));
+  }
+  const uint32_t orig_hit = hit_mask;
+  if (__builtin_expect(hit_mask != 0u, 0)) {
+    while (hit_mask) {
+      const int t = __ffs(hit_mask) - 1;
+      hit_mask &= hit_mask - 1u;
+      const uint32_t above_mask = ncand[t * WG_WARPS + w];
+      const uint32_t n = __popc(above_mask);
+      const bool is_above = (above_mask >> lane) & 1u;
+      float vt = v[0];
+#pragma unroll
+      for (int j = 1; j < NSTEP; j++) vt = t == j ? v[j] : vt;
+      const uint32_t b = __bfloat16_as_ushort(__float2bfloat16(alpha * vt));
+      const uint64_t key = is_above ? (((uint64_t)bf16_order(b) << 32) | rank) : KEY_NONE;
+      uint64_t* slot = cand + (t * WG_WARPS + w) * TOPK;
+      if (n > CAND_FEW) {
+        const uint64_t sorted_key = warp_sort_desc(key, lane);
+        if (lane < TOPK) slot[lane] = sorted_key;
+      } else if (is_above) {
+        slot[__popc(above_mask & ((1u << lane) - 1u))] = key;
+      }
+      if (lane == 0) ncand[t * WG_WARPS + w] = n > CAND_FEW ? (CAND_SORTED | min(n, (uint32_t)TOPK)) : n;
+    }
+  }
+  uint32_t* wh = ncand + NSTEP * WG_WARPS + (nseg & 1u) * WG_WARPS;  // 2 alternating 4-word slots (9872 <= 10240 B)
+  if (lane == 0) wh[w] = orig_hit;
+  named_sync(BAR_EPI, NEPI);
+  const uint32_t any_hit = wh[0] | wh[1] | wh[2] | wh[3];
+  if (__builtin_expect(any_hit != 0u, 0)) {
+    for (int t = w; t < (int)ns; t += WG_WARPS) {
+      if (!((any_hit >> t) & 1u)) continue;
+      uint32_t nq[WG_WARPS];
+#pragma unroll
+      for (int q = 0; q < WG_WARPS; q++) nq[q] = ncand[t * WG_WARPS + q];
+      uint64_t c = lane < TOPK ? run[t * TOPK + lane] : KEY_NONE;
+#pragma unroll 1
+      for (int q = 0; q < WG_WARPS; q++) {
+        const uint64_t* lst = cand + (t * WG_WARPS + q) * TOPK;
+        const uint32_t n = q == 0 ? nq[0] : q == 1 ? nq[1] : q == 2 ? nq[2] : nq[3];
+        if (n & CAND_SORTED) {
+          if (lane >= TOPK) c = lst[lane - TOPK];
+          c = warp_merge16(c, lane);
+        } else {
+          for (uint32_t i = 0; i < n; i++) c = list_insert(c, lst[i], lane);
+        }
+      }
+      if (lane < TOPK) run[t * TOPK + lane] = c;
+    }
+    named_sync(BAR_EPI, NEPI);
+  }
+#else
 #pragma unroll 1
   for (int t = 0; t < (int)ns; t++) {  // (ns: the proposal's drafts)
     float vt = v[0];  // v[t] by selects (an indexed read would put v in local memory for every op's epilogue)
@@ -133,6 +210,7 @@ __device__ __forceinline__ void finish_logits(const GemvDesc& d, uint32_t mt, in
     if (lane < TOPK) run[t * TOPK + lane] = c;
   }
   named_sync(BAR_EPI, NEPI);
+#endif
 }
 
 // ---- Triton's Philox4x32-10 (tl.randint: the first word of philox(seed, offset_lo, offset_hi, 0, 0)) ----
@@ -241,8 +319,8 @@ constexpr int HEADS_PER_LANE = 5;  // the SMs' list heads a lane takes in the me
 // SelectSmem past the LM head's operand in the B buffer, which follows the ring: a host's shorter ring (6 stages)
 // leaves the lists and the rows reaching into the B buffer below it
 #ifdef MK_DRAFT_B16
-constexpr uint32_t SEL_SS_OFF = 52224;  // fp4_image_bytes(HID)=52224 (128-aligned) for QB=16
-constexpr uint32_t SEL_LIST_BATCH = 5;  // 5 steps per list merge batch: 160*5*16*8 = 102.4 KB <= ring + SEL_SS_OFF
+constexpr uint32_t SEL_SS_OFF = 53248;  // >= fp4_image_bytes(5120)=52224 (% 128==0); ring(110592)+53248=163840=8*160*16*8
+constexpr uint32_t SEL_LIST_BATCH = 8;  // 8 steps per list merge batch (2 batches for ns=15: 8+7, all 8 worker warps active)
 constexpr uint32_t SEL_ROW_BATCH = 8;   // 8 steps per codebook/MMA batch: (128*2+8)*528 = 139.4 KB <= ring + SEL_SS_OFF
 #elif defined(DK_BBUF_EXTRA)
 constexpr uint32_t SEL_SS_OFF = 32768 + DK_BBUF_EXTRA;
