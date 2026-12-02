@@ -9,8 +9,10 @@ class CudaExtension:
     """A GPU backend's CUDA sources (the csrc/ beside its module) as torch.ops.<OP_NAMESPACE>, built at first use under
     TORCH_EXTENSIONS_DIR."""
 
-    # each subclass names its op namespace and its flags
+    # each subclass names its op namespace and its flags; BUILD_NAME: its build directory and library (default: the op
+    # namespace), apart for builds of other flags, which one TORCH_EXTENSIONS_DIR would otherwise rebuild in turn
     OP_NAMESPACE: str
+    BUILD_NAME: str | None = None
     CUDA_FLAGS: tuple
     HOST_FLAGS = ("-O3",)  # of the host compiler, for the ops' wrappers
     LINK_FLAGS: tuple
@@ -34,7 +36,7 @@ class CudaExtension:
 
         try:
             load(
-                name=cls.OP_NAMESPACE,
+                name=cls.BUILD_NAME or cls.OP_NAMESPACE,
                 # host-only sources are .cpp, built by the host compiler: nvcc's front end only for the kernels
                 sources=[str(path) for pattern in ("*.cpp", "*.cu") for path in sorted(csrc.glob(pattern))],
                 extra_cuda_cflags=list(cls.CUDA_FLAGS),
