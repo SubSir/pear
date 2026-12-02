@@ -29,7 +29,11 @@ constexpr int KPROJ = 4 * CONV_GROUPS;             // kernel projection outputs 
 // the kernel projections' outputs: coef[parity][row r = side * 640 + tap * 320 + group][token], the fp32 sums (E_COEF's
 // finisher stores them into the launch's parity in the GEMV's row order), rounded to bf16 where the convs read them
 constexpr int COEF_HALF = KPROJ * QB;  // floats per parity
+#ifdef MK_DRAFT_B16
+constexpr uint32_t QKV_SLOTS = 1;      // b16: single FP32 atomic slot (halves qkv_sum L2 traffic in qkv & attn!)
+#else
 constexpr uint32_t QKV_SLOTS = 2;      // E_QKV: a tile's slots (its parts: at most two per slot; schedule.py)
+#endif
 __host__ __device__ constexpr uint32_t coef_row(uint32_t side, uint32_t tap, uint32_t g) {
   return (side * 2 + tap) * CONV_GROUPS + g;
 }
@@ -90,7 +94,11 @@ constexpr int NSUB = 8;        // timestamps per instruction and role: its start
 #ifdef DK_RING_STAGES  // (a host kernel's ring: its stage count, DK_RING_STRIDE its slots' stride)
 constexpr int NSTAGE = DK_RING_STAGES;
 #elif defined(MK_DRAFT_B16)
+#ifdef MK_DRAFT_B16
+constexpr int NSTAGE = 7;
+#else
 constexpr int NSTAGE = 6;
+#endif
 #else
 constexpr int NSTAGE = 7;
 #endif
@@ -107,7 +115,7 @@ static_assert(STAGE_BYTES % 1024 == 0, "SW128 stages");
 // the B buffer: a GEMV's B operand for the SM's K band, built once per op: per chunk a tile of codes [n rows][128 B]
 // (SW128) and the rows' scales [n rows][SF_CHUNK]; between GEMVs the workers' scratch (attention, selector)
 #ifdef MK_DRAFT_B16
-constexpr int BBUF_BYTES = 93184;  // 91 KB: down gets ist_n=4 (2*CPS double-buffered ring), fits NSTAGE=6 in host/draft
+constexpr int BBUF_BYTES = 92672;  // 90.5 KB: down gets ist_n=4 cp.async ring, fits NSTAGE=7 in draft & DK_RING_STAGES=6 in host
 #else
 constexpr int BBUF_BYTES = 73728;
 #endif

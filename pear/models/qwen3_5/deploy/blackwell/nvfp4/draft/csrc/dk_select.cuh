@@ -119,9 +119,9 @@ __device__ __forceinline__ uint32_t list_insert32(uint32_t c, uint32_t k, int la
   return lane < pos ? c : (lane == pos ? k : prev);
 }
 __device__ __forceinline__ void finish_logits_b16(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB],
-                                                  uint32_t* run32, uint32_t* cand32, uint32_t* ncand,
-                                                  uint32_t c0_id, uint32_t c1_id, uint32_t d0, uint32_t ns,
-                                                  uint32_t nseg) {
+                                                  uint32_t* wrun_all, uint32_t* w3_all, uint32_t c0_id, uint32_t c1_id,
+                                                  uint32_t d0, uint32_t ns, bool is_first_tile) {
+  constexpr uint32_t CAND_FEW_B16 = 6;
   const int w = ept >> 5, lane = ept & 31;
   const uint32_t id = mt * TILE_M + ept;
   const bool valid = id < d.rows;
@@ -130,78 +130,60 @@ __device__ __forceinline__ void finish_logits_b16(const GemvDesc& d, uint32_t mt
   const uint32_t d_rel = (l >> 10) - (c_rel ? 0u : d0);
   const uint32_t inv_lrank = 0xFFFFu ^ ((c_rel << 13) | ((l & 1023u) << 3) | d_rel);
   const float alpha = d.alpha;
-  uint32_t hit_mask = 0u;
-  auto scan_one = [&](int t, uint32_t b16) {
-    if (t >= (int)ns) return;
-    const uint32_t key = (bf16_order(b16) << 16) | inv_lrank;
-    const uint32_t thr = run32[t * TOPK + TOPK - 1];
-    const uint32_t m = __ballot_sync(0xffffffffu, valid && key > thr);
-    if (m) {
-      hit_mask |= (1u << t);
-      if (lane == 0) ncand[t * WG_WARPS + w] = m;
-    }
-  };
+  uint32_t p[QB / 2];
 #pragma unroll
-  for (int t = 0; t + 1 < NSTEP; t += 2) {
-    float a0 = v[t], a1 = v[t + 1];
+  for (int k = 0; k < QB / 2; k++) {
+    float a0 = v[2 * k], a1 = v[2 * k + 1];
     dk_mul2(a0, a1, alpha, alpha);
-    const uint32_t p = pack_bf16x2(a0, a1);
-    scan_one(t, p & 0xffffu);
-    scan_one(t + 1, p >> 16);
+    p[k] = pack_bf16x2(a0, a1);
   }
-  if constexpr ((NSTEP & 1) != 0) {
-    scan_one(NSTEP - 1, __bfloat16_as_ushort(__float2bfloat16(alpha * v[NSTEP - 1])));
-  }
-  const uint32_t orig_hit = hit_mask;
-  if (__builtin_expect(hit_mask != 0u, 0)) {
+  uint32_t* wrun = wrun_all + w * (NSTEP * TOPK);
 #pragma unroll 1
-    while (hit_mask) {
-      const int t = __ffs(hit_mask) - 1;
-      hit_mask &= hit_mask - 1u;
-      const uint32_t above_mask = ncand[t * WG_WARPS + w];
-      const uint32_t n = __popc(above_mask);
-      const bool is_above = (above_mask >> lane) & 1u;
-      float vt = v[0];
+  for (int t = 0; t < (int)ns; t++) {
+    const int k = t >> 1;
+    uint32_t pw = p[0];
 #pragma unroll
-      for (int j = 1; j < NSTEP; j++) vt = t == j ? v[j] : vt;
-      const uint32_t b = __bfloat16_as_ushort(__float2bfloat16(alpha * vt));
-      const uint32_t key = is_above ? ((bf16_order(b) << 16) | inv_lrank) : 0u;
-      uint32_t* slot = cand32 + (t * WG_WARPS + w) * TOPK;
-      if (n > CAND_FEW) {
-        const uint32_t sk = warp_sort_desc32(key, lane);
-        if (lane < TOPK) slot[lane] = sk;
-      } else if (is_above) {
-        slot[__popc(above_mask & ((1u << lane) - 1u))] = key;
-      }
-      if (lane == 0) ncand[t * WG_WARPS + w] = n > CAND_FEW ? (CAND_SORTED | min(n, (uint32_t)TOPK)) : n;
+    for (int j = 1; j < QB / 2; j++) pw = (k == j) ? p[j] : pw;
+    const uint32_t b16 = (t & 1) ? (pw >> 16) : (pw & 0xffffu);
+    const uint32_t key = valid ? ((bf16_order(b16) << 16) | inv_lrank) : 0u;
+    uint32_t* row = wrun + t * TOPK;
+    if (is_first_tile) {
+      const uint32_t sk = warp_sort_desc32(key, lane);
+      if (lane < TOPK) row[lane] = sk;
+      if (lane == 3) w3_all[t * WG_WARPS + w] = sk;
+      continue;
     }
-  }
-  uint32_t* wh = ncand + NSTEP * WG_WARPS + (nseg & 1u) * WG_WARPS;
-  if (lane == 0) wh[w] = orig_hit;
-  named_sync(BAR_EPI, NEPI);
-  const uint32_t wh0 = wh[0], wh1 = wh[1], wh2 = wh[2], wh3 = wh[3];
-  const uint32_t any_hit = wh0 | wh1 | wh2 | wh3;
-  if (__builtin_expect(any_hit != 0u, 0)) {
-    for (int t = w; t < (int)ns; t += WG_WARPS) {
-      if (!((any_hit >> t) & 1u)) continue;
-      const uint32_t wmask = ((wh0 >> t) & 1u) | (((wh1 >> t) & 1u) << 1) | (((wh2 >> t) & 1u) << 2) |
-                             (((wh3 >> t) & 1u) << 3);
-      uint32_t c = lane < TOPK ? run32[t * TOPK + lane] : 0u;
+    uint32_t thr = 0u;
+    if (lane == 0) {
+      const uint4 q4 = lds128(w3_all + t * WG_WARPS);
+      const uint32_t qthr = min(min(q4.x, q4.y), min(q4.z, q4.w));
+      thr = max(row[TOPK - 1], qthr);
+    }
+    thr = __shfl_sync(0xffffffffu, thr, 0);
+    uint32_t m = __ballot_sync(0xffffffffu, key > thr);
+    if (!m) continue;
+    uint32_t c = lane < TOPK ? row[lane] : 0u;
+    const uint32_t n = __popc(m);
+    if (n <= CAND_FEW_B16) {
+      uint32_t c15 = thr;
 #pragma unroll 1
-      for (uint32_t wm = wmask; wm; wm &= wm - 1u) {
-        const int q = __ffs(wm) - 1;
-        const uint32_t n = ncand[t * WG_WARPS + q];
-        const uint32_t* lst = cand32 + (t * WG_WARPS + q) * TOPK;
-        if (n & CAND_SORTED) {
-          if (lane >= TOPK) c = lst[lane - TOPK];
-          c = warp_merge16_32(c, lane);
-        } else {
-          for (uint32_t i = 0; i < n; i++) c = list_insert32(c, lst[i], lane);
+      while (m) {
+        const int src = __ffs(m) - 1;
+        m &= m - 1u;
+        const uint32_t kv = __shfl_sync(0xffffffffu, key, src);
+        if (kv > c15) {
+          c = list_insert32(c, kv, lane);
+          c15 = max(thr, __shfl_sync(0xffffffffu, c, TOPK - 1));
         }
       }
-      if (lane < TOPK) run32[t * TOPK + lane] = c;
+    } else {
+      const uint32_t sk = warp_sort_desc32(((m >> lane) & 1u) ? key : 0u, lane);
+      const uint32_t sk_hi = __shfl_sync(0xffffffffu, sk, lane & 15);
+      if (lane >= TOPK) c = sk_hi;
+      c = warp_merge16_32(c, lane);
     }
-    named_sync(BAR_EPI, NEPI);
+    if (lane < TOPK) row[lane] = c;
+    if (lane == 3) w3_all[t * WG_WARPS + w] = c;
   }
 }
 #endif
@@ -388,9 +370,221 @@ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs& a, uint8_
   // the step's inputs loaded before the dependencies and stored after them, once the LM head's MMAs leave the B buffer
   const StepState st = step_state(a);
   const uint32_t ns = a.tab.nstep, nr = ns * TOPK;  // the proposal's drafts, their candidates
+#ifndef MK_DRAFT_B16
   const int64_t old_cand = pt < (int)nr ? __ldcg(a.step.cached_cand + (size_t)st.req * nr + pt) : 0;
+#endif
   const float temp = __ldcg(a.step.temperature + st.req);
   const uint64_t seed = (uint64_t)__ldcg(a.step.seeds + st.req);
+#ifdef MK_DRAFT_B16
+  // Multi-SM OP_SELECT: SM s = in.tile (0..NSTEP-1) merges step s across all 8 warps, loads step s's 33 codebook/hsel
+  // rows (16.5 KB), runs step s's MMA, and clears old_cand[s] in parallel; SM 0 then runs walk + tree_build_mt + outputs.
+  const uint32_t s = in.tile;
+  const uint32_t cand_base = in.r0, scores_ctr = in.r1;
+  const int64_t old_cand_s =
+      (s < ns && pt < TOPK) ? __ldcg(a.step.cached_cand + (size_t)st.req * nr + s * TOPK + pt) : 0;
+  if (pt == 0 && !is_dry_run && in.dep != NO_CTR)
+    wait_counter(a.counters + in.dep, (epoch + 1) * a.ctr_count[in.dep]);
+  named_sync(BAR_WRK, NWT);
+  if (s == 0 && pt == 0 && !is_dry_run) tr.stamp(TS_DEPS);
+  const uint64_t* part = reinterpret_cast<const uint64_t*>(g.part);
+  uint64_t* lists = reinterpret_cast<uint64_t*>(ring);
+  static_assert(KEY_NONE == 0 && SEL_MAX_PARTS <= NWRK * 32, "8-warp single-head merge");
+  static_assert((2 * TOPK + 1) * SEL_ROW <= NSTAGE * STAGE_STRIDE + SEL_SS_OFF, "1-step codebook smem");
+  uint32_t bar_phase = 0;
+  if (pt == 0 && !is_dry_run) {
+    mbar_init(&ss.rows_bar, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  named_sync(BAR_WRK, NWT);
+  // Phase 1: 8-warp parallel merge of step s's n_part sorted lists (each lane owns <= 1 list)
+  if (s < ns) {
+    const uint32_t n_part = g.n_part;
+    if (!is_dry_run) {
+      const uint32_t lbytes = TOPK * n_part * 8u;
+      if (pt == 0) {
+        mbar_expect_tx(&ss.rows_bar, lbytes);
+        bulk_g2s(lists, part + (size_t)s * TOPK * n_part, lbytes, &ss.rows_bar);
+      }
+      mbar_wait(&ss.rows_bar, bar_phase);
+      bar_phase ^= 1;
+    }
+    named_sync(BAR_WRK, NWT);
+    if (s == 0 && pt == 0 && !is_dry_run) tr.stamp(TS_LISTS);
+    const uint32_t per_w = (n_part + (uint32_t)NWRK - 1u) / (uint32_t)NWRK;
+    const uint32_t q = (uint32_t)w * per_w + (uint32_t)lane;
+    const bool has_q = (uint32_t)lane < per_w && q < n_part;
+    uint64_t h = has_q ? lists[(size_t)q * TOPK] : KEY_NONE;
+    uint32_t at = 0u;
+    uint64_t c = KEY_NONE;
+#pragma unroll 1
+    for (int r = 0; r < TOPK; r++) {
+      const uint64_t mx = warp_max64(h);
+      if (lane == r) c = mx;
+      if (h == mx && mx != KEY_NONE) {
+        at++;
+        h = at < TOPK ? lists[(size_t)q * TOPK + at] : KEY_NONE;
+      }
+    }
+    uint64_t* wtop = reinterpret_cast<uint64_t*>(ss.scores);  // 1 KB scratch inside SelectSmem (unused in Phase 1)
+    if (lane < TOPK) wtop[w * TOPK + lane] = c;
+    named_sync(BAR_WRK, NWT);
+    // 3-stage parallel bitonic warp_merge16 tree across 4 -> 2 -> 1 warps (12 shuffles instead of 16 serial rounds!)
+    if (w < 4) {
+      uint64_t m = lane < TOPK ? wtop[(2 * w) * TOPK + lane] : wtop[(2 * w + 1) * TOPK + (lane - TOPK)];
+      m = warp_merge16(m, lane);
+      if (lane < TOPK) wtop[(2 * w) * TOPK + lane] = m;
+    }
+    named_sync(BAR_WRK, NWT);
+    if (w < 2) {
+      uint64_t m = lane < TOPK ? wtop[(4 * w) * TOPK + lane] : wtop[(4 * w + 2) * TOPK + (lane - TOPK)];
+      m = warp_merge16(m, lane);
+      if (lane < TOPK) wtop[(4 * w) * TOPK + lane] = m;
+    }
+    named_sync(BAR_WRK, NWT);
+    if (w == 0) {
+      uint64_t wc = lane < TOPK ? wtop[lane] : wtop[4 * TOPK + (lane - TOPK)];
+      wc = warp_merge16(wc, lane);
+      if (lane < TOPK) {
+        const uint32_t rank = ~(uint32_t)wc;
+        const uint32_t chunk = a.tab.topk_chunk, minor = chunk / TOPK_THREADS + 1;
+        const uint32_t scan_thread = rank / minor, scan_iter = rank % minor;
+        const uint32_t id = (scan_thread / TOPK_THREADS) * chunk + scan_iter * TOPK_THREADS + scan_thread % TOPK_THREADS;
+        const float uval = order_value((uint32_t)(wc >> 32));
+        ss.cand[s * TOPK + lane] = id;
+        ss.unary[s * TOPK + lane] = uval;
+        if (!is_dry_run) {
+          __stcg(reinterpret_cast<int64_t*>(g.cand) + s * TOPK + lane, (int64_t)id);
+          __stcg(reinterpret_cast<float*>(g.unary) + s * TOPK + lane, uval);
+        }
+      }
+    }
+  }
+  named_sync(BAR_WRK, NWT);
+  if (pt == 0 && !is_dry_run) red_release_add(a.counters + cand_base + s, 1);
+  if (s == 0 && pt == 0 && !is_dry_run) tr.stamp(TS_MERGE);
+  // Phase 2: wait for hsel + previous step's cand, load 33 rows (16.5 KB), run step s MMA, clear old_cand[s]
+  if (pt == 0 && !is_dry_run) {
+    if (in.aux) wait_counter(a.counters + in.aux - 1, (epoch + 1) * a.ctr_count[in.aux - 1]);
+    if (s > 0 && s < ns) wait_counter(a.counters + cand_base + (s - 1), (epoch + 1) * a.ctr_count[cand_base + (s - 1)]);
+  }
+  named_sync(BAR_WRK, NWT);
+  const size_t vocab = a.tab.vocab;
+  float* dl = a.step.draft_logits + (size_t)st.req * ns * vocab;
+  if (s < ns) {
+    if (!is_dry_run && s > 0 && pt < TOPK)
+      ss.cand[(s - 1) * TOPK + pt] = __ldcg(reinterpret_cast<const int64_t*>(g.cand) + (s - 1) * TOPK + pt);
+    if (!is_dry_run && pt < TOPK) dl[(size_t)s * vocab + old_cand_s] = -INFINITY;
+    fence_async_smem();
+    uint8_t* prow = ring;
+    uint8_t* srow = prow + TOPK * SEL_ROW;
+    uint8_t* hrow = srow + TOPK * SEL_ROW;
+    const __nv_bfloat16* hsel = reinterpret_cast<const __nv_bfloat16*>(g.hsel);
+    constexpr int ROW_BYTES = RANK * 2;
+    constexpr int n_rows = 2 * TOPK + 1;
+    if (pt == 0 && !is_dry_run) mbar_expect_tx(&ss.rows_bar, n_rows * ROW_BYTES);
+    named_sync(BAR_WRK, NWT);
+    if (!is_dry_run && pt < n_rows) {
+      const void* src;
+      uint8_t* dst;
+      if (pt < TOPK) {
+        const int64_t pid = s == 0 ? (int64_t)st.bonus : ss.cand[(s - 1) * TOPK + pt];
+        src = a.tab.pred_cb + (size_t)pid * RANK, dst = prow + pt * SEL_ROW;
+      } else if (pt < 2 * TOPK) {
+        src = a.tab.succ_cb + (size_t)ss.cand[s * TOPK + (pt - TOPK)] * RANK, dst = srow + (pt - TOPK) * SEL_ROW;
+      } else {
+        src = hsel + (size_t)s * RANK, dst = hrow;
+      }
+      bulk_g2s(dst, src, ROW_BYTES, &ss.rows_bar);
+    }
+    if (!is_dry_run) {
+      mbar_wait(&ss.rows_bar, bar_phase);
+      bar_phase ^= 1;
+    }
+    named_sync(BAR_WRK, NWT);
+    for (int i = pt; i < TOPK * (RANK / 2); i += NWT) {
+      const int r = i / (RANK / 2), k2 = i % (RANK / 2);
+      uint32_t* pw = reinterpret_cast<uint32_t*>(prow + r * SEL_ROW) + k2;
+      const uint32_t hv = *(reinterpret_cast<const uint32_t*>(hrow) + k2);
+      const uint32_t pv = pack_bf16x2(__fmul_rn(bf16lo(*pw), bf16lo(hv)), __fmul_rn(bf16hi(*pw), bf16hi(hv)));
+      if (!is_dry_run) *pw = pv;
+    }
+    named_sync(BAR_WRK, NWT);
+    if (w == 0) {
+      float d[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+      const int key = (lane % 8) + (lane / 16) * 8;
+#pragma unroll 4
+      for (int ks = 0; ks < RANK / 16; ks++) {
+        uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+        ldsm_x4(prow + (lane % 16) * SEL_ROW + (ks * 16 + (lane / 16) * 8) * 2, a0, a1, a2, a3);
+        ldsm_x4(srow + key * SEL_ROW + (ks * 16 + ((lane / 8) % 2) * 8) * 2, b0, b1, b2, b3);
+        mma16816(d[0], a0, a1, a2, a3, b0, b1);
+        mma16816(d[1], a0, a1, a2, a3, b2, b3);
+      }
+      float* gsc = reinterpret_cast<float*>(g.scores) + s * TOPK * TOPK;
+#pragma unroll
+      for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          const int p = lane / 4 + (e >= 2 ? 8 : 0), c = nt * 8 + (lane % 4) * 2 + (e & 1);
+          const float val = __fadd_rn(ss.unary[s * TOPK + c], bf16_round(d[nt][e]));
+          ss.scores[(s * TOPK + p) * TOPK + c] = val;
+          if (!is_dry_run) __stcg(gsc + p * TOPK + c, val);
+        }
+    }
+  }
+  named_sync(BAR_WRK, NWT);
+  if (pt == 0 && !is_dry_run) red_release_add(a.counters + scores_ctr, 1);
+  if (s != 0) return;
+  // Phase 3 (SM 0 only): gather steps 1..ns-1 from L2, compute Gumbel noise + walk + tree_build_mt + final outputs
+  if (!is_dry_run) {
+    if (pt == 0) wait_counter(a.counters + scores_ctr, (epoch + 1) * a.ctr_count[scores_ctr]);
+    named_sync(BAR_WRK, NWT);
+    if (pt >= TOPK && pt < (int)nr) ss.cand[pt] = __ldcg(reinterpret_cast<const int64_t*>(g.cand) + pt);
+    for (int i = TOPK * TOPK / 4 + pt; i < (int)(nr * TOPK / 4); i += NWT)
+      reinterpret_cast<float4*>(ss.scores)[i] = __ldcg(reinterpret_cast<const float4*>(g.scores) + i);
+  }
+  named_sync(BAR_WRK, NWT);
+  if (pt == 0 && !is_dry_run) tr.stamp(TS_SCORES);
+  if (pt < (int)nr) ss.noise[pt] = (temp == 0.0f) ? 0.0f : gumbel_noise(seed, st.last_pos + 1 + pt / TOPK, ss.cand[pt]);
+  named_sync(BAR_WRK, NWT);
+  if (pt < (int)nr) {
+    const int st_i = pt / TOPK;
+    const float* row = ss.scores + pt * TOPK;
+    float bx = -INFINITY;
+    int bi = 0;
+    for (int c = 0; c < TOPK; c++) {
+      const float x = (temp == 0.0f) ? row[c]
+                                     : __fadd_rn((temp == 1.0f) ? row[c] : div_full(row[c], temp),
+                                                 ss.noise[st_i * TOPK + c]);
+      if (x > bx) bx = x, bi = c;
+    }
+    ss.pick[pt] = bi;
+  }
+  named_sync(BAR_WRK, NWT);
+  if (pt == 0) {
+    int prev_pick = 0;
+    for (int st_i = 0; st_i < (int)ns; st_i++) ss.path[st_i] = prev_pick = ss.pick[st_i * TOPK + prev_pick];
+  }
+  named_sync(BAR_WRK, NWT);
+  if (a.step.tree != nullptr) {
+    static_assert(sizeof(tree::TreeBuildMtSmem) <= NSTAGE * STAGE_STRIDE, "the build's scratch in the ring");
+    tree::tree_build_mt(ss.scores, ss.noise, ss.cand, st.bonus, temp, (int)ns,
+                        *reinterpret_cast<tree::TreeBuildMtSmem*>(ring), a.step.tree, pt, NWT, BAR_WRK, is_dry_run);
+    if (!is_dry_run) named_sync(BAR_WRK, NWT);
+  }
+  if (is_dry_run) return;
+  if (pt == 0) tr.stamp(TS_WALK);
+  // old_cand was already cleared by all nstep SMs in Phase 2 before scores_ctr (GPU-scope release/acquire ordered)
+  if (pt < (int)nr) {
+    const int st_i = pt / TOPK, prev_pick = st_i == 0 ? 0 : ss.path[st_i - 1];
+    const float row = ss.scores[(st_i * TOPK + prev_pick) * TOPK + pt % TOPK];
+    dl[(size_t)st_i * vocab + ss.cand[pt]] = row;
+    a.step.cached_cand[(size_t)st.req * nr + pt] = ss.cand[pt];
+    a.step.sel_scores[pt] = row;
+  }
+  if (pt < (int)ns) a.step.draft_tokens[pt] = ss.cand[pt * TOPK + ss.path[pt]];
+  if (pt == 0) tr.stamp(TS_OUTPUT);
+#else
   if (pt == 0 && !is_dry_run) {
     if (in.dep != NO_CTR) wait_counter(a.counters + in.dep, (epoch + 1) * a.ctr_count[in.dep]);
     if (in.aux) wait_counter(a.counters + in.aux - 1, (epoch + 1) * a.ctr_count[in.aux - 1]);
@@ -402,135 +596,6 @@ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs& a, uint8_
   // the largest best keys can hold the top 16 (16 keys exceed every key of any other list; keys are unique)
   const uint64_t* part = reinterpret_cast<const uint64_t*>(g.part);
   uint64_t* lists = reinterpret_cast<uint64_t*>(ring);
-#ifdef MK_DRAFT_B16
-  static_assert(KEY_NONE == 0 && 32 * HEADS_PER_LANE <= SEL_MAX_PARTS, "the masked heads");
-  static_assert((2 * SEL_ROW_BATCH * TOPK + SEL_ROW_BATCH) * SEL_ROW <= NSTAGE * STAGE_STRIDE + SEL_SS_OFF,
-                "selector codebook smem");
-  uint32_t bar_phase = 0;
-  if (pt == 0 && !is_dry_run) {
-    mbar_init(&ss.rows_bar, 1);
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-  }
-  named_sync(BAR_WRK, NWT);
-  for (uint32_t s0 = 0; s0 < (is_dry_run ? 1u : ns); s0 += SEL_LIST_BATCH) {
-    const uint32_t nb = min(SEL_LIST_BATCH, ns - s0);
-    if (!is_dry_run) {
-      const uint32_t lbytes = nb * g.n_part * TOPK * 8u;
-      if (pt == 0) {
-        mbar_expect_tx(&ss.rows_bar, lbytes);
-        bulk_g2s(lists, part + (size_t)s0 * TOPK * g.n_part, lbytes, &ss.rows_bar);
-      }
-      mbar_wait(&ss.rows_bar, bar_phase);
-      bar_phase ^= 1;
-    }
-    named_sync(BAR_WRK, NWT);
-    if (s0 == 0 && pt == 0 && !is_dry_run) tr.stamp(TS_LISTS);
-    if (w < (int)nb) {
-      const uint32_t step = s0 + (uint32_t)w;
-      // SoA layout [step][rank][part]: stride-1 across lanes eliminates 32-way SMEM bank conflicts
-      auto list_head = [&](uint32_t q) { return lists[(size_t)w * TOPK * g.n_part + q] & lt_mask64(q, g.n_part); };
-      uint64_t h[HEADS_PER_LANE];
-      uint32_t at[HEADS_PER_LANE];
-#pragma unroll
-      for (int i = 0; i < HEADS_PER_LANE; i++) h[i] = list_head(lane + 32 * i), at[i] = 0;
-      uint64_t c = KEY_NONE;
-#pragma unroll 1
-      for (int r = 0; r < TOPK; r++) {
-        uint64_t lm = h[0];
-        int li = 0;
-#pragma unroll
-        for (int i = 1; i < HEADS_PER_LANE; i++)
-          if (h[i] > lm) lm = h[i], li = i;
-        const uint64_t mx = warp_max64(lm);
-        if (lane == r) c = mx;
-        if (lm == mx && mx != KEY_NONE) {
-#pragma unroll
-          for (int i = 0; i < HEADS_PER_LANE; i++)
-            if (i == li) {
-              at[i]++;
-              h[i] = at[i] < TOPK ? lists[((size_t)w * TOPK + at[i]) * g.n_part + (lane + 32 * i)] : KEY_NONE;
-            }
-        }
-      }
-      if (lane < TOPK) {
-        const uint32_t rank = ~(uint32_t)c;
-        const uint32_t chunk = a.tab.topk_chunk, minor = chunk / TOPK_THREADS + 1;
-        const uint32_t scan_thread = rank / minor, scan_iter = rank % minor;
-        const uint32_t id = (scan_thread / TOPK_THREADS) * chunk + scan_iter * TOPK_THREADS + scan_thread % TOPK_THREADS;
-        ss.cand[step * TOPK + lane] = id;
-        ss.unary[step * TOPK + lane] = order_value((uint32_t)(c >> 32));
-      }
-    }
-    named_sync(BAR_WRK, NWT);
-    fence_async_smem();
-  }
-  if (pt == 0 && !is_dry_run) tr.stamp(TS_MERGE);
-  // codebook rows and selector MMA in batches of SEL_ROW_BATCH steps (2 batches for ns = 15)
-  uint8_t* prow = ring;
-  uint8_t* srow = prow + SEL_ROW_BATCH * TOPK * SEL_ROW;
-  uint8_t* hrow = srow + SEL_ROW_BATCH * TOPK * SEL_ROW;
-  const __nv_bfloat16* hsel = reinterpret_cast<const __nv_bfloat16*>(g.hsel);
-  constexpr int ROW_BYTES = RANK * 2;
-  for (uint32_t s0 = 0; s0 < (is_dry_run ? 1u : ns); s0 += SEL_ROW_BATCH) {
-    const uint32_t nb = min(SEL_ROW_BATCH, ns - s0);
-    const uint32_t bnr = nb * TOPK;
-    const int n_rows = (int)(2 * bnr + nb);
-    if (pt == 0 && !is_dry_run) mbar_expect_tx(&ss.rows_bar, n_rows * ROW_BYTES);
-    named_sync(BAR_WRK, NWT);
-    for (int r = is_dry_run ? n_rows : pt; r < n_rows; r += NWT) {
-      const void* src;
-      uint8_t* dst;
-      if (r < (int)bnr) {
-        const uint32_t gr = s0 * TOPK + (uint32_t)r;
-        const int64_t pid = gr < TOPK ? st.bonus : ss.cand[gr - TOPK];
-        src = a.tab.pred_cb + (size_t)pid * RANK, dst = prow + r * SEL_ROW;
-      } else if (r < 2 * (int)bnr) {
-        const uint32_t gr = s0 * TOPK + (uint32_t)(r - bnr);
-        src = a.tab.succ_cb + (size_t)ss.cand[gr] * RANK, dst = srow + (r - bnr) * SEL_ROW;
-      } else {
-        const uint32_t gs = s0 + (uint32_t)(r - 2 * bnr);
-        src = hsel + (size_t)gs * RANK, dst = hrow + (r - 2 * bnr) * SEL_ROW;
-      }
-      bulk_g2s(dst, src, ROW_BYTES, &ss.rows_bar);
-    }
-    if (s0 == 0 && pt < (int)nr) ss.noise[pt] = gumbel_noise(seed, st.last_pos + 1 + pt / TOPK, ss.cand[pt]);
-    if (!is_dry_run) {
-      mbar_wait(&ss.rows_bar, bar_phase);
-      bar_phase ^= 1;
-    }
-    named_sync(BAR_WRK, NWT);
-    for (int i = pt; i < (int)bnr * RANK / 2; i += NWT) {
-      const int r = i / (RANK / 2), k2 = i % (RANK / 2);
-      uint32_t* pw = reinterpret_cast<uint32_t*>(prow + r * SEL_ROW) + k2;
-      const uint32_t h = *(reinterpret_cast<const uint32_t*>(hrow + (r / TOPK) * SEL_ROW) + k2);
-      const uint32_t pv = pack_bf16x2(__fmul_rn(bf16lo(*pw), bf16lo(h)), __fmul_rn(bf16hi(*pw), bf16hi(h)));
-      if (!is_dry_run) *pw = pv;
-    }
-    named_sync(BAR_WRK, NWT);
-    if (w < (int)nb) {
-      const uint32_t step = s0 + (uint32_t)w;
-      float d[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-      const int key = (lane % 8) + (lane / 16) * 8;
-#pragma unroll 4
-      for (int ks = 0; ks < RANK / 16; ks++) {
-        uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
-        ldsm_x4(prow + (w * TOPK + (lane % 16)) * SEL_ROW + (ks * 16 + (lane / 16) * 8) * 2, a0, a1, a2, a3);
-        ldsm_x4(srow + (w * TOPK + key) * SEL_ROW + (ks * 16 + ((lane / 8) % 2) * 8) * 2, b0, b1, b2, b3);
-        mma16816(d[0], a0, a1, a2, a3, b0, b1);
-        mma16816(d[1], a0, a1, a2, a3, b2, b3);
-      }
-#pragma unroll
-      for (int nt = 0; nt < 2; nt++)
-#pragma unroll
-        for (int e = 0; e < 4; e++) {
-          const int p = lane / 4 + (e >= 2 ? 8 : 0), c = nt * 8 + (lane % 4) * 2 + (e & 1);
-          ss.scores[(step * TOPK + p) * TOPK + c] = __fadd_rn(ss.unary[step * TOPK + c], bf16_round(d[nt][e]));
-        }
-    }
-    named_sync(BAR_WRK, NWT);
-    fence_async_smem();
-  }
-#else
   if (!is_dry_run) {
     const uint32_t lbytes = g.n_part * NSTEP * TOPK * 8u;
     if (pt == 0) {
@@ -647,7 +712,6 @@ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs& a, uint8_
       }
   }
   named_sync(BAR_WRK, NWT);
-#endif
   if (pt == 0 && !is_dry_run) tr.stamp(TS_SCORES);
   // the walk: Gumbel-max over the realized row of each step (the row of the previous pick, the anchor's for step 0); a
   // row's pick does not depend on the path, so every (step, previous pick) row's argmax at once (the lowest index of
@@ -702,6 +766,7 @@ void select_op(const Instr& in, const SelectDesc& g_ref, const DkArgs& a, uint8_
   }
   if (pt < (int)ns) a.step.draft_tokens[pt] = ss.cand[pt * TOPK + ss.path[pt]];
   if (pt == 0) tr.stamp(TS_OUTPUT);
+#endif
 }
 
 }  // namespace dk

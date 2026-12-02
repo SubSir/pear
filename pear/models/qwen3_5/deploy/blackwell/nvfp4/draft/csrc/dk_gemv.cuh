@@ -244,12 +244,43 @@ __device__ __forceinline__ PartSlot part_slot(const GemvDesc& d, const Instr& in
 // The tile's split-K part (this thread's row, N columns) added into its accumulator slot (at most two parts a slot: 0 +
 // a + b in either order); true on the part that completes the tile, its v then the slots summed in slot order (the same
 // sums whichever part came last); the slots and the counter are left zeroed.
+#ifdef MK_DRAFT_B16
+template <int N, typename PrefFn>
+__device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& ps, uint32_t mt, int ept, float (&v)[N],
+                                            const Smem& sm, PrefFn&& on_finisher) {
+  const uint32_t parts = ps.parts;
+#else
 template <int N>
 __device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& ps, uint32_t mt, int ept, float (&v)[N],
                                             const Smem& sm) {
   const uint32_t parts = ps.parts, slots = ps.slots;
+#endif
   if (parts <= 1) return true;
   constexpr size_t SLOT = TILE_M * N;  // (floats)
+#ifdef MK_DRAFT_B16
+  // Single-slot FP32 atomic reduction: 1 single L2 round-trip on the finisher (no loop, 4x smaller L2 footprint, tiny code!).
+  float* acc = reinterpret_cast<float*>(d.acc) + (size_t)mt * SLOT + (size_t)ept * N;
+#pragma unroll
+  for (int i = 0; i < N; i += 4) red_add_v4(acc + i, v[i], v[i + 1], v[i + 2], v[i + 3]);
+  named_sync(BAR_EPI, NEPI);
+  if (ept == 0) {
+    uint32_t* ctr = reinterpret_cast<uint32_t*>(d.tile_ctr) + mt;
+    const bool is_last_part = atom_add_acq_rel(ctr, 1) == parts - 1;
+    if (is_last_part) *ctr = 0;
+    *sm.eflag = is_last_part;
+  }
+  named_sync(BAR_EPI, NEPI);
+  if (!*reinterpret_cast<volatile uint32_t*>(sm.eflag)) return false;
+  on_finisher();
+  float4* a4 = reinterpret_cast<float4*>(acc);
+  const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+  for (int i = 0; i < N / 4; i++) {
+    const float4 t = __ldcg(a4 + i);
+    v[4 * i] = t.x, v[4 * i + 1] = t.y, v[4 * i + 2] = t.z, v[4 * i + 3] = t.w;
+    __stcg(a4 + i, z);
+  }
+#else
   const uint32_t astr_sh = (d.paired >> 16);
   float* acc = reinterpret_cast<float*>(d.acc) + ((size_t)mt << (astr_sh ? (astr_sh - 1u) : (N == 8 ? 3u : 2u))) * SLOT + (size_t)ept * N;
   float* slot_acc = acc + ps.slot * SLOT;
@@ -293,8 +324,16 @@ __device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& p
 #pragma unroll
     for (int i = 0; i < N / 4; i++)
       if (k < slots) __stcg(reinterpret_cast<float4*>(acc + k * SLOT) + i, make_float4(0.f, 0.f, 0.f, 0.f));
+#endif
   return true;
 }
+#ifdef MK_DRAFT_B16
+template <int N>
+__device__ __forceinline__ bool reduce_part(const GemvDesc& d, const PartSlot& ps, uint32_t mt, int ept, float (&v)[N],
+                                            const Smem& sm) {
+  return reduce_part<N>(d, ps, mt, ept, v, sm, []() {});
+}
+#endif
 
 // this thread's accumulator row of buffer `slot` (N columns)
 template <int N>

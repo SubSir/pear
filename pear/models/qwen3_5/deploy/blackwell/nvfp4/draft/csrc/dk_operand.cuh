@@ -51,6 +51,55 @@ struct ChunkOut {
     store(t, b, q);
   }
   // 16 values in NVFP4: q[0], q[1] the codes, q[2] the e4m3 scale
+#ifdef MK_DRAFT_B16
+  __device__ __forceinline__ static void quant16_with_amax(const float (&v)[BLK_K], float amax, const Fp4Q& f, uint32_t (&q)[3]) {
+    const __nv_fp8_e4m3 s8(f.gs * (amax * f.sixth));
+    const float sfq = float(s8);
+    const float osc = sfq != 0.f ? rcp_approx_ftz(sfq * f.inv_gs) : 0.f;
+    uint32_t b0, b1, b2, b3, b4, b5, b6, b7;
+    { float a0 = v[0], a1 = v[1]; dk_mul2(a0, a1, osc, osc); b0 = f32x2_to_e2m1x2(a0, a1); }
+    { float a0 = v[2], a1 = v[3]; dk_mul2(a0, a1, osc, osc); b1 = f32x2_to_e2m1x2(a0, a1); }
+    { float a0 = v[4], a1 = v[5]; dk_mul2(a0, a1, osc, osc); b2 = f32x2_to_e2m1x2(a0, a1); }
+    { float a0 = v[6], a1 = v[7]; dk_mul2(a0, a1, osc, osc); b3 = f32x2_to_e2m1x2(a0, a1); }
+    { float a0 = v[8], a1 = v[9]; dk_mul2(a0, a1, osc, osc); b4 = f32x2_to_e2m1x2(a0, a1); }
+    { float a0 = v[10], a1 = v[11]; dk_mul2(a0, a1, osc, osc); b5 = f32x2_to_e2m1x2(a0, a1); }
+    { float a0 = v[12], a1 = v[13]; dk_mul2(a0, a1, osc, osc); b6 = f32x2_to_e2m1x2(a0, a1); }
+    { float a0 = v[14], a1 = v[15]; dk_mul2(a0, a1, osc, osc); b7 = f32x2_to_e2m1x2(a0, a1); }
+    q[0] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    q[1] = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+    q[2] = *reinterpret_cast<const uint8_t*>(&s8);
+  }
+  __device__ __forceinline__ static void quant16(const float (&v)[BLK_K], const Fp4Q& f, uint32_t (&q)[3]) {
+    // Balanced binary max tree (4 levels instead of 16-deep serial dependency chain)
+    float m0 = fmaxf(fabsf(v[0]), fabsf(v[1])), m1 = fmaxf(fabsf(v[2]), fabsf(v[3]));
+    float m2 = fmaxf(fabsf(v[4]), fabsf(v[5])), m3 = fmaxf(fabsf(v[6]), fabsf(v[7]));
+    float m4 = fmaxf(fabsf(v[8]), fabsf(v[9])), m5 = fmaxf(fabsf(v[10]), fabsf(v[11]));
+    float m6 = fmaxf(fabsf(v[12]), fabsf(v[13])), m7 = fmaxf(fabsf(v[14]), fabsf(v[15]));
+    m0 = fmaxf(m0, m1); m2 = fmaxf(m2, m3); m4 = fmaxf(m4, m5); m6 = fmaxf(m6, m7);
+    m0 = fmaxf(m0, m2); m4 = fmaxf(m4, m6);
+    quant16_with_amax(v, fmaxf(m0, m4), f, q);
+  }
+  // Direct bf16x2 habs2/hmax2 tree on raw uint4[2] (for B_COPY/B_AUX): 7 SIMD ops + overlaps rcp SFU with bf16x8 unpack!
+  __device__ __forceinline__ void put_bf16(uint32_t t, uint32_t b, uint4 u0, uint4 u1, const Fp4Q& f) const {
+    auto ab2 = [](uint32_t x) -> __nv_bfloat162 {
+      uint32_t y = x & 0x7fff7fffu;
+      return *reinterpret_cast<const __nv_bfloat162*>(&y);
+    };
+    __nv_bfloat162 m0 = __hmax2(ab2(u0.x), ab2(u0.y));
+    __nv_bfloat162 m1 = __hmax2(ab2(u0.z), ab2(u0.w));
+    __nv_bfloat162 m2 = __hmax2(ab2(u1.x), ab2(u1.y));
+    __nv_bfloat162 m3 = __hmax2(ab2(u1.z), ab2(u1.w));
+    m0 = __hmax2(__hmax2(m0, m1), __hmax2(m2, m3));
+    const uint32_t mu = *reinterpret_cast<const uint32_t*>(&m0);
+    const float amax = fmaxf(bf16lo(mu), bf16hi(mu));
+    float v[BLK_K];
+    bf16x8(u0, v);
+    bf16x8(u1, v + 8);
+    uint32_t q[3];
+    quant16_with_amax(v, amax, f, q);
+    store(t, b, q);
+  }
+#else
   __device__ __forceinline__ static void quant16(const float (&v)[BLK_K], const Fp4Q& f, uint32_t (&q)[3]) {
     float amax = 0.f;
 #pragma unroll
@@ -67,6 +116,7 @@ struct ChunkOut {
     }
     q[2] = *reinterpret_cast<const uint8_t*>(&s8);
   }
+#endif
 };
 
 // the inputs of one (chunk, row)'s block for a lane: the values' sources (fp32 x in u[0..3], bf16 in u[0..1]) and the
@@ -97,7 +147,12 @@ __device__ __forceinline__ void norm16(const RowIn& in, bool emb, float r, float
     float a0 = xv[e], a1 = xv[e + 1];
     dk_mul2(a0, a1, r, r);
     dk_mul2(a0, a1, wv[e], wv[e + 1]);
+#ifdef MK_DRAFT_B16
+    const uint32_t p2 = pack_bf16x2(a0, a1);
+    v[e] = bf16lo(p2), v[e + 1] = bf16hi(p2);
+#else
     v[e] = bf16_round(a0), v[e + 1] = bf16_round(a1);
+#endif
   }
 }
 // the 1 / rms of token t of an op's normed input (the embedding rows' for layer 0)
@@ -129,7 +184,13 @@ __device__ __forceinline__ int row_token(const DkArgs& a, int t) {
 // bytes; fp32: 1 KB), then the norm weight's (512 bytes, normed rows). The 32 lanes copy, the half warps read back.
 constexpr uint32_t IN_X = CHUNK_K * 4, IN_W = CHUNK_K * 2;
 template <int SRC>
+#ifdef MK_DRAFT_B16
+__host__ __device__ constexpr uint32_t in_row() {
+  return SRC == B_AUX || SRC == B_COPY ? CHUNK_K * 2 : IN_X;
+}
+#else
 __host__ __device__ constexpr uint32_t in_row() { return SRC == B_AUX || SRC == B_COPY ? CHUNK_K * 2 : IN_X + IN_W; }
+#endif
 constexpr uint32_t IST_OFF_MASK = 0xFFFFFu;  // GemvDesc::ist: the staging's offset,
 constexpr uint32_t IST_N_SHIFT = 20;         // then its chunks per batch
 __device__ __forceinline__ uint32_t ist_off(const GemvDesc& d) { return d.ist & IST_OFF_MASK; }
@@ -281,9 +342,48 @@ __device__ __forceinline__ void conv_values_with_base(const float (&b0)[BLK_K], 
     dk_add2(c1a, c1b, d1, d1);
     dk_mul2(c1a, c1b, p[e], p[e + 1]);
     dk_fma2(c1a, c1b, c0a, c0b, n[e], n[e + 1]);
+#ifdef MK_DRAFT_B16
+    const uint32_t p2 = pack_bf16x2(c1a, c1b);
+    v[e] = bf16lo(p2), v[e + 1] = bf16hi(p2);
+  }
+}
+__device__ __forceinline__ void conv_row_u4(const uint32_t (&bw)[BASE_WORDS], uint32_t c_packed,
+                                            uint4 cur0, uint4 cur1, uint4 prev0, uint4 prev1,
+                                            const ChunkOut& out, int t, uint32_t b, const Fp4Q& f) {
+  const float d0 = bf16lo(c_packed), d1 = bf16hi(c_packed);
+  const uint32_t cu[8] = {cur0.x, cur0.y, cur0.z, cur0.w, cur1.x, cur1.y, cur1.z, cur1.w};
+  const uint32_t pu[8] = {prev0.x, prev0.y, prev0.z, prev0.w, prev1.x, prev1.y, prev1.z, prev1.w};
+  float v[BLK_K];
+  auto ab2 = [](uint32_t w) -> __nv_bfloat162 { return __habs2(*reinterpret_cast<const __nv_bfloat162*>(&w)); };
+  __nv_bfloat162 m0 = ab2(0u), m1 = ab2(0u);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const uint32_t w0 = bw[j], w1 = bw[8 + j];
+    float c0a = bf16lo(w0), c0b = bf16hi(w0), c1a = bf16lo(w1), c1b = bf16hi(w1);
+    dk_add2(c0a, c0b, d0, d0);
+    dk_add2(c1a, c1b, d1, d1);
+    dk_mul2(c1a, c1b, bf16lo(pu[j]), bf16hi(pu[j]));
+    dk_fma2(c1a, c1b, c0a, c0b, bf16lo(cu[j]), bf16hi(cu[j]));
+    const uint32_t p2 = pack_bf16x2(c1a, c1b);
+    v[2 * j] = bf16lo(p2), v[2 * j + 1] = bf16hi(p2);
+    const __nv_bfloat162 a2 = ab2(p2);
+    if (j == 0) m0 = a2;
+    else if (j == 1) m1 = a2;
+    else if ((j & 1) == 0) m0 = __hmax2(m0, a2);
+    else m1 = __hmax2(m1, a2);
+  }
+  m0 = __hmax2(m0, m1);
+  const uint32_t mu = *reinterpret_cast<const uint32_t*>(&m0);
+  const float amax = fmaxf(bf16lo(mu), bf16hi(mu));
+  uint32_t q[3];
+  ChunkOut::quant16_with_amax(v, amax, f, q);
+  out.store(t, b, q);
+}
+#else
     v[e] = bf16_round(c1a), v[e + 1] = bf16_round(c1b);
   }
 }
+#endif
 __device__ __forceinline__ void conv_values(const ConvIn& in, const uint8_t* stg, int t, uint32_t b, float (&v)[BLK_K]) {
   float b0[BLK_K], b1[BLK_K];
   const uint32_t* w = in.base;
