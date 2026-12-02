@@ -1,3 +1,5 @@
+import os
+
 from pear.models.qwen3_5.cuda_extension import CudaExtension
 
 
@@ -8,5 +10,5 @@ class BlackwellNvfp4DraftExtension(CudaExtension):
     OP_NAMESPACE = "pear_deploy_blackwell_nvfp4_draft"
     # no fast math: the kernel reproduces the lowerings of vLLM's kernels (div.full, ex2.approx, rsqrt.approx)
     # no -std: torch adds the C++ standard its headers need
-    CUDA_FLAGS = ("-O3", "-lineinfo")
+    CUDA_FLAGS = ("-O3", "-lineinfo") + (("-DMK_DRAFT_B16",) if os.environ.get("PEAR_DRAFT_B16") == "1" else ())
     LINK_FLAGS = ()

@@ -118,22 +118,28 @@ __device__ __forceinline__ float tile_sum_tok(const float (&x)[T], const Smem& s
 // ---- the convs' coefficients of group g, side s, every token: c[t] = tap 0 (low) | tap 1 (high) as bf16 ----
 // (the launch's half of the fp32 sums, rounded to bf16 as the convs read them)
 __device__ __forceinline__ void load_coefs(const float* coef, uint32_t g, uint32_t side, uint32_t (&c)[QB]) {
-  const float4* p0 = reinterpret_cast<const float4*>(coef + coef_row(side, 0, g) * QB);  // tap 0's 8 tokens
+  const float4* p0 = reinterpret_cast<const float4*>(coef + coef_row(side, 0, g) * QB);  // tap 0's QB tokens
   const float4* p1 = reinterpret_cast<const float4*>(coef + coef_row(side, 1, g) * QB);  // tap 1's
-  const float4 a0 = __ldcg(p0), a1 = __ldcg(p0 + 1), b0 = __ldcg(p1), b1 = __ldcg(p1 + 1);
-  const float t0[QB] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, t1[QB] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 #pragma unroll
-  for (int t = 0; t < QB; t++) c[t] = pack_bf16x2(t0[t], t1[t]);
+  for (int q = 0; q < QB / 4; q++) {
+    const float4 a = __ldcg(p0 + q), b = __ldcg(p1 + q);
+    c[4 * q + 0] = pack_bf16x2(a.x, b.x);
+    c[4 * q + 1] = pack_bf16x2(a.y, b.y);
+    c[4 * q + 2] = pack_bf16x2(a.z, b.z);
+    c[4 * q + 3] = pack_bf16x2(a.w, b.w);
+  }
 }
 
-// ---- E_COEF: the tile's sums (row r's 8 tokens) into the launch's parity of the kernel projection's output (fp32,
-// 32 contiguous bytes; a tile's rows contiguous): the readers round them to bf16 ----
+// ---- E_COEF: the tile's sums (row r's QB tokens) into the launch's parity of the kernel projection's output (fp32,
+// contiguous; a tile's rows contiguous): the readers round them to bf16 ----
 __device__ __forceinline__ void finish_coef(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB],
                                             uint32_t epoch) {
   const uint32_t r = mt * TILE_M + ept;
   if (r >= d.rows) return;
   float4* coef_dst = reinterpret_cast<float4*>(reinterpret_cast<float*>(d.e[0]) + (epoch & 1) * COEF_HALF + r * QB);
-  __stcg(coef_dst, make_float4(v[0], v[1], v[2], v[3])), __stcg(coef_dst + 1, make_float4(v[4], v[5], v[6], v[7]));
+#pragma unroll
+  for (int q = 0; q < QB / 4; q++)
+    __stcg(coef_dst + q, make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]));
 }
 
 // ---- E_BF16: the sums as bf16 (cuBLAS's output), out [n_out][rows] ----
@@ -168,15 +174,17 @@ __device__ __forceinline__ void finish_fc(const GemvDesc& d, uint32_t mt, int ep
 // a part's sums added into its slot of e[0]'s launch parity (at most two parts a slot: one sum in either order), no
 // reduction round; the tile's first part zeroes the next launch's. The attention items sum the slots (attn_inputs).
 __device__ __forceinline__ void qkv_part(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[NB], uint32_t epoch,
-                                         bool is_first_part, uint32_t slot) {
+                                         bool is_first_part, uint32_t slot, uint32_t n_active = NB) {
   // e[0]: fp32 [2][QKV_SLOTS][mtiles][NB][TILE_M] (a column's 128 rows contiguous: a warp's adds coalesced)
   const size_t plane = (size_t)d.mtiles * NB * TILE_M, half = QKV_SLOTS * plane;
   float* rec = reinterpret_cast<float*>(d.e[0]) + (size_t)mt * NB * TILE_M + ept;
-  float* slot_sums = rec + (epoch & 1) * half + slot * plane;
+  const uint32_t par = (epoch + d.layer) & 1u;
+  float* slot_sums = rec + par * half + slot * plane;
 #pragma unroll
-  for (int t = 0; t < NB; t++) red_add_f32(slot_sums + t * TILE_M, v[t]);
+  for (int t = 0; t < NB; t++)
+    if ((uint32_t)t < n_active) red_add_f32(slot_sums + t * TILE_M, v[t]);
   if (is_first_part) {
-    float* next_sums = rec + ((epoch + 1) & 1) * half;
+    float* next_sums = rec + (par ^ 1u) * half;
 #pragma unroll
     for (uint32_t k = 0; k < QKV_SLOTS; k++)
 #pragma unroll
@@ -230,17 +238,20 @@ __device__ __forceinline__ void finish_resid(const GemvDesc& d, uint32_t mt, int
                                              const FinIn& f, uint32_t epoch) {
   const uint32_t c = mt * TILE_M + ept;
   float* xo = reinterpret_cast<float*>(d.e[0]);
-  float sq[QB], prev_o = 0.f;
+  float sq[QB];
+  const float b0 = f.base0(), b1 = f.base1();
+  float prev_o = 0.f;
 #pragma unroll
   for (int t = 0; t < QB; t++) {
-    const float o = bf16_round(v[t]);
-    const float c0 = __fadd_rn(f.base0(), bf16lo(f.c[t])), c1 = __fadd_rn(f.base1(), bf16hi(f.c[t]));
-    const float tail = __fmul_rn(__fmul_rn(c1, prev_o), (t & (QB - 1)) >= 1 ? 1.0f : 0.0f);
-    const float y = d.conv_fma ? __fmaf_rn(c0, o, tail) : __fadd_rn(__fmul_rn(c0, o), tail);
-    prev_o = o;
-    const float x = __fadd_rn(y, f.resid(t, d.resid));
-    xo[(size_t)t * HID + c] = x;
-    sq[t] = x * x;
+    const float ot = bf16_round(v[t]);
+    float c0 = bf16lo(f.c[t]), c1 = bf16hi(f.c[t]);
+    dk_add2(c0, c1, b0, b1);
+    const float tail = t > 0 ? __fmul_rn(c1, prev_o) : 0.f;
+    const float y = d.conv_fma ? __fmaf_rn(c0, ot, tail) : __fadd_rn(__fmul_rn(c0, ot), tail);
+    const float xt = __fadd_rn(y, f.resid(t, d.resid));
+    xo[(size_t)t * HID + c] = xt;
+    sq[t] = xt * xt;
+    prev_o = ot;
   }
   const float tot = tile_sum_tok<QB>(sq, sm, ept, ept);
   if (ept < QB) red_add_ssq(reinterpret_cast<long long*>(d.e[1]) + (epoch & 1) * QB + ept, tot);
@@ -249,8 +260,41 @@ __device__ __forceinline__ void finish_resid(const GemvDesc& d, uint32_t mt, int
 // ---- E_SILU: a paired tile's rows 0..63 are gate rows, 64..127 the up rows of the same outputs j = mt * 64 + r:
 // a = bf16((g / (exp(-g) + 1)) * u) of g = bf16(gate sums), u = bf16(up sums) (Inductor's kernel), out e[0]
 // (bf16 [QB][INTER]).
-__device__ __forceinline__ void finish_silu(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB], const Smem& sm) {
+__device__ __forceinline__ void finish_silu(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB], const Smem& sm,
+                                            uint32_t nseg = 0) {
   constexpr int HALF = TILE_M / 2;
+#ifdef MK_DRAFT_B16
+  // Split QB=16 across all 128 threads: warps 0-1 compute t=0..7, warps 2-3 compute t=8..15 (2x SFU silu throughput),
+  // exchanging packed bf16x8 (uint4, 16 B/thread) in 2 alternating xchg slots (1 barrier per tile instead of 2).
+  uint4* x4 = reinterpret_cast<uint4*>(sm.xchg) + (nseg & 1u) * TILE_M;
+  if (ept < HALF) x4[ept] = pack_bf16x8(&v[8]);
+  else x4[ept] = pack_bf16x8(&v[0]);
+  named_sync(BAR_EPI, NEPI);
+  __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(d.e[0]);
+  const uint32_t r = (uint32_t)ept & (HALF - 1u);
+  const uint32_t j = mt * HALF + r;
+  if (ept < HALF) {
+    float u[8];
+    bf16x8(x4[HALF + r], u);
+#pragma unroll
+    for (int t = 0; t < 8; t += 2) {
+      float g0 = silu_f32(bf16_round(v[t])), g1 = silu_f32(bf16_round(v[t + 1]));
+      dk_mul2(g0, g1, u[t], u[t + 1]);
+      out[(size_t)t * INTER + j] = __float2bfloat16(g0);
+      out[(size_t)(t + 1) * INTER + j] = __float2bfloat16(g1);
+    }
+  } else {
+    float g_in[8];
+    bf16x8(x4[r], g_in);
+#pragma unroll
+    for (int t = 0; t < 8; t += 2) {
+      float g0 = silu_f32(g_in[t]), g1 = silu_f32(g_in[t + 1]);
+      dk_mul2(g0, g1, bf16_round(v[8 + t]), bf16_round(v[8 + t + 1]));
+      out[(size_t)(8 + t) * INTER + j] = __float2bfloat16(g0);
+      out[(size_t)(8 + t + 1) * INTER + j] = __float2bfloat16(g1);
+    }
+  }
+#else
   if (ept >= HALF) {
 #pragma unroll
     for (int t = 0; t < QB; t++) sm.xchg[(ept - HALF) * QB + t] = bf16_round(v[t]);
@@ -260,12 +304,15 @@ __device__ __forceinline__ void finish_silu(const GemvDesc& d, uint32_t mt, int 
     __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(d.e[0]);
     const uint32_t j = mt * HALF + ept;
 #pragma unroll
-    for (int t = 0; t < QB; t++) {
-      const float gt = bf16_round(v[t]), u = sm.xchg[ept * QB + t];
-      out[(size_t)t * INTER + j] = __float2bfloat16(silu_f32(gt) * u);
+    for (int t = 0; t < QB; t += 2) {
+      float g0 = silu_f32(bf16_round(v[t])), g1 = silu_f32(bf16_round(v[t + 1]));
+      dk_mul2(g0, g1, sm.xchg[ept * QB + t], sm.xchg[ept * QB + t + 1]);
+      out[(size_t)t * INTER + j] = __float2bfloat16(g0);
+      out[(size_t)(t + 1) * INTER + j] = __float2bfloat16(g1);
     }
   }
   named_sync(BAR_EPI, NEPI);
+#endif
 }
 
 }  // namespace dk

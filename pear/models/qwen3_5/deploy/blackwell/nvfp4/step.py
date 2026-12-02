@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4T16Extension
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import (
     ATT_KV_HEADS,
     ATT_PAGE,
@@ -43,13 +45,25 @@ SR_NTOK = 15
 SR_GDNT = 32  # OP_GDNT's step words (csrc/gdn_t.cuh GdnStepWord)
 SR_POS_PTR = 80  # the step's first position on the device (uint64 address of an int32)
 SR_ATT_BT = 82  # per attention KV cache group its block-table row on the device (uint64 addresses)
+SR_TREE = 92  # a tree step's nodes (0: a chain step), its flags, its TreeBuf (uint64 address; tree/TREE_IFACE.md)
+SR_TREE_FLAGS = 93
+SR_TREE_PTR = 94
+TREE_GREEDY = 1  # SR_TREE_FLAGS: temperature 0
+TREE_MAX = 16
+TREE_FRAME = 16 if os.environ.get("PEAR_DRAFT_B16") == "1" else 8
+TREE_BYTES = 2256  # common/csrc/tree.cuh
+TREE_SHAPES = {"best": 0, "chain": 1}  # TreeBuf::shape
+# tree mode: PEAR_TREE=N nodes per verify step (unset / 0: chain steps only, as without the tree), PEAR_TREE_SHAPE
+TREE_N = int(os.environ.get("PEAR_TREE", "0"))
+TREE_SHAPE = TREE_SHAPES[os.environ.get("PEAR_TREE_SHAPE", "best")]
+SS_ROWS = max(TREE_FRAME, TREE_N)  # the spec sampler's logits rows = its ring slots' sampled rows (SsDesc nt: their stride)
 SR_SS = 96  # the spec sampler's step words (spec_sample.cuh SsStepWord)
 SR_BK = 108  # the step's inputs written by the launch (step.cuh BookWord)
 # BookWord: the request's row, whether OP_BOOK writes the step's inputs, the previous launched step, its host flag value
 BK_REQ, BK_ON, BK_PREV, BK_SEQ = 0, 1, 2, 3
 PREV_OUT, PREV_POST = 1, 2  # BK_PREV's bits: the previous launched step's outputs into the host ring, its post_update
-PREV_SLOT_SHIFT, PREV_T_SHIFT, PREV_REQ_SHIFT = 2, 4, 8  # BK_PREV's fields: its ring slot, rows, request row
-MAX_ATT_GROUPS = (SR_SS - SR_ATT_BT) // 2
+PREV_SLOT_SHIFT, PREV_T_SHIFT, PREV_REQ_SHIFT = 2, 4, 12  # BK_PREV's fields: its ring slot, rows, request row
+MAX_ATT_GROUPS = (SR_TREE - SR_ATT_BT) // 2
 # SsStepWord: the inputs' device addresses (uint64), the output ring slot, the request's top_p (fp32 bits; 0: the launch
 # leaves the sampling to vLLM)
 SS_DRAFT, SS_LIDX, SS_SEED, SS_IDS, SS_POSV, SS_SLOT, SS_TOP_P = 0, 2, 4, 6, 8, 10, 11
@@ -58,10 +72,10 @@ TOKEN_ON_DEVICE = 1  # SR_FLAGS: the input tokens are the int32s at SR_TOK_PTR (
 POS_ON_DEVICE = 2  # SR_FLAGS: the step's first position is the int32 at SR_POS_PTR
 # GdnStepWord
 GS_T, GS_FIRST, GS_PARITY, GS_BLOCK, GS_CONV_OFF, GS_DIRECT = 0, 1, 2, 3, 4, 5
-GS_C_PTR, GS_POS_PTR, GS_C_HOST, GS_BT = 6, 8, 10, 16
+GS_C_PTR, GS_POS_PTR, GS_C_HOST, GS_PATH_PTR, GS_BT = 6, 8, 10, 12, 16
 GS_MAX_GROUPS = 16  # gdn_t.cuh: the mamba groups' block-table rows the step words hold
 GS_WORDS = GS_BT + 2 * GS_MAX_GROUPS
-GDNT_REC_BYTES = 227072  # gdn_t.cuh GTR_BYTES: one copy of a layer's replay record
+GDNT_REC_BYTES = 392448  # gdn_t.cuh GTR_BYTES: one copy of a layer's replay record (by node: 3 + TREE_MAX entries)
 RING = 4  # output / record buffers in flight
 MROPE_SECTIONS = (11, 11, 10)  # Qwen3.5's interleaved M-RoPE (t, h, w) over the first ROTARY_DIM dims
 ROTARY_DIM = 64
@@ -368,6 +382,10 @@ class DecodeStep:
         assert self.block_tables is not None and self.num_computed is not None
         self.steps = 0
         self.slot = 0
+        # the tree a tree step verifies (common/csrc/tree.cuh TreeBuf): the draft phase of a launch builds the next one
+        assert TREE_N == 0 or TREE_FRAME <= TREE_N <= min(NT, TREE_MAX), f"PEAR_TREE={TREE_N}: 8..{min(NT, TREE_MAX)}"
+        self.tree = torch.zeros(TREE_BYTES, dtype=torch.uint8, device=device)
+        self.tree[:8].view(torch.int32).copy_(torch.tensor([TREE_N, TREE_SHAPE], dtype=torch.int32))
         self.schedule = self.build(view, device)
 
         # the draft's proposal (draft.proposal.DraftProposal) after the step on every SM, the spec sampler's tokens its
@@ -415,12 +433,17 @@ class DecodeStep:
         book_req: int | None = None,
         prev_launch: dict[str, int] | None = None,
         draft_args: Callable[[int], int] | None = None,
+        tree_n: int = 0,
+        tree_greedy: bool = False,
+        prev_path_ptr: int | None = None,
     ) -> tuple[torch.Tensor, ...] | None:
         """Fill the step record's header and launch the step of n_tok tokens at positions pos.., returning with
         spec_inputs the spec sampler's outputs (spec_outputs), else None (the logits in self.logits[:n_tok])."""
         # token_ptr: a device int32 tensor of n_tok; spec_inputs: the spec sampler's inputs (the SS_INPUTS addresses,
         # top_p); book_req: the request's row of V2's request states, whose inputs OP_BOOK writes; prev_launch: the
-        # previous launched step (its ring slot, rows T, request row, out / post / seq), which OP_PREV completes
+        # previous launched step (its ring slot, rows T, request row, out / post / seq), which OP_PREV completes;
+        # tree_n: a tree step of that many nodes (n_tok of them; 0: a chain step); prev_path_ptr: the previous block's
+        # accepted path (its ring slot's, a tree step's; None: the identity) for OP_GDNT's replay
         assert 1 <= n_tok <= NT
         assert spec_inputs is None or n_tok >= self.SPEC_MIN_ROWS
         assert book_req is None or self.has_book_op
@@ -454,6 +477,7 @@ class DecodeStep:
         gdn_addresses = gdn_words.view(np.int64)
         gdn_addresses[GS_C_PTR // 2] = committed_ptr if committed_ptr is not None else self.committed_count.data_ptr()
         gdn_addresses[GS_POS_PTR // 2] = self.num_computed.data_ptr() + self.INT32_BYTES * req_idx
+        gdn_addresses[GS_PATH_PTR // 2] = prev_path_ptr or 0
         for j, group in enumerate(self.mamba_groups):
             block_table = self.block_tables[group]
             gdn_addresses[GS_BT // 2 + j] = (
@@ -462,7 +486,7 @@ class DecodeStep:
 
         # the position and the attention groups' block-table rows on the device
         words[SR_FLAGS] |= POS_ON_DEVICE
-        addresses = words[SR_POS_PTR:SR_SS].view(np.int64)
+        addresses = words[SR_POS_PTR:SR_TREE].view(np.int64)
         addresses[0] = self.num_computed.data_ptr() + self.INT32_BYTES * req_idx
         for group_index, group in enumerate(self.attn_groups):
             block_table = self.block_tables[group]
@@ -470,6 +494,10 @@ class DecodeStep:
                 block_table.data_ptr() + block_table.stride(0) * block_table.element_size() * req_idx
             )
 
+        if tree_n:  # (tree/TREE_IFACE.md: rows = nodes, vLLM's frame of TREE_FRAME rows apart)
+            assert n_tok == tree_n and spec_inputs is not None and book_req is not None
+            words[SR_TREE], words[SR_TREE_FLAGS] = tree_n, TREE_GREEDY * int(tree_greedy)
+            words[SR_TREE_PTR : SR_TREE_PTR + 2].view(np.int64)[0] = self.tree.data_ptr()
         if book_req is not None:
             words[SR_BK + BK_REQ], words[SR_BK + BK_ON] = book_req, 1
         if prev_launch is not None:  # (step.cuh BookWord BK_PREV) the previous launched step for OP_BOOK and OP_PREV
@@ -498,7 +526,12 @@ class DecodeStep:
             sampler_words[SS_TOP_P : SS_TOP_P + 1].view(np.float32)[0] = spec_inputs["top_p"]
 
         tensors = self.tensors
-        torch.ops.pear_deploy_blackwell_nvfp4.run(
+        ops = (
+            torch.ops.pear_deploy_blackwell_nvfp4_t16
+            if n_tok == NT and (tree_n == NT or TREE_FRAME == NT) and BlackwellNvfp4T16Extension.is_loaded
+            else torch.ops.pear_deploy_blackwell_nvfp4
+        )
+        ops.run(
             tensors["instrs"],
             tensors["sm_off"],
             tensors["descs"],
@@ -513,7 +546,7 @@ class DecodeStep:
             *self.draft_launch(draft_args, slot),
         )
 
-        return self.spec_outputs(slot, n_tok) if spec_inputs is not None else None
+        return self.spec_outputs(slot, TREE_FRAME if tree_n else n_tok) if spec_inputs is not None else None
 
     def build(self, view: ModelView, device: torch.device) -> Schedule:
         """The schedule of the whole step."""
@@ -646,8 +679,13 @@ class DecodeStep:
         # the last down's finishers build the LM head's B
         schedule.link_shared_b(down_desc, lm_head_desc, rin=finisher_x, xs=False, ssq_prev=schedule.shared_b_last_ssq)
         schedule.shared_b_consumer(lm_head_desc)
+        # (the spec sampler over the chain frame's rows; tree mode: a tree step's N rows)
         self.sampler_ctr = schedule.add_spec_sample(
-            lm_ctr=lm_head_ctr, logits=self.logits, ring=self.ss_ring, rec=record_ptr
+            lm_ctr=lm_head_ctr, logits=self.logits[:SS_ROWS], ring=self.ss_ring, rec=record_ptr
+        )
+        # a tree step's accepted path into its committed KV rows (OP_KVC, after the sampler; chain steps: nothing)
+        schedule.add_kv_compact(
+            sampler_ctr=self.sampler_ctr, path=self.ss_ring["path"], num_sampled=self.ss_ring["num_sampled"]
         )
         schedule.keep += [self.record, self.logits]
 
@@ -658,24 +696,38 @@ class DecodeStep:
         in_norm = layer.in_norm
         gemv_args = dict(eps=in_norm.eps, nw=in_norm.weight, K=K_NORM, is_aligned=True, **pro)
         if isinstance(layer.core, AttentionCore):
+            assert pro["pro"] != Pro.NORM_IN, "the first layer is a Gated DeltaNet layer (OP_PUB's operands)"
             qkv = layer.core.qkv
             proj_ctr, proj_desc = schedule.add_gemv(
-                w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, **gemv_args
+                w=qkv.weight, kind=Kind.FP8, dep=dep, alpha=qkv.alpha, gs=qkv.input_scale, lighten=pro.get("src"),
+                is_attn_qkv=True, **gemv_args,
             )
             return proj_ctr, [proj_desc]
 
         core = layer.core
         qkvz, ba_weight = core.in_proj, core.ba_weight
         if pro["pro"] == Pro.NORM_IN:
-            # the first layer, on the embedding: in_proj_qkvz and in_proj_ba as ops (the core reads both outputs)
+            # the first layer, on the embedding: in_proj_qkvz and in_proj_ba as ops (the core reads both outputs), their
+            # B operands published by OP_PUB (the RMSNorm once, not in every instruction's prologue)
+            dep, (qkvz_act, ba_act) = schedule.add_norm_pub(
+                dep=dep,
+                x=pro["in0"],
+                nw=in_norm.weight,
+                eps=in_norm.eps,
+                outs=[(Kind.FP8, qkvz.input_scale), (Kind.BF16, 1.0)],
+            )
+            gemv_args["in0"] = qkvz_act
             proj_ctr, proj_desc = schedule.add_gemv(
                 w=qkvz.weight, kind=Kind.FP8, dep=dep, alpha=qkvz.alpha, gs=qkvz.input_scale, **gemv_args
             )
             gemv_args.pop("is_aligned")
+            gemv_args["in0"] = ba_act
             ba_bytes = ba_weight.view(torch.uint8).view(ba_weight.shape[0], -1)
             ba_ctr, ba_desc = schedule.add_gemv(
                 w=ba_bytes, kind=Kind.BF16, dep=dep, alpha=1.0, gs=1.0, is_exact=True, **gemv_args
             )
+            if TREE_N >= 16:
+                self.pre_at = schedule.mark()  # overlap Layer 0 OP_GDNT_PRE replay with in_proj MMA/epilogue (-15 us GDN_CORE)
             return ba_ctr, [proj_desc, ba_desc]  # ba_ctr completes after proj_ctr on every SM
 
         # in_proj_qkv (the rows the core reads; its sums as tagged words per K part, its prologue leaving the normed
@@ -690,6 +742,7 @@ class DecodeStep:
             alpha=qkvz.alpha,
             gs=qkvz.input_scale,
             has_ll_parts=True,
+            lighten=pro.get("src"),
             **gemv_args,
         )
         _, z_desc = schedule.add_gemv(
@@ -702,6 +755,7 @@ class DecodeStep:
             pro=Pro.COPY_B,
             is_exact=True,
             balance=proj_desc,
+            lighten=pro.get("src"),
             has_ll_out=True,
         )
 
@@ -766,9 +820,11 @@ class DecodeStep:
         assert conv_state.stride(1) == conv_dim and conv_state.stride(2) == 1
         assert ssm_state[0].is_contiguous(), "a slot's recurrent state [heads][v][k]"
 
-        core_output = torch.zeros(NT, GDN_HV * GDN_V, dtype=torch.bfloat16, device=device)
-        # the core's output as tagged words (gdn_t.cuh ll: a bf16 pair each)
-        tagged_output = torch.zeros(NT, GDN_HV * GDN_V // 2, dtype=torch.int64, device=device)
+        if not hasattr(schedule, "_shared_gdn_out"):
+            schedule._shared_gdn_out = torch.zeros(NT, GDN_HV * GDN_V, dtype=torch.bfloat16, device=device)
+            schedule._shared_gdn_ll = torch.zeros(NT, GDN_HV * GDN_V // 2, dtype=torch.int64, device=device)
+        core_output = schedule._shared_gdn_out
+        tagged_output = schedule._shared_gdn_ll
         # (the first layer: b / a and the qkvz sums from ops; the later ones: see in_proj)
         is_first = len(in_proj_outputs) == 2
         group = self.mamba_groups.index(core.group)
@@ -810,7 +866,7 @@ class DecodeStep:
             step=record_ptr + self.INT32_BYTES * SR_GDNT,
             group=group,
             gnorm=gated_norm,
-            pre_at=None if is_first else self.pre_at,
+            pre_at=self.pre_at,
             **ba_source,
         )
 
@@ -822,7 +878,7 @@ class DecodeStep:
             alpha=out_proj.alpha,
             gs=out_proj.input_scale,
             pro=Pro.ACT,
-            in0=out_proj_operand,
+            in0=gated_norm["act"],
             act_stride=GDN_HV * CHUNK_B,
             is_exact=True,
             val=True,
@@ -853,11 +909,12 @@ class DecodeStep:
 
     @staticmethod
     def spec_ring(device: torch.device) -> dict[str, torch.Tensor]:
-        """The spec sampler's outputs per ring slot (schedule.py SS_RING: NT rows each)."""
+        """The spec sampler's outputs per ring slot (schedule.py SS_RING: SS_ROWS rows each)."""
         return dict(
-            sampled=torch.zeros(RING, NT, dtype=torch.int64, device=device),
+            sampled=torch.zeros(RING, SS_ROWS, dtype=torch.int64, device=device),
             num_sampled=torch.zeros(RING, dtype=torch.int32, device=device),
             num_rejected=torch.zeros(RING, dtype=torch.int32, device=device),
+            path=torch.zeros(RING, TREE_MAX, dtype=torch.int32, device=device),  # a tree step's accepted nodes
         )
 
     @staticmethod

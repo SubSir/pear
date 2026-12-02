@@ -123,7 +123,12 @@ constexpr int SS_BIN_TOP = 0xFFFF - SS_ORDER_POS + 2, SS_ROW_BINS = 2 * SS_BIN_T
 constexpr int SS_MICRO_CAP = 32;
 constexpr int SS_BATCH = 8;  // 16-byte loads a thread has in flight in a sweep over a row
 constexpr int SS_RUN = 4;    // a thread's bins per round of the crossing's scan (their exps at once)
-static_assert(LP_CHUNK_VECS * SS_VEC < 1 << 16, "a chunk's counts in 16 bits");
+// a target row's chunk in shared memory at most (the includer's scratch: the NVFP4 megakernel's B buffers hold 64 KB of
+// it at B_NT = 16, a B = 16 tree's rows in one item an SM)
+#ifndef SS_CHUNK_VECS
+#define SS_CHUNK_VECS LP_CHUNK_VECS
+#endif
+static_assert(SS_CHUNK_VECS * SS_VEC < 1 << 16, "a chunk's counts in 16 bits");
 
 // a == b, a >= b (64-bit) as all-ones / zero masks (set.*)
 __device__ __forceinline__ uint32_t ss_eq(uint32_t a, uint32_t b) {
@@ -235,7 +240,7 @@ struct SsSmem {
   unsigned long long em[SS_MICRO_EXP];   // row: the masses of its micro logits of a sign by exponent
   uint32_t mc[SS_MANT];                  // row: the counts of an exponent's micro logits by mantissa
   alignas(16) uint32_t hist[SS_HIST_WORDS];  // A: the chunk's counts by bin below its max's (16-byte copies)
-  uint4 x[LP_CHUNK_VECS];                // A: the chunk; row: its counts by bin (uint32)
+  uint4 x[SS_CHUNK_VECS];                // A: the chunk; row: its counts by bin (uint32)
 };
 
 // a row's (max, sum of exp) over its chunks' (m, s) (lane c: chunk c's; dead lanes (-inf, 0)) by an xor butterfly:
@@ -587,19 +592,36 @@ __device__ uint32_t ss_tie_index(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsA
   constexpr int W = LpGrp<NTH>::WARPS;
   const int tid = g.tid, warp = tid >> 5, lane = tid & 31;
   const uint4* x = reinterpret_cast<const uint4*>(a.logits + (int64_t)r * a.stride);
-  const int f0 = e0 / SS_VEC, f1 = (e1 + SS_VEC - 1) / SS_VEC, per = (f1 - f0 + NTH - 1) / NTH;
-  const int t0 = min(f0 + tid * per, f1), t1 = min(t0 + per, f1);
+  const int f0 = e0 / SS_VEC, f1 = (e1 + SS_VEC - 1) / SS_VEC, nvec = f1 - f0;
+  const int per = (nvec + NTH - 1) / NTH;
   const uint32_t b1 = __float_as_uint(ss_logit(k)) >> 16, b2 = b1 | (ss_eq(k, SS_ORDER_ZERO) & SS_SIGN16);  // (-0 too)
-  uint32_t c = 0u;
-#pragma unroll 1
-  for (int f = t0; f < t1; f += SS_BATCH) {
-    uint4 q[SS_BATCH];
-#pragma unroll
-    for (int i = 0; i < SS_BATCH; i++) q[i] = __ldcg(x + min(f + i, t1 - 1));
-#pragma unroll
-    for (int i = 0; i < SS_BATCH; i++) c += ss_ties(q[i], f + i, b1, b2, e1) & lp_lt(f + i, t1);
+  const bool use_tma = (nvec <= SS_CHUNK_VECS);
+  if (use_tma) {
+    // cnt in sh.x is dead: bulk-copy the chunk [f0, f1) into sh.x via TMA (100% coalesced, ~0.9 us vs 6.8 us uncoalesced!)
+    g.sync();
+    if (tid == 0) {
+      asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(smem_u32(&sh.bar)) : "memory");
+      ss_chunk_issue(a.logits + (int64_t)r * a.stride, f0, f1, sh);
+    }
+    g.sync();
+    mbar_wait(&sh.bar, 0);
   }
-  uint32_t suf = c;  // (the warp's from this lane up, then the later warps')
+  const int t0 = min(f0 + tid * per, f1), t1 = min(t0 + per, f1);
+  uint32_t c = 0u;
+  if (use_tma) {
+#pragma unroll 1
+    for (int f = t0; f < t1; f++) c += ss_ties(sh.x[f - f0], f, b1, b2, e1);
+  } else {
+#pragma unroll 1
+    for (int f = t0; f < t1; f += SS_BATCH) {
+      uint4 q[SS_BATCH];
+#pragma unroll
+      for (int i = 0; i < SS_BATCH; i++) q[i] = __ldcg(x + min(f + i, t1 - 1));
+#pragma unroll
+      for (int i = 0; i < SS_BATCH; i++) c += ss_ties(q[i], f + i, b1, b2, e1) & lp_lt(f + i, t1);
+    }
+  }
+  uint32_t suf = c;
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1) suf += __shfl_down_sync(FULL_MASK, suf, o) & lp_lt(lane, 32 - o);
   g.sync();
@@ -609,18 +631,18 @@ __device__ uint32_t ss_tie_index(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsA
   for (int w = 0; w < W; w++) suf += (uint32_t)sh.u[w] & lp_lt(warp, w);
   if (suf - c < rho && rho <= suf) sh.holder = (uint32_t)tid, sh.rest = rho - (suf - c);
   g.sync();
-  if (warp == 0) {  // the holder's share from its top: lane i its vector i below the top, 32 at once
+  if (warp == 0) {
     const int h0 = min(f0 + (int)sh.holder * per, f1), h1 = min(h0 + per, f1);
     uint32_t rest = sh.rest;
 #pragma unroll 1
     for (int top = h1; top > h0 && rest != 0u; top -= 32) {
       const int f = top - 1 - lane;
-      const uint4 q = __ldcg(x + max(f, h0));
+      const uint4 q = use_tma ? sh.x[max(f, h0) - f0] : __ldcg(x + max(f, h0));
       const uint32_t vc = ss_ties(q, f, b1, b2, e1) & ~lp_lt(f, h0);
-      uint32_t inc = vc;  // (the counts of the lanes from the top through this one)
+      uint32_t inc = vc;
 #pragma unroll
       for (int o = 1; o < 32; o <<= 1) inc += __shfl_up_sync(FULL_MASK, inc, o) & ~lp_lt(lane, o);
-      if (inc - vc < rest && rest <= inc) {  // (this lane's vector holds it: its elements from the top)
+      if (inc - vc < rest && rest <= inc) {
         uint32_t ties_left = rest - (inc - vc);
 #pragma unroll 1
         for (int e = SS_VEC - 1; e >= 0; e--) {
@@ -714,7 +736,7 @@ __device__ void ss_row(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a, in
     const uint32_t has_chunk_mask = lp_lt(lane, a.chunks);
     const int c = min(lane, a.chunks - 1);
     const uint4 p = __ldcg(reinterpret_cast<const uint4*>(&a.part[r * a.chunks + c]));
-    const float2 d = __ldcg(&a.dpart[min(r, K - 1) * a.chunks + c]);
+    const float2 d = a.draft ? __ldcg(&a.dpart[min(r, K - 1) * a.chunks + c]) : make_float2(-INFINITY, 0.f);
     float m = lp_pick(has_chunk_mask, __uint_as_float(p.x), -INFINITY), s = __uint_as_float(p.y & has_chunk_mask);
     float dm = lp_pick(has_chunk_mask, d.x, -INFINITY), ds = __uint_as_float(__float_as_uint(d.y) & has_chunk_mask);
     const float mc = m;
@@ -756,9 +778,10 @@ __device__ void ss_phase_a(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a
   if (is_top_p_masked)
     for (int w = tid; w < SS_HIST_WORDS / 4; w += NTH) reinterpret_cast<uint4*>(sh.hist)[w] = make_uint4(0u, 0u, 0u, 0u);
   if (chunk == 0 && tid == 0 && !is_dry_run) {
-    const int64_t dtok = ss_draft_token(a, row), t = max(dtok, (int64_t)0);
-    a.facts[row] = SsFact{dtok, a.positions[a.logits_indices[row]], ss_target(a, row, t), ss_draft(a, min(row, K - 1), t),
-                          {0.f, 0.f}};
+    // (a tree's rows, no draft logits: no draft token, no test; tree_sample.cuh)
+    const int64_t dtok = a.draft ? ss_draft_token(a, row) : -1, t = max(dtok, (int64_t)0);
+    a.facts[row] = SsFact{dtok, a.draft ? a.positions[a.logits_indices[row]] : 0, ss_target(a, row, t),
+                          a.draft ? ss_draft(a, min(row, K - 1), t) : 0.f, {0.f, 0.f}};
   }
   g.sync();  // (sh.bar initialized)
   mbar_wait(&sh.bar, 0);
@@ -849,7 +872,8 @@ __device__ void ss_phase_b(const LpGrp<NTH>& g, SsSmem<NTH>& sh, const SsArgs& a
     const uint32_t below_one_mask = ~lp_ge(ratio, 1.0f) & lp_ge(1.0f, ratio);  // ratio < 1 (NaN: no)
     const float rl = lp_pick(direct_draw_mask, lp_pick(kept_mask, xt[0], -INFINITY),
                              lp_pick(below_one_mask, tlp + log1p_tri(-ratio), -INFINITY));
-    const unsigned long long k = lp_key(fmaxf(rl + ss_gumbel(key, t), -INFINITY), (uint32_t)t) & lp_wide(lp_lt(t, e1));
+    const float gv = (rl == -INFINITY) ? -INFINITY : fmaxf(rl + ss_gumbel(key, t), -INFINITY);
+    const unsigned long long k = lp_key(gv, (uint32_t)t) & lp_wide(lp_lt(t, e1));
     best_key = k > best_key ? k : best_key;
 #pragma unroll
     for (int q = 0; q + 1 < SL; q++) xt[q] = xt[q + 1], xd[q] = xd[q + 1];
@@ -882,7 +906,11 @@ struct SsDesc {
   uint64_t logits, part, hist, rhist, done, dpart, amax, state, rec;
   uint64_t sampled, num_sampled, num_rejected;
   uint32_t V, chunks, nt, slices;  // chunks: per row at most (LP_MAX_CHUNKS); slices: the SMs
-  uint32_t pad[36];
+  // a tree step's (tree_sample.cuh): the ring's accepted nodes [RING][TREE_MAX], the scratch of p at the nodes'
+  // candidates and of the rows' argmax keys, A's items (its instructions)
+  uint64_t path, pc, gmax;
+  uint32_t a_items;
+  uint32_t pad[29];
 };
 static_assert(sizeof(SsDesc) == 256, "SsDesc layout");
 // a phase's SsArgs from the descriptor and the step's record words (T: the step's rows)

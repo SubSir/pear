@@ -1,5 +1,6 @@
 import collections
 import math
+import os
 import struct
 from enum import IntEnum
 
@@ -12,18 +13,19 @@ DESC = struct.Struct("<14Q4f20I2Q2I3Q")
 # megakernel.cu SharedBExt: ssq, xs, rin, res_in, nw, aux, b, xn, gs, eps, kind, res_bf16, x_bf16, aux_ctr, b_stride,
 # mtiles, outs, erstd, ssq_prev, cs, baw
 SHARED_B_EXT = struct.Struct("<8Q2f8I3Q")
-ATTN = struct.Struct("<8Q4f6IQQI132x")  # AttnDesc (attention.cuh): ... trace (0), ml, kb_shift
-GDNT = struct.Struct("<13Q2f12I4Q2f2I48x")  # GdnTDesc (gdn_t.cuh)
-SSD = struct.Struct("<12Q4I144x")  # SsDesc (spec_sample.cuh)
+ATTN = struct.Struct("<8Q4f6IQQI4xQQ112x")  # AttnDesc (attention.cuh): ... trace (0), ml, kb_shift, path, num_sampled
+GDNT = struct.Struct("<13Q2f12I4Q2f2IQII32x")  # GdnTDesc (gdn_t.cuh)
+SSD = struct.Struct("<12Q4I3QI116x")  # SsDesc (spec_sample.cuh)
 BOOK = struct.Struct("<15Q4I120x")  # BookDesc (step.cuh)
 PREV = struct.Struct("<9Q2q2I160x")  # PrevDesc (spec_sample.cuh)
-SS_RING = ("sampled", "num_sampled", "num_rejected")  # the spec sampler's outputs, in SsDesc's order
+SS_RING = ("sampled", "num_sampled", "num_rejected", "path")  # the spec sampler's outputs, in SsDesc's order
 SS_HOST = ("sampled", "num_sampled")  # the host ring's (V2's async output), in PrevDesc's order
 SS_SLICE_ELEMS = 2048  # spec_sample.cuh: a slice's elements of the resampled row at most
 SS_PART_BYTES = 80  # spec_sample.cuh SsPart: a target chunk's max and sum of exp, its window's bins, micro logits
 SS_HIST_WORDS = 2048  # spec_sample.cuh: a target chunk's histogram (two 16-bit counts a word)
 SS_ROW_BINS = 35587  # spec_sample.cuh: a target row's histogram (a bin of every 16-bit order)
 SS_STATE_BYTES = 2 * 16 * 32  # spec_sample.cuh: SS_MAX_T SsFact, then SS_MAX_T SsRow
+SS_MAX_T = 16  # spec_sample.cuh: a step's rows at most
 SS_MAX_VOCAB = 1 << 18  # spec_sample.cuh SS_HIST_BINS: a chunk's histogram holds the nucleus' window below it
 LP_CHUNK_ELEMS = 2048 * 8  # logprobs.cuh: a chunk's logits at most (LP_CHUNK_VECS 16-byte vectors)
 LP_MAX_CHUNKS = 32  # logprobs.cuh: a row's chunks at most (a lane each in the merge)
@@ -39,9 +41,13 @@ TILE_ROWS = 128  # weight rows per M tile (MMA M); a paired tile holds 64 gate a
 STG_BYTES = 40960  # the kernel's prologue staging buffer (bytes)
 K_NORM = 5120  # the hidden size: the RMSNorm prologues' length (megakernel.cu K_NORM)
 NVFP4_BLOCK = 16  # values per NVFP4 scale
-NT = 8  # token rows of every activation (the MMA's N; megakernel.cu NT): the step's T <= NT tokens, then unused rows
-CHUNK_B = NT * STAGE_BYTES  # one 128-byte K chunk of the B operand (all rows)
-SFB_CHUNK = 2 * NT * 16  # bytes of NVFP4 B scales per K chunk (megakernel.cu sfb_pos)
+B_NT = 16  # the GEMV width: B rows, the MMAs' N (common.cuh B_NT)
+SS_CHUNK_ELEMS = LP_CHUNK_ELEMS * (2 if B_NT >= 16 else 1)  # megakernel.cu SS_CHUNK_VECS: the spec sampler's chunk
+NT = B_NT  # token rows of every activation (megakernel.cu NT): the step's T <= NT tokens, then unused rows
+SB = 8  # the per-token code's sub-block rows (megakernel.cu SB)
+assert NT <= B_NT and B_NT % SB == 0
+CHUNK_B = B_NT * STAGE_BYTES  # one 128-byte K chunk of the B operand (all B_NT rows)
+SFB_CHUNK = 2 * B_NT * 16  # bytes of NVFP4 B scales per K chunk (megakernel.cu sfb_pos)
 B_CHUNKS, SFB_CHUNKS = 35, 20  # an instruction's K chunks at most: its B buffer (megakernel.cu), NVFP4 scales
 MAX_PARTS = 256  # parts per M tile an ACC_CNT word counts (megakernel.cu CNT_BITS)
 GDN_V_HEADS = 48  # the Gated DeltaNet's value heads
@@ -50,7 +56,7 @@ ATT_Q_HEADS = 24  # the full attention's query heads
 ATT_QKV_ROWS = 14336  # the attention's qkv projection: the queries and their gates, the keys, the values
 ATT_PAGE = 64  # tokens per attention page (attention.cuh ATT_PAGE): one kernel block of the cache, or two of 32 tokens
 ATT_ROW_BYTES = 1024  # one token's k | v of a kv head (bf16 256 + 256)
-ATT_NT = 8  # tokens per step at most (attention.cuh ATT_NT)
+ATT_NT = B_NT  # tokens per step at most (attention.cuh ATT_NT: the GEMV width)
 ATT_PO_BLOCK = ATT_NT * 64  # bf16 values per partial block: [tokens][64 dims] (attention.cuh ATT_PO_BLOCK)
 ATT_MAX_SPLITS = 40  # splits per kv head at most (attention.cuh: the combine's blocks fill the staging buffer)
 ATT_COMBINE_ITEMS = 96  # the combine's items: (query head, quarter of its dims)
@@ -83,7 +89,14 @@ AUX_ZNEXT = 1 << 23
 # bits 24..31 (mark_dep_early): an RMSNorm consumer of a validated op starts this many counts per token row short of its
 # dependency's target (mark_shared_b: a shared-B consumer, its producer's finisher instructions)
 AUX_DEP_EARLY_SHIFT = 24
-MAX_PARK, MAX_PARK_NV = 15, 9  # TMEM park slots of an FP8 / NVFP4 instruction at most (megakernel.cu MAX_PARK_F8 / _NV)
+# TMEM park slots of an FP8 / NVFP4 instruction at most (megakernel.cu MAX_PARK_F8 / _NV): 512 columns, the two
+# accumulators' 2 B_NT, the scale slots, FP8 slots of 32 columns, NVFP4 of 48 and the extra one
+_T_PARK_F8 = (2 * B_NT + 31) // 32 * 32
+_T_SC = 32 if B_NT <= 16 else (2 * B_NT + 16 + 31) // 32 * 32
+_SC_COLS = 24 if B_NT <= 16 else 32
+_T_PARK_NV = _T_SC + 2 * _SC_COLS
+MAX_PARK = (512 - _T_PARK_F8) // 32
+MAX_PARK_NV = (512 - _T_PARK_NV) // 48
 
 
 class Op(IntEnum):
@@ -101,6 +114,8 @@ class Op(IntEnum):
     SS_C = 14
     BOOK = 16  # the step's inputs into the V2 runner's buffers (step.cuh BookDesc)
     PREV = 17  # the previous launched step's outputs into the host ring, V2's post_update (spec_sample.cuh PrevDesc)
+    PUB = 18  # RMSNorm(the embedding rows) published in the first layer's B layouts (megakernel.cu op_pub)
+    KVC = 19  # a tree step's accepted path moved to its committed cache rows (attention.cuh attn_kv_compact)
 
 
 class Kind(IntEnum):
@@ -195,9 +210,9 @@ class Schedule:
     # core acquires in_qkv's counter before its own release
     NOGATE = {"down"}
     # the GEMV ops whose stages are loaded in the permuted order (AUX_PERM): their B is ready long after their ring and
-    # park slots are full, and at B-ready their first stages are issued first, their slots free at once; not o_proj or
-    # out_proj, whose B is ready early (the parked block would delay the first MMAs)
-    PERM = {"gate_up", "down", "lm_head", "qkv", "in_qkv"}
+    # park slots are full, and at B-ready their first stages are issued first, their slots free at once (at B_NT = 16,
+    # out_proj and o_proj also wait on GDN_CORE / ATTN+COMBINE long after their ring & park slots are full)
+    PERM = {"gate_up", "down", "lm_head", "qkv", "in_qkv", "out_proj", "o_proj"}
     # TMEM park slots while an instruction waits for its B operand: FP8 input and output projections, NVFP4 ops (with
     # their weight scales)
     PARK_IN, PARK_OUT, PARK_NV = 15, 15, 9
@@ -215,7 +230,7 @@ class Schedule:
     LAST_E = 5.0
     BISECT_ROUNDS = 48  # the uneven splits' bisection of their bound: halved far below one stage
     FIN_MAXP = 8  # parts per M tile of a FIN op (megakernel.cu FIN_MAXP)
-    FIN_W = 3  # 16-byte words of a FIN part per channel (megakernel.cu FIN_W)
+    FIN_W = 3 * (NT // SB)  # 16-byte words of a FIN part per channel (megakernel.cu FIN_W: 3 per 8-row sub-block)
     FIN_TAG_LIMIT = 256  # FIN ops' tags (1 + the op's index) stay below it: the words' 9-bit tag of parity and op
     FIN_MAX_TILE_PARTS = 5  # a FIN op's parts per M tile at most: the first and 4 later parts (megakernel.cu)
     FIN_NO_PART = 0xFF  # a FIN tile's first-stage entry past its parts (megakernel.cu fparts)
@@ -233,10 +248,15 @@ class Schedule:
     GDN_HEAD_ITEMS = 3  # the Gated DeltaNet core's items per value head (gdn_t.cuh GT_ITEMS)
     GDN_V_DIM = 128  # a value head's dims (gdn_t.cuh GT_V)
     ATT_HEAD_QUARTERS = 4  # a query head's quarters of its dims: the partial o's blocks (and the combine's items)
+    PUB_CHUNKS = 4  # OP_PUB: the K chunks an instruction encodes (each instruction normalizes every row)
     COST_SLACK = 1e-9  # split_last's float slack when it checks the last range's cost against the bound
 
     def __init__(self, nsm: int, device: torch.device) -> None:
         self.nsm, self.device = nsm, device
+        # (tuning: PEAR_SCHED_OVERRIDES="SEG_PEN=4,FIN_PEN=24" sets this schedule's cost-model constants)
+        for item in filter(None, os.environ.get("PEAR_SCHED_OVERRIDES", "").split(",")):
+            name, value = item.split("=")
+            setattr(self, name, type(getattr(Schedule, name))(float(value)))
         self.descs: list[bytes] = []
         self.sm_instrs: list[list[bytes]] = [[] for _ in range(nsm)]
         self.ctr_count: list[int] = []
@@ -244,12 +264,19 @@ class Schedule:
         self.keep: list[torch.Tensor] = []  # the tensors the descriptors point to
         self.acc: dict[int, dict] = {}  # desc index -> the op's output (format, ranges, buffers)
         self.act_of_ctr: dict[int, torch.Tensor] = {}  # a combine's counter -> the o_proj operand it publishes
+        self.attn_descs: list[int] = []  # the attention layers' AttnDescs (add_kv_compact)
         self.gn_out: set[int] = set()  # out_proj's desc under GT_GNORM (PRO_ACT on the core's operand: still out_proj)
         self.polled_epi_descs: set[int] = set()  # the GEMVs whose epilogue writes only polled tagged words
 
         # the FIN ops so far and the workspace of their tagged words (fin_tables)
         self.fin_n = 0
         self.fin_ws: torch.Tensor | None = None
+        self._gdn_qll_idx = 0
+        self._inz_idx = 0
+        self._attnqkv_idx = 0
+        self._gdn_core_idx = 0
+        self._pool_records = []
+        self._pool_counts = {}
 
         # shared B (link_shared_b): each consumer's producer, the aux layers' producers (their stages per M tile), the
         # counter their residual rows release, the last boundary's sums of squares (the next one's ssq_prev)
@@ -371,6 +398,41 @@ class Schedule:
 
         return ctr
 
+    def add_norm_pub(
+        self, *, dep: int, x: torch.Tensor, nw: torch.Tensor, eps: float, outs: list[tuple[Kind, float]]
+    ) -> tuple[int, list[torch.Tensor]]:
+        """OP_PUB: RMSNorm(x) (bf16 [NT][K_NORM], the embedding rows) encoded in the B layout of each (kind, gs) of outs
+        (FP8 / BF16 PRO_NORM_IN ops), PUB_CHUNKS chunks an instruction on SMs 1..; returns its counter and the published
+        operands (by absolute chunk: codes [chunks][CHUNK_B]), each a PRO_NORM_IN op's in0."""
+        self.keep += [x, nw]
+        acts, instrs = [], []
+        for kind, gs in outs:
+            assert kind in (Kind.FP8, Kind.BF16)
+            spm = (K_NORM if kind == Kind.FP8 else 2 * K_NORM) // STAGE_BYTES
+            act = torch.zeros(spm * CHUNK_B, dtype=torch.uint8, device=self.device)
+            self.keep.append(act)
+            acts.append(act)
+            ranges = [(c, min(c + self.PUB_CHUNKS, spm)) for c in range(0, spm, self.PUB_CHUNKS)]
+            self.descs.append(self.plain_desc(w=0, in0=x.data_ptr(), rec=0, n_inst=len(ranges), K=K_NORM))
+            desc = len(self.descs) - 1
+            for field, value in (
+                (OpDescField.NW, nw.data_ptr()),
+                (OpDescField.X_OUT, act.data_ptr()),
+                (OpDescField.GS, gs),
+                (OpDescField.EPS, eps),
+                (OpDescField.KIND, kind),
+                (OpDescField.PRO, Pro.NORM_IN),
+            ):
+                self.set_field(desc, field, value)
+            instrs += [(desc, r0, r1, tile) for tile, (r0, r1) in enumerate(ranges)]
+
+        assert len(instrs) <= self.nsm - 2, "OP_PUB: an instruction per SM, past SM 0 (OP_BOOK, the embedding)"
+        ctr = self.new_counter(2 * len(instrs))  # (a prologue-warp op: its release and the epilogue's count)
+        for j, (desc, r0, r1, tile) in enumerate(instrs):
+            self.sm_instrs[1 + j].append(INSTR.pack(Op.PUB, desc, dep, ctr, r0, r1, tile, 0, 0, 0))
+
+        return ctr, acts
+
     def add_gemv(
         self,
         *,
@@ -396,10 +458,12 @@ class Schedule:
         is_aligned: bool = False,  # order-independent sums: a split with at most two parts per M tile (0 + a + b)
         val: bool = False,  # ACC_CNT: the validated hand-off (its consumers are RMSNorm prologues)
         balance: int | None = None,  # exact ops: a split evening out each SM's stages of this op and of op balance
+        lighten: int | None = None,  # a FIN op whose finisher SMs (its M tiles' first parts) get this op's lighter shares
         has_ll_out: bool = False,  # ACC_CNT: each output also as a tagged word {bf16, launch token & 0xffff}
         has_ll_parts: bool = False,  # ACC_F32: each part's sums as tagged words {fp32, token} a GDN core polls
         act_stride: int = 0,  # PRO_ACT: the operand validated, 2 copies act_stride bytes apart (GT_GNORM), dep NO_CTR
         fin: bool = False,  # ACC_CNT (shared B): each M tile finished by its first part from the others' tagged words
+        is_attn_qkv: bool = False,  # full-attention qkv projection: pools fp32 split-K accumulator across layers
     ) -> tuple[int, int]:
         """A GEMV op over all rows of w (uint8 [rows, K bytes]) whose activations and outputs have NT token rows each;
         returns its completion counter and desc index."""
@@ -421,6 +485,7 @@ class Schedule:
         n_inst = self.nsm
         epi = Epi.RED
         p = [0, 0, 0, 0]
+        qstash_val = 0
         act = output = llw = qw = None
 
         if is_paired:  # the down op's operand from the epilogue: no accumulator
@@ -433,8 +498,12 @@ class Schedule:
                 )
             fmt, nbytes = AccFmt.F32, 0
             # the down op's operand in its B layout by absolute K chunk: codes [n_out / 256][CHUNK_B], scales after
-            act = torch.zeros(n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device)
-            sums = torch.zeros(mtiles * NT * TILE_ROWS, dtype=torch.float32, device=self.device)
+            if not hasattr(self, "_shared_silu_act") or self._shared_silu_act.numel() < n_out // 256 * (CHUNK_B + SFB_CHUNK):
+                self._shared_silu_act = torch.zeros(n_out // 256 * (CHUNK_B + SFB_CHUNK), dtype=torch.uint8, device=self.device)
+            act = self._shared_silu_act
+            if not hasattr(self, "_shared_silu_sums") or self._shared_silu_sums.numel() < mtiles * NT * TILE_ROWS:
+                self._shared_silu_sums = torch.zeros(mtiles * NT * TILE_ROWS, dtype=torch.float32, device=self.device)
+            sums = self._shared_silu_sums
             tile_flags = torch.zeros(mtiles, dtype=torch.int32, device=self.device)
             self.keep += [act, sums, tile_flags]
             p = [act.data_ptr(), sums.data_ptr(), tile_flags.data_ptr(), 0]
@@ -446,6 +515,13 @@ class Schedule:
             self.keep.append(logits)
         else:
             load = None if balance is None else [r1 - r0 for r0, r1 in self.acc[balance]["ranges"]]
+            fin_load = self.fin_load(lighten) if lighten is not None else None
+            if load is not None and fin_load is not None:
+                load_f = [a + b for a, b in zip(load, fin_load)]
+                ranges = self.split_balanced(stages, load_f)
+                # (PRO_COPY_B: no empty range behind an active twin, see below)
+                if not (pro == Pro.COPY_B and any(r0 == r1 for r0, r1 in ranges)):
+                    load = load_f
             ranges = self.split(stages, n_inst) if load is None else self.split_balanced(stages, load)
             assert balance is None or is_exact, "balance: an uneven split needs order-independent sums"
             parts = max(self.parts_per_tile(ranges, spm, mtiles))
@@ -455,15 +531,26 @@ class Schedule:
             if is_exact and not is_aligned and not has_ll_parts and parts > 2:  # (ACC_CNT)
                 penalty = self.SEG_PEN if kind == Kind.NVFP4 else self.SEG_PEN_FP8
                 ranges = self.split_seg(stages, spm, penalty, load or [0] * n_inst)
+                # ponytail: a PRO_COPY_B op (in_proj_z) empty on an SM behind its active twin gets no AUX_TWIN and
+                # hangs the launch; 152 SMs never split it so, B300's 148 do (its last 7 SMs): the even split instead
+                if pro == Pro.COPY_B and stages >= n_inst and any(r0 == r1 for r0, r1 in ranges):
+                    ranges = self.split(stages, n_inst)
                 parts = max(self.parts_per_tile(ranges, spm, mtiles))
                 assert parts > 2
+            if fin_load is not None and balance is None:  # the shortest ranges to the most loaded SMs
+                ranges = self.lighter_on(ranges, fin_load)
             fmt = AccFmt.CNT if is_exact and parts > 2 else AccFmt.F32
             fin = fin and fmt == AccFmt.CNT
-            # (FIN: no accumulator, nothing to zero; ACC_F32: 4-byte sums, ACC_CNT: 8-byte counted words)
-            nbytes = 0 if fin else NT * mtiles * TILE_ROWS * (4 if fmt == AccFmt.F32 else 8)
+            # (FIN / Q_LL: no accumulator, nothing to zero)
+            nbytes = 0 if (fin or has_ll_parts) else NT * mtiles * TILE_ROWS * (4 if fmt == AccFmt.F32 else 8)
             if has_ll_parts:
                 assert fmt == AccFmt.F32 and parts <= 2, "ll_parts: <= 2 parts per M tile, fp32 sums"
-                qw = torch.zeros(2 * NT * mtiles * TILE_ROWS, dtype=torch.int64, device=self.device)
+                self._gdn_qll_idx += 1
+                qstash_val = (self._gdn_qll_idx << 8)
+                need_qw = 2 * NT * mtiles * TILE_ROWS
+                if not hasattr(self, "_shared_qw") or self._shared_qw.numel() < need_qw:
+                    self._shared_qw = torch.zeros(need_qw, dtype=torch.int64, device=self.device)
+                qw = self._shared_qw
                 self.keep.append(qw)
                 p = [0, 0, 0, qw.data_ptr()]
             if fmt == AccFmt.CNT:  # the bf16 output the completing parts store, the parts per M tile
@@ -479,14 +566,21 @@ class Schedule:
                         torch.bfloat16
                     )
                     p = [output.data_ptr(), tile_parts.data_ptr(), output.stride(0) * output.element_size(), 0]
+                elif has_ll_out:
+                    self._inz_idx += 1
+                    par_z = (self._inz_idx - 1) & 1
+                    qstash_val = 1 | (par_z << 2) | (self._inz_idx << 8)
+                    need_z = NT * mtiles * TILE_ROWS
+                    if not hasattr(self, "_shared_inz_out") or self._shared_inz_out.numel() < need_z:
+                        self._shared_inz_out = torch.zeros(need_z, dtype=torch.bfloat16, device=self.device)
+                        self._shared_inz_llw = torch.zeros(need_z, dtype=torch.int32, device=self.device)
+                    output = self._shared_inz_out
+                    llw = self._shared_inz_llw
+                    p = [output.data_ptr(), tile_parts.data_ptr(), 0, llw.data_ptr()]
+                    self.keep.append(llw)
                 else:
                     output = torch.zeros(NT * mtiles * TILE_ROWS, dtype=torch.bfloat16, device=self.device)
                     p = [output.data_ptr(), tile_parts.data_ptr(), 0, 0]
-                if has_ll_out:
-                    assert not val, "ll_out: not with the validated hand-off"
-                    llw = torch.zeros(NT * mtiles * TILE_ROWS, dtype=torch.int32, device=self.device)
-                    p[3] = llw.data_ptr()
-                    self.keep.append(llw)
                 self.keep += [output, tile_parts]
             else:
                 assert not val and not has_ll_out, "the validated hand-off and the tagged words are ACC_CNT's"
@@ -501,7 +595,23 @@ class Schedule:
                 f"RMSNorm eps {eps}: rms_rsqrt5120 needs a normal eps"
             )
 
-        acc = torch.zeros(2, max(nbytes, self.ACC_WORD_BYTES), dtype=torch.uint8, device=self.device)
+        if has_ll_out and nbytes > 0:
+            if not hasattr(self, "_shared_inz_acc") or self._shared_inz_acc.shape[1] < nbytes:
+                self._shared_inz_acc = torch.zeros(2, nbytes, dtype=torch.uint8, device=self.device)
+            acc = self._shared_inz_acc
+        elif is_attn_qkv:
+            assert (
+                not is_paired and logits is None and not has_ll_parts and fmt == AccFmt.F32
+                and nbytes > 0 and kind == Kind.FP8 and rows == ATT_QKV_ROWS
+            ), "is_attn_qkv: FP8 full-attention QKV projection with FP32 split-K accumulator"
+            self._attnqkv_idx += 1
+            par_a = (self._attnqkv_idx - 1) & 1
+            qstash_val = 2 | (par_a << 2)
+            if not hasattr(self, "_shared_attnqkv_acc") or self._shared_attnqkv_acc.shape[1] < nbytes:
+                self._shared_attnqkv_acc = torch.zeros(2, nbytes, dtype=torch.uint8, device=self.device)
+            acc = self._shared_attnqkv_acc
+        else:
+            acc = torch.zeros(2, max(nbytes, self.ACC_WORD_BYTES), dtype=torch.uint8, device=self.device)
         self.keep.append(acc)
         fin_tag, fin_ws, fin_parts = 0, 0, 0
         if not is_paired and logits is None and fin:
@@ -519,18 +629,24 @@ class Schedule:
                 acc.data_ptr() if epi == Epi.RED else 0, 0, *p,
                 alpha, gs, eps, float(act_gs or 0.0),
                 K, n_out, kind, pro, src, fmt, n_inst, int(is_paired), mtiles, nbytes,
-                int(res_bf16), epi, int(val), 0, 0, 0, 0, 0, act_stride, fin_tag, fin_ws, fin_parts,
+                int(res_bf16), epi, int(val), 0, 0, 0, qstash_val, 0, act_stride, fin_tag, fin_ws, fin_parts,
                 0, 0, 0, 0, 0,
             )
         )  # fmt: skip
 
         desc = len(self.descs) - 1
+        if hasattr(self, "_shared_gnorm_act") and in0 is self._shared_gnorm_act and hasattr(self, "_last_gdn_act_rec"):
+            rname, ridx = self._last_gdn_act_rec
+            self._pool_records.append((rname, ridx, "op_b", desc))
+            del self._last_gdn_act_rec
         self.acc[desc] = dict(t=acc, fmt=fmt, rows=rows, spm=spm, ranges=ranges, act=act, val=val, llw=llw, qw=qw)
         if has_ll_parts:
             self.polled_epi_descs.add(desc)
         if pro == Pro.COPY_B:  # the previous op's prologue encodes this op's B (its twin)
             prev_op = INSTR.unpack(self.sm_instrs[0][-1])[InstrField.DESC_INDEX]
             self.set_field(prev_op, DESC_TWIN, 1)
+            self._twin_of = getattr(self, "_twin_of", {})
+            self._twin_of[prev_op] = desc
 
         ctr = self.new_counter(2 * n_inst)  # every instruction's prologue and epilogue
         self.ctr_val[ctr] = val
@@ -599,6 +715,30 @@ class Schedule:
         assert gnorm["act"].numel() >= GDN_V_HEADS * CHUNK_B + gnorm["act_stride"]
         assert gnorm["ssx"].dtype == torch.int64 and gnorm["ssx"].numel() >= GDN_V_HEADS * self.GDN_HEAD_ITEMS * NT
         self.keep += [gnorm["act"], gnorm["nw"], gnorm["ssx"]] + ([gnorm["zw"]] if gnorm["zw"] is not None else [])
+        # (MK_GDN_KH) epoch-tagged q / k conv outputs [16][256][16] int32 {bf16, tok16} (0-initialized, no parity reset)
+        gdn_act_rec = None
+        if reads_src_words:
+            self._gdn_core_idx += 1
+            gdn_tag = self._gdn_core_idx
+            assert gdn_tag == self._gdn_qll_idx == self._inz_idx, f"tag mismatch {gdn_tag} {self._gdn_qll_idx} {self._inz_idx}"
+            if not hasattr(self, "_shared_kh"):
+                self._shared_kh = torch.zeros((GDN_V_HEADS // 3, 2 * 128, NT), dtype=torch.int32, device=self.device)
+            kh = self._shared_kh
+            if not hasattr(self, "_shared_gnorm_ssx"):
+                self._shared_gnorm_ssx = torch.zeros_like(gnorm["ssx"])
+            gnorm["ssx"] = self._shared_gnorm_ssx
+            act_stride = int(gnorm["act_stride"])
+            if act_stride > 0:
+                if not hasattr(self, "_shared_gnorm_act"):
+                    self._shared_gnorm_act = torch.full((3, act_stride), self.B_SENTINEL, dtype=torch.uint8, device=self.device)
+                gnorm["act"] = self._shared_gnorm_act
+                gidx = self._pool_counts.get("gdn_act", 0)
+                self._pool_counts["gdn_act"] = gidx + 1
+                gdn_act_rec = ("gdn_act", gidx)
+        else:
+            gdn_tag = 0
+            kh = torch.zeros((GDN_V_HEADS // 3, 2 * 128, NT), dtype=torch.int32, device=self.device)
+        self.keep.append(kh)
 
         self.descs.append(
             GDNT.pack(
@@ -608,7 +748,7 @@ class Schedule:
                 conv_state.stride(0), ssm_state.stride(0), conv_state.shape[1], qw_part, 1, group, in_mode, ba_mode,
                 (GT_REPLAYED if pre_at is not None else 0) | GT_GNORM, ba_stride, 0, qw_t,
                 self.ptr(gnorm["zw"]), self.ptr(gnorm["act"]), self.ptr(gnorm["nw"]), self.ptr(gnorm["ssx"]),
-                float(gnorm["eps"]), 1.0 / gnorm["s_in"], int(gnorm["zrs"]), int(gnorm["act_stride"]),
+                float(gnorm["eps"]), 1.0 / gnorm["s_in"], int(gnorm["zrs"]), int(gnorm["act_stride"]), kh.data_ptr(), gdn_tag, 0,
             )
         )  # fmt: skip
 
@@ -621,6 +761,9 @@ class Schedule:
             self.sm_instrs[sm].append(INSTR.pack(Op.GDNT, desc, dep, ctr, 0, 0, sm, 0, 0, 0))
             if pre_at is not None:  # (the same item on the same SM: the replay's state and window stay on it)
                 self.sm_instrs[sm].insert(pre_at[sm], INSTR.pack(Op.GDNT_PRE, desc, NO_CTR, NO_CTR, 0, 0, sm, 0, 0, 0))
+        if gdn_act_rec is not None:
+            self._pool_records.append((gdn_act_rec[0], gdn_act_rec[1], "gdnt_act", desc))
+            self._last_gdn_act_rec = gdn_act_rec
 
         return ctr
 
@@ -663,22 +806,27 @@ class Schedule:
             self.device
         )
         # the splits' partials: o, bf16 blocks [query head][quarter][split][tokens][64]; m, l [query head][split][T][2]
-        po = torch.zeros(
-            ATT_Q_HEADS * self.ATT_HEAD_QUARTERS * n_splits * ATT_PO_BLOCK, dtype=torch.bfloat16, device=self.device
-        )
-        ml = torch.zeros(ATT_Q_HEADS * n_splits * ATT_NT * 2, dtype=torch.float32, device=self.device)
-        act = torch.zeros(ATT_OUT // STAGE_BYTES * CHUNK_B, dtype=torch.uint8, device=self.device)  # o_proj's B layout
+        if not hasattr(self, "_shared_po"):
+            self._shared_po = torch.zeros(
+                ATT_Q_HEADS * self.ATT_HEAD_QUARTERS * n_splits * ATT_PO_BLOCK, dtype=torch.bfloat16, device=self.device
+            )
+            self._shared_ml = torch.zeros(ATT_Q_HEADS * n_splits * ATT_NT * 2, dtype=torch.float32, device=self.device)
+        po, ml = self._shared_po, self._shared_ml
+        if not hasattr(self, "_shared_att_act"):
+            self._shared_att_act = torch.zeros(ATT_OUT // STAGE_BYTES * CHUNK_B, dtype=torch.uint8, device=self.device)
+        act = self._shared_att_act
         self.keep += [tmap, po, ml, act, kv_cache, q_norm_w, k_norm_w, cos_sin]
 
         self.descs.append(
             ATTN.pack(
                 kv_cache.data_ptr(), tmap.data_ptr(), q_norm_w.data_ptr(), k_norm_w.data_ptr(), cos_sin.data_ptr(),
                 po.data_ptr(), act.data_ptr(), rec, scale * LOG2E, eps, o_s_in, 0.0, src, n_splits, kb_per_mb,
-                sections[1], sections[2], att_group, 0, ml.data_ptr(), block_tokens.bit_length() - 1,
+                sections[1], sections[2], att_group, 0, ml.data_ptr(), block_tokens.bit_length() - 1, 0, 0,
             )
         )  # fmt: skip
 
         desc = len(self.descs) - 1
+        self.attn_descs.append(desc)
         n = ATT_KV_HEADS * n_splits
         c_split = self.new_counter(2 * n)
         zero_aux = zero_ctr + 1 if zero_ctr is not None else 0  # the cache write waits for the step's block zeroing
@@ -699,46 +847,75 @@ class Schedule:
 
         return c_comb
 
+    def add_kv_compact(self, *, sampler_ctr: int, path: torch.Tensor, num_sampled: torch.Tensor) -> None:
+        """OP_KVC after the spec sampler (its last counter): per attention layer and kv head, a tree step's accepted path
+        (path: the ring's int32 [RING][TREE_MAX], num_sampled: int32 [RING]) moved to its committed cache rows; chain
+        steps return at once. No counter: the next launch reads the cache."""
+        assert path.dtype == num_sampled.dtype == torch.int32 and path.shape[1] == 16
+        self.keep += [path, num_sampled]
+        i = 0
+        for desc in self.attn_descs:
+            fields = list(ATTN.unpack(self.descs[desc]))
+            fields[-2:] = [path.data_ptr(), num_sampled.data_ptr()]
+            self.descs[desc] = ATTN.pack(*fields)
+            for h in range(ATT_KV_HEADS):  # (from the last SM down: SS_C runs on SM 0)
+                self.sm_instrs[self.nsm - 1 - i % self.nsm].append(
+                    INSTR.pack(Op.KVC, desc, getattr(self, "ss_b_ctr", sampler_ctr), NO_CTR, h, 0, i, 0, 0, 0)
+                )
+                i += 1
+
     def add_spec_sample(self, *, lm_ctr: int, logits: torch.Tensor, ring: dict, rec: int) -> int:
         """The spec sampler's phases A to C after the LM head (its counter lm_ctr, its logits [NT, V]) on the prologue
         warps of every SM, into ring's SS_RING outputs (RING slots of NT rows); returns the last phase's counter."""
         # A: item i (row, chunk) of the step's T rows (min(LP_MAX_CHUNKS, nsm // T) chunks each), a row's last chunk
-        # done its nucleus and test; B: a slice of the vocabulary per SM; C: the resampled token on SM 0
+        # done its nucleus and test; B: a slice of the vocabulary per SM; C: the resampled token on SM 0. A tree step
+        # (tree_sample.cuh) of nt rows: a_items items of A, a pass of nsm per instruction of each SM (B = 16: two)
         nt, V = logits.shape
-        assert (self.nsm // nt) * LP_CHUNK_ELEMS >= V and self.nsm * SS_SLICE_ELEMS >= V and V < SS_MAX_VOCAB
+        passes = math.ceil(nt * math.ceil(V / SS_CHUNK_ELEMS) / self.nsm)
+        a_items = passes * self.nsm
+        assert (a_items // nt) * SS_CHUNK_ELEMS >= V and self.nsm * SS_SLICE_ELEMS >= V and V < SS_MAX_VOCAB
 
         device = self.device
         scratch = [
-            torch.zeros(self.nsm * SS_PART_BYTES, dtype=torch.uint8, device=device),  # part (SsPart per item)
-            torch.zeros(self.nsm * SS_HIST_WORDS, dtype=torch.int32, device=device),  # hist (per item)
+            torch.zeros(a_items * SS_PART_BYTES, dtype=torch.uint8, device=device),  # part (SsPart per item)
+            torch.zeros(a_items * SS_HIST_WORDS, dtype=torch.int32, device=device),  # hist (per item)
             torch.zeros(nt * SS_ROW_BINS, dtype=torch.int32, device=device),  # rhist (per row; zero between steps)
             torch.zeros(nt, dtype=torch.int32, device=device),  # done (per row; zero between steps)
-            torch.zeros(self.nsm * 2, dtype=torch.float32, device=device),  # dpart (float2 per item)
+            torch.zeros(a_items * 2, dtype=torch.float32, device=device),  # dpart (float2 per item)
             torch.zeros(self.nsm, dtype=torch.int64, device=device),  # amax (a key per slice)
             torch.zeros(SS_STATE_BYTES, dtype=torch.uint8, device=device),  # state (SsFact, SsRow x SS_MAX_T)
         ]
+        tree_scratch = [
+            torch.zeros(SS_MAX_T * 16, dtype=torch.float32, device=device),  # pc (a tree's p at each node's candidates)
+            torch.zeros(SS_MAX_T, dtype=torch.int64, device=device),  # gmax (T = 0: the rows' argmax keys; zero between)
+        ]
         outs = [ring[k] for k in SS_RING]
-        self.keep += scratch + outs
+        self.keep += scratch + tree_scratch + outs
         self.descs.append(
             SSD.pack(
                 logits.data_ptr(),
                 *(tensor.data_ptr() for tensor in scratch),
                 rec,
-                *(tensor.data_ptr() for tensor in outs),
+                *(tensor.data_ptr() for tensor in outs[:3]),
                 V,
                 LP_MAX_CHUNKS,
                 nt,
                 self.nsm,
+                outs[3].data_ptr(),
+                *(tensor.data_ptr() for tensor in tree_scratch),
+                a_items,
             )
         )
 
         desc = len(self.descs) - 1
-        c_a, c_b, c_c = self.new_counter(2 * self.nsm), self.new_counter(2 * self.nsm), self.new_counter(2)
-        for sm in range(self.nsm):
-            self.sm_instrs[sm].append(INSTR.pack(Op.SS_A, desc, lm_ctr, c_a, sm, 0, sm, 0, 0, 0))
+        c_a, c_b, c_c = self.new_counter(2 * a_items), self.new_counter(2 * self.nsm), self.new_counter(2)
+        for item in range(a_items):
+            sm = item % self.nsm
+            self.sm_instrs[sm].append(INSTR.pack(Op.SS_A, desc, lm_ctr, c_a, item, 0, item, 0, 0, 0))
         for sm in range(self.nsm):
             self.sm_instrs[sm].append(INSTR.pack(Op.SS_B, desc, c_a, c_b, sm, 0, sm, 0, 0, 0))
         self.sm_instrs[0].append(INSTR.pack(Op.SS_C, desc, c_b, c_c, 0, 0, 0, 0, 0, 0))
+        self.ss_b_ctr = c_b
 
         return c_c
 
@@ -771,35 +948,49 @@ class Schedule:
         ), "shared B: a finisher per 128 channels"
         assert kind in (Kind.FP8, Kind.NVFP4) and not (xn and kind != Kind.FP8)
 
-        # B by launch parity: the codes [chunks][CHUNK_B], an NVFP4 operand's scales [K / 256][SFB_CHUNK] after them,
-        # each word at its sentinel until written
         stride = SHARED_B_STRIDE[kind]
-        b = torch.full((2, stride), self.B_SENTINEL, dtype=torch.uint8, device=self.device)
-        if kind == Kind.NVFP4:
-            # (the codes' sentinel nibble 0x8; the scales' byte 0xFF)
-            b[:, : K_NORM // 256 * CHUNK_B] = self.NVFP4_CODE_SENTINEL
+        b_pool = "sb_nv" if kind == Kind.NVFP4 else "sb_f8"
+        if not hasattr(self, f"_pool_{b_pool}"):
+            tb = torch.full((3, stride), self.B_SENTINEL, dtype=torch.uint8, device=self.device)
+            if kind == Kind.NVFP4:
+                tb[:, : K_NORM // 256 * CHUNK_B] = self.NVFP4_CODE_SENTINEL
+            setattr(self, f"_pool_{b_pool}", tb)
+        b = getattr(self, f"_pool_{b_pool}")
+        b_idx = self._pool_counts.get(b_pool, 0)
+        self._pool_counts[b_pool] = b_idx + 1
+        b_rec = (b_pool, b_idx)
 
-        # xn, in_proj_ba's input: the finishers' b / a partial dot products with its rows ba_w [2][mtiles][96][NT] fp32,
-        # else bf16(x_n) [2][NT][K]
         baw = ba_w if xn and ba_w is not None else None
+        xn_rec = None
         if baw is not None:
             assert baw.dtype == torch.bfloat16 and baw.is_contiguous() and baw.shape == (2 * GDN_V_HEADS, K_NORM)
-            xnb = torch.full((2, mtiles, 2 * GDN_V_HEADS, NT), -1, dtype=torch.int32, device=self.device)
+            if not hasattr(self, "_pool_xnb"):
+                self._pool_xnb = torch.full((3, mtiles, 2 * GDN_V_HEADS, NT), -1, dtype=torch.int32, device=self.device)
+            xnb = self._pool_xnb
+            xn_idx = self._pool_counts.get("sb_xn", 0)
+            self._pool_counts["sb_xn"] = xn_idx + 1
+            xn_rec = ("sb_xn", xn_idx)
         else:
             xnb = torch.full((2, NT, K_NORM), -1, dtype=torch.int16, device=self.device) if xn else None
 
         ssq = torch.full((2, mtiles, NT), -1, dtype=torch.int32, device=self.device)
-        # (r_out: bf16(x); x_out: fp32 x; the LM head: none)
         x_bf16 = bool(cons_desc[OpDescField.R_OUT]) and not cons_desc[OpDescField.X_OUT]
-        cst = torch.full((2, NT), -1, dtype=torch.int32, device=self.device)  # c_t published (sentinel ~0u)
-        # xs: this finisher's x copies for the next finisher's residual; rin: the previous finisher's (None: res_in)
+        cst = torch.full((2, NT), -1, dtype=torch.int32, device=self.device)
         xsb = None
+        xs_rec = None
         if (
             xs
             and (cons_desc[OpDescField.X_OUT] or cons_desc[OpDescField.R_OUT])
             and cons_desc[OpDescField.EPI] != Epi.LOGITS
         ):
-            xsb = torch.full((2, NT, K_NORM), -1, dtype=torch.int16 if x_bf16 else torch.int32, device=self.device)
+            xs_pool = "sb_xs16" if x_bf16 else "sb_xs32"
+            if not hasattr(self, f"_pool_{xs_pool}"):
+                setattr(self, f"_pool_{xs_pool}", torch.full((3, NT, K_NORM), -1, dtype=torch.int16 if x_bf16 else torch.int32, device=self.device))
+            xsb = getattr(self, f"_pool_{xs_pool}")
+            xs_idx = self._pool_counts.get(xs_pool, 0)
+            self._pool_counts[xs_pool] = xs_idx + 1
+            xs_rec = (xs_pool, xs_idx)
+        rin_rec = getattr(self, "_last_xs_rec", None) if rin is not None else None
 
         # aux (an aux layer, the consumers reading B): the draft's bf16 residual rows [NT][K], written by the finishers
         # with their x copies and released to draft_rows_ctr (one arrival per tile: mtiles per launch)
@@ -848,6 +1039,14 @@ class Schedule:
         )
         self.descs[prod] = DESC.pack(*prod_desc)
         self.shared_b_producer[cons] = prod
+        self._last_xs_rec = xs_rec
+        self._pool_records.append((b_rec[0], b_rec[1], "sb_b", (ext, cons)))
+        if xs_rec is not None:
+            self._pool_records.append((xs_rec[0], xs_rec[1], "sb_xs", ext))
+        if rin_rec is not None:
+            self._pool_records.append((rin_rec[0], rin_rec[1], "sb_rin", ext))
+        if xn_rec is not None:
+            self._pool_records.append((xn_rec[0], xn_rec[1], "sb_xn", (ext, cons)))
 
         return xsb
 
@@ -876,11 +1075,11 @@ class Schedule:
 
     def shared_b_twin(self, twin: int, cons: int) -> None:
         """Give in_proj_qkv's twin on the same B (in_proj_z) the shared_b_ext of consumer cons, its producer's
-        SharedBExt."""
+        SharedBExt, and cons's published B (the B issuer streams the twin's chunks of it)."""
         # the twin's epilogue applies the same rstd_t / c_t
-        self.set_field(
-            twin, OpDescField.SHARED_B_EXT_ADDR, DESC.unpack(self.descs[cons])[OpDescField.SHARED_B_EXT_ADDR]
-        )
+        cons_desc = DESC.unpack(self.descs[cons])
+        for field in (OpDescField.SHARED_B_EXT_ADDR, OpDescField.IN0, OpDescField.ACT_STRIDE):
+            self.set_field(twin, field, cons_desc[field])
 
     def attach_draft(self, lists: list[list[bytes]], wait_ctrs: set[int]) -> None:
         """The draft's proposal after the step's instructions on every SM: its per-SM instruction lists (its op codes
@@ -890,9 +1089,63 @@ class Schedule:
 
     def finalize(self) -> dict:
         """The schedule's device tensors: its instructions marked, then the draft's lists after them."""
+        # streamed B (megakernel.cu's B issuer): every GEMV's B published in global memory
+        for desc in self.acc:
+            fields = DESC.unpack(self.descs[desc])
+            assert fields[OpDescField.IN0] and (
+                fields[OpDescField.PRO] in (Pro.NORM_IN, Pro.ACT)
+                or (fields[OpDescField.PRO] == Pro.COPY_B and fields[OpDescField.ACT_STRIDE])
+            ), "streamed B: a GEMV's B published in global memory (PRO_ACT, OP_PUB's PRO_NORM_IN, a shared-B twin)"
         self.mark_warm()
         self.mark_park()
         self.mark_perm()
+        DESC_QSTASH = 34
+        ext_outs = {}
+        for pname, seq_i, kind_rec, target in self._pool_records:
+            K_mod = self._pool_counts[pname] % 3
+            cfg = (seq_i % 3) | (K_mod << 2) | 16
+            if kind_rec == "gdnt_act":
+                vals = list(GDNT.unpack(self.descs[target]))
+                vals[-1] = cfg
+                self.descs[target] = GDNT.pack(*vals)
+            elif kind_rec == "op_b":
+                vals = list(DESC.unpack(self.descs[target]))
+                vals[DESC_QSTASH] |= (cfg << 16)
+                self.descs[target] = DESC.pack(*vals)
+            elif kind_rec == "sb_b":
+                ext_t, cons_d = target
+                eid = id(ext_t)
+                if eid not in ext_outs: ext_outs[eid] = [ext_t, 0]
+                ext_outs[eid][1] |= (cfg << 8)
+                vals = list(DESC.unpack(self.descs[cons_d]))
+                vals[DESC_QSTASH] |= (cfg << 16)
+                self.descs[cons_d] = DESC.pack(*vals)
+                if cons_d in getattr(self, "_twin_of", {}):
+                    tw_d = self._twin_of[cons_d]
+                    tv = list(DESC.unpack(self.descs[tw_d]))
+                    tv[DESC_QSTASH] |= (cfg << 16)
+                    self.descs[tw_d] = DESC.pack(*tv)
+            elif kind_rec == "sb_xs":
+                eid = id(target)
+                if eid not in ext_outs: ext_outs[eid] = [target, 0]
+                ext_outs[eid][1] |= (cfg << 13)
+            elif kind_rec == "sb_rin":
+                eid = id(target)
+                if eid not in ext_outs: ext_outs[eid] = [target, 0]
+                ext_outs[eid][1] |= (cfg << 18)
+            elif kind_rec == "sb_xn":
+                ext_t, cons_d = target
+                eid = id(ext_t)
+                if eid not in ext_outs: ext_outs[eid] = [ext_t, 0]
+                ext_outs[eid][1] |= (cfg << 23)
+                vals = list(DESC.unpack(self.descs[cons_d]))
+                vals[DESC_QSTASH] |= (cfg << 21)
+                self.descs[cons_d] = DESC.pack(*vals)
+        for ext_t, bits in ext_outs.values():
+            cur_outs = int(ext_t[96:100].view(torch.int32).item()) & 0xffffffff
+            new_outs = cur_outs | bits
+            ext_t[96:100].copy_(torch.tensor([new_outs], dtype=torch.int64).to(torch.uint32).view(torch.uint8))
+
         self.mark_gate()
         self.mark_epi_relaxed()
         self.mark_dead()
@@ -1414,6 +1667,28 @@ class Schedule:
     def split(stages: int, n_ranges: int) -> list[tuple[int, int]]:
         """Stream-K ranges: [stages * i / n_ranges, stages * (i + 1) / n_ranges) for i in [0, n_ranges)."""
         return [(stages * i // n_ranges, stages * (i + 1) // n_ranges) for i in range(n_ranges)]
+
+    FIN_PEN = 12  # lighten: a FIN op's finisher tile on an SM as stages of the next op (its FIN + tail)
+
+    def fin_load(self, desc: int) -> list[int]:
+        """Each SM's finisher tiles of FIN op desc (the tiles whose first stage its range holds) x FIN_PEN."""
+        acc = self.acc[desc]
+        spm, mtiles = acc["spm"], -(-max(r1 for _, r1 in acc["ranges"]) // acc["spm"])
+        return [self.FIN_PEN * sum(1 for mt in range(mtiles) if r0 <= mt * spm < r1) for r0, r1 in acc["ranges"]]
+
+    @staticmethod
+    def lighter_on(ranges: list[tuple[int, int]], load: list[int]) -> list[tuple[int, int]]:
+        """The same ranges over the SMs, the shorter ones to the SMs of higher load (stable: ties keep their order)."""
+        by_len = sorted(range(len(ranges)), key=lambda i: ranges[i][1] - ranges[i][0])
+        by_load = sorted(range(len(load)), key=lambda i: -load[i])
+        out = list(ranges)
+        moved = {sm: ranges[r] for sm, r in zip(by_load, by_len)}
+        # (only the SMs that carry load trade ranges; equal-length ranges keep their SMs)
+        if all(ranges[r][1] - ranges[r][0] == ranges[sm][1] - ranges[sm][0] for sm, r in zip(by_load, by_len)):
+            return out
+        for sm, r in moved.items():
+            out[sm] = r
+        return out
 
     @staticmethod
     def split_balanced(stages: int, load: list[int]) -> list[tuple[int, int]]:

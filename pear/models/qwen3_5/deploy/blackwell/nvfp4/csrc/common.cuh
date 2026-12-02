@@ -9,6 +9,25 @@
 
 namespace mk {
 
+// General 3-slot ring indexing for pooled per-layer transient buffers (works for ANY layer count K >= 1).
+// cfg = (i % 3) | ((K % 3) << 2) | 16; if bit 4 is 0, falls back to legacy 2-slot (epoch & 1) / ((epoch & 1) ^ 1).
+__device__ __forceinline__ uint32_t ring3_cur(uint32_t cfg, uint32_t epoch) {
+  if (!(cfg & 16u)) return epoch & 1u;
+  return (epoch * ((cfg >> 2) & 3u) + (cfg & 3u)) % 3u;
+}
+__device__ __forceinline__ uint32_t ring3_nxt(uint32_t cfg, uint32_t epoch) {
+  if (!(cfg & 16u)) return (epoch & 1u) ^ 1u;
+  const uint32_t c = ring3_cur(cfg, epoch);
+  return c == 2u ? 0u : c + 1u;
+}
+
+// The GEMV width: B's rows, the MMAs' N (schedule.py B_NT). B is K-major no-swizzle core matrices [16-byte K group]
+// [B_NT rows][16 bytes]: its K groups B_GS bytes apart (the descriptor's LBO), its 8-row core matrices 128 bytes apart
+// (SBO). The per-token code (epilogue, prologue, activations: megakernel.cu NT) stays at 8-row sub-blocks.
+constexpr int B_NT = 16;
+constexpr int B_GS = B_NT * 16;
+static_assert(B_NT % 8 == 0 && B_NT <= 256, "the MMAs' N: 8-row core matrices, the descriptor's 6-bit N >> 3");
+
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 // stores to a 32-bit shared::cta address (a base held in a register: through a generic pointer ptxas may rebuild the
 // window's base, S2R SR_CgaCtaId and its chain, at every store)
@@ -248,6 +267,11 @@ __device__ __forceinline__ void cp_async_16(void* smem, const void* gmem) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(smem)), "l"(gmem) : "memory");
 }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
 
 // ---- cross-CTA dependency counters ----
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {

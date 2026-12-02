@@ -1,7 +1,10 @@
+import os
 import struct
 from enum import IntEnum
 
 import torch
+
+DRAFT_B16 = os.environ.get("PEAR_DRAFT_B16") == "1"
 
 # the packed layouts of csrc/: Instr, GemvDesc, StepArgs, Tables (dk_layout.cuh), the attention's and the selector's
 # descriptors
@@ -10,7 +13,7 @@ GEMV = struct.Struct("<21Q12I2f8I")
 ATTN = struct.Struct("<8Q2IfI2Q160x")
 SELECT = struct.Struct("<5QI212x")
 DESC_SIZE = 256
-STEP_WORDS = 20  # StepArgs as int64 words
+STEP_WORDS = 22  # StepArgs as int64 words
 TABLE_WORDS = 8  # Tables as int64 words
 ARGS_WORDS = 10 + STEP_WORDS + TABLE_WORDS  # DkArgs: its tables' and buffers' pointers, then StepArgs and Tables
 MAX_REQS = 1  # Tables.max_reqs: the proposal serves one request
@@ -19,7 +22,7 @@ KIND_NVFP4 = 1  # csrc Kind: the GEMVs' weights and B operands are NVFP4
 F_NOGATE = 1  # a GEMV whose weights stream without waiting for the SM's previous GEMV's release
 F_XN = 2  # a kernel projection writing its normed rows (bf16) / a two-phase GEMV whose first phase copies them
 TILE_M = 128
-ACC_FLOATS = 64  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
+ACC_FLOATS = 128 if DRAFT_B16 else 64  # csrc acc_slots: a split-K finisher's slot values per row at most (its slots x n)
 PIECE_SLOTS = 5  # a pieced tile's accumulator slots at most (its parts: twice as many)
 QKV_SLOTS = 2  # csrc QKV_SLOTS: the qkv op's slots (its tiles' parts at most twice as many)
 BAND_SLOT = 1 << 15  # csrc part_slot: the instruction's slot field holds its band and the band count (a table lookup)
@@ -28,17 +31,19 @@ CHUNK_K = 2 * CHUNK  # NVFP4: K values per chunk
 FP4_BLK = 16  # NVFP4: values per e4m3 scale
 SFB_ROW, SFB_SLACK = 16, 512  # the B scales' planes (csrc dk_layout.cuh sfb_plane): a row's bytes, a copy's reach
 STG_ROW = 2 * CHUNK_K  # a two-phase operand's staged bf16 row of a chunk (bytes)
-QB = 8  # the query block (B rows of every op but qkv)
-NB = 16  # B rows of qkv (8 query + 8 committed tokens)
+QB = 16 if DRAFT_B16 else 8  # the query block (B rows of every op but qkv)
+NB = 32 if DRAFT_B16 else 16  # B rows of qkv (QB query + QB committed tokens)
 # a B build's input staging per (chunk, row) (csrc dk_operand.cuh in_row): copies, normed rows; the conv's coefficients
 # per chunk (CONV_REC)
 IN_COPY, IN_NORM, CONV_REC = 32 * 16, 32 * 32 + 32 * 16, 16 * 2 * QB * 2
 NROLE = 5  # the warp roles' progress words per SM (producer, MMA, scales, epilogue, workers)
 BSLOTS = 64  # B slot barriers per SM (dk_layout.cuh BBUF_CHUNKS)
 # a two-phase B operand's offset (bytes) and first B slot: the previous op's B fits below
-PREP_OFF, PREP_SLOT0 = 4096, 8
+PREP_OFF, PREP_SLOT0 = (6144, 4) if DRAFT_B16 else (4096, 8)
 CTX_STEPS = 6  # csrc dk_layout.cuh CTX_STEPS: qkv's context rows' TMEM cache holds 2 x CTX_STEPS chunks
-SEL_SS_OFF = 32768  # csrc dk_select.cuh SEL_SS_OFF: the selector's scratch in the B buffer (the lists below it)
+SEL_SS_OFF = 53248 if DRAFT_B16 else 32768  # csrc dk_select.cuh SEL_SS_OFF: the selector's scratch in the B buffer
+SEL_LIST_BATCH = 8  # csrc dk_select.cuh SEL_LIST_BATCH: steps per list-merge batch under DRAFT_B16
+STG_STREAM_CHUNKS = 4  # csrc finish_operand: double-buffered 2*CPS (32 KB) staging for F_XN under DRAFT_B16
 HEADS_PER_LANE = 5  # csrc dk_select.cuh HEADS_PER_LANE: the SMs' list heads a lane takes in the merge (32 lanes)
 
 
@@ -148,10 +153,18 @@ class DraftSchedule:
         # a two-phase B operand (built mostly during the previous op) keeps clear of that op's tiles and B slots; per
         # chunk position its codes tile, its scales and (two-phase) its staged rows; B_FP4's image is the whole operand
         is_two_phase, is_image = bsrc in (BSrc.NORM_CONV, BSrc.QKV), bsrc == BSrc.FP4
+        is_stream_stg = DRAFT_B16 and is_two_phase and xn
         b_off, b_slot0 = (PREP_OFF, PREP_SLOT0) if is_two_phase else (0, 0)
-        per_chunk = n * (CHUNK + 2 * SFB_ROW) + (QB * STG_ROW if is_two_phase else 0)
+        fixed_stg = STG_STREAM_CHUNKS * QB * STG_ROW if is_stream_stg else 0
+        per_chunk = n * (CHUNK + 2 * SFB_ROW) + (
+            (CONV_REC if DRAFT_B16 else 0)
+            if is_stream_stg
+            else (QB * STG_ROW + (CONV_REC if DRAFT_B16 else 0) if is_two_phase else 0)
+        )
         band_chunks = kchunks if is_image else (max_band or self.MAX_BAND_CHUNKS)  # (max_band: the op's own bound)
-        max_chunks = min((self.bbuf_bytes - b_off - 2 * SFB_SLACK) // per_chunk, BSLOTS - b_slot0, band_chunks)
+        max_chunks = min(
+            (self.bbuf_bytes - b_off - 2 * SFB_SLACK - fixed_stg) // per_chunk, BSLOTS - b_slot0, band_chunks
+        )
         max_parts = 2 * (QKV_SLOTS if epi == Epi.QKV else min(PIECE_SLOTS, ACC_FLOATS // n))
         piece_ranges = self.pieces(mtiles, kchunks, max_chunks, max_parts)
         is_pieced = piece_ranges is not None
@@ -159,12 +172,12 @@ class DraftSchedule:
         b_chunks = kchunks if is_image else max(min(kbw, r1 - r0) for _, kbw, r0, r1 in ranges)
         sfb_off, sfb_plane = b_off + b_chunks * n * CHUNK, b_chunks * n * SFB_ROW + SFB_SLACK
         stg_off = sfb_off + 2 * sfb_plane
-        end = stg_off + (b_chunks * QB * STG_ROW if is_two_phase else 0)
+        stg_chunks = min(b_chunks, STG_STREAM_CHUNKS) if is_stream_stg else b_chunks
+        end = stg_off + (stg_chunks * QB * STG_ROW if is_two_phase else 0)
         assert end <= self.bbuf_bytes, "the B operand fits the B buffer"
         assert bsrc != BSrc.QKV or b_chunks <= 2 * CTX_STEPS, "qkv's context rows' TMEM cache"
 
-        # the build's input staging after it: batches of chunks (two-phase: every chunk's coefficients at once), its
-        # offset in bits 0..19 of GemvDesc.ist and its chunks per batch above
+        # the build's input staging after it: batches of chunks (two-phase: every chunk's coefficients at once)
         if is_image:
             per_in = 0
         elif is_two_phase:
@@ -218,7 +231,22 @@ class DraftSchedule:
 
         # the descriptor: the weights' TMA map, the split-K accumulator and tile counts, the B and finisher tensors
         tmap = torch.ops.pear_deploy_blackwell_nvfp4_draft.make_tmap(w, rows, row_bytes, TILE_M).to(self.device)
-        acc = torch.zeros(mtiles * (ACC_FLOATS // n) * TILE_M * n, dtype=torch.float32, device=self.device)
+        acc_stride = 1 << (max(1, max(slots)) - 1).bit_length()
+        acc_sh = acc_stride.bit_length()
+        acc_elems = mtiles * acc_stride * TILE_M * n
+        if epi == Epi.QKV or max(parts) <= 1:
+            acc = torch.zeros(1, dtype=torch.float32, device=self.device)
+        elif epi == Epi.LOGITS:
+            acc = torch.zeros(acc_elems, dtype=torch.float32, device=self.device)
+        else:
+            if not hasattr(self, "_acc_ring"):
+                self._acc_ring = [torch.zeros(1, dtype=torch.float32, device=self.device) for _ in range(2)]
+                self._acc_idx = 0
+            slot_i = self._acc_idx & 1
+            self._acc_idx += 1
+            if self._acc_ring[slot_i].numel() < acc_elems:
+                self._acc_ring[slot_i] = torch.zeros(acc_elems, dtype=torch.float32, device=self.device)
+            acc = self._acc_ring[slot_i]
         tile_ctr = torch.zeros(mtiles, dtype=torch.int32, device=self.device)
         tile_words = [
             part_count | (slot_count << self.TILE_SLOTS_SHIFT)
@@ -235,7 +263,7 @@ class DraftSchedule:
             GEMV.pack(
                 tmap.data_ptr(), sf.data_ptr(), acc.data_ptr(), tile_ctr.data_ptr(), tile_parts.data_ptr(),
                 *b_ptrs, *e_ptrs,
-                K, rows, mtiles, kchunks, KIND_NVFP4, n, 0, bsrc, epi, layer, n_out, resid,
+                K, rows, mtiles, kchunks, KIND_NVFP4, n, acc_sh << 16, bsrc, epi, layer, n_out, resid,
                 alpha, gs, int(xemb), int(conv_fma), b_off, b_slot0, sfb_off, stg_off, sfb_plane, ist,
             )
         )  # fmt: skip
@@ -306,7 +334,7 @@ class DraftSchedule:
 
         desc = len(self.descs) - 1
         for i in range(n_items):
-            self.sm_instrs[i].append(INSTR.pack(Op.ATTN, desc, dep, done_ctr, i, i + 1, 0, 0, i, 0, 0, 0, 0))
+            self.sm_instrs[i % self.nsm].append(INSTR.pack(Op.ATTN, desc, dep, done_ctr, i, i + 1, 0, 0, i, 0, 0, 0, 0))
 
         return done_ctr
 
@@ -348,7 +376,12 @@ class DraftSchedule:
         """OP_SELECT on SM 0: the candidates' merge, the selector's scores, the walk and the proposal's outputs."""
         # the SMs' lists from the ring's start, reaching into the B buffer below the selector's scratch
         ring_bytes = torch.ops.pear_deploy_blackwell_nvfp4_draft.sizes()[SizesField.RING_BYTES]
-        assert part.numel() * part.element_size() <= ring_bytes + SEL_SS_OFF, "the lists' smem"
+        list_bytes = (
+            SEL_LIST_BATCH * n_part * part.shape[-1] * part.element_size()
+            if DRAFT_B16
+            else part.numel() * part.element_size()
+        )
+        assert list_bytes <= ring_bytes + SEL_SS_OFF, "the lists' smem"
         assert n_part <= 32 * HEADS_PER_LANE, "the merge's list heads per lane"
 
         self.keep += [part, cand, unary, hsel, scores]
@@ -411,11 +444,16 @@ class DraftSchedule:
     def bands(self, mtiles: int, kchunks: int, max_chunks: int) -> list[tuple[int, int, int, int]]:
         """Per SM (kb0, kbw, r0, r1): its band's chunks [kb0, kb0 + kbw) and its range of the band's (M tile, chunk)
         stages, in the fewest bands (a divisor of the SM count) of at most max_chunks chunks."""
+        fewest = -(-kchunks // max_chunks)
         n_bands = next(
             divisor
             for divisor in range(1, self.nsm + 1)
             if self.nsm % divisor == 0 and -(-kchunks // divisor) <= max_chunks
         )
+        # an SM count with no divisor near the fewest bands (B300's 148 = 4 x 37: 37 bands of 3 chunks, every tile in
+        # 37 parts) takes the fewest: the bands' SMs are shared by largest remainders below anyway
+        if n_bands > 2 * fewest:
+            n_bands = fewest
         edges = [kchunks * band // n_bands for band in range(n_bands + 1)]
 
         # each band's SMs in proportion to its chunks, by largest remainders, so that the SMs of wide and narrow bands
@@ -507,6 +545,8 @@ class ArgBlocks:
         cached_cand: torch.Tensor,
         sel_scores: torch.Tensor,
         bonus_row: bool = False,
+        path: torch.Tensor | None = None,
+        tree: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """StepArgs: the step's vLLM device tensors and the proposal's outputs (aux: the target's aux hidden states)."""
         ptr = DraftSchedule.ptr
@@ -515,6 +555,8 @@ class ArgBlocks:
         words = [ptr(tensor) for tensor in aux] + [(aux[0].stride(0) & 0xFFFFFFFF) | (n_ctx << 32)]
         words += [ptr(tensor) for tensor in tensors]
         words.append(int(bonus_row))
+        # a tree step's accepted path (its context rows' aux rows), the TreeBuf the proposal builds (tree/TREE_IFACE.md)
+        words += [ptr(path), ptr(tree)]
         return ArgBlocks.signed(words)
 
     @staticmethod

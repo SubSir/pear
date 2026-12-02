@@ -2,6 +2,7 @@
 // positions, paged KV cache blocks and Gated DeltaNet state slots), and OP_BOOK, which writes the V2 runner's inputs.
 #pragma once
 // (after the checkpoint format's csrc/common.cuh, which every includer includes first)
+#include "tree.cuh"
 
 namespace mk {
 
@@ -36,6 +37,9 @@ enum StepRecWord : int {
                      // the V2 runner's num_computed_tokens[row] (asynchronous scheduling: SR_POS is an upper bound)
   SR_ATT_BT = 82,    // [82 + 2g, 83 + 2g] uint64: attention KV cache group g's block-table row on the device (int32
                      // kernel-block ids: the V2 runner's block_tables[g].gpu[row])
+  SR_TREE = 92,      // a tree step's nodes N (its rows: SR_NTOK = N; tree.cuh), 0: a chain step (tree/TREE_IFACE.md)
+  SR_TREE_FLAGS = 93,  // TREE_GREEDY: the step's temperature is 0 (greedy verify)
+  SR_TREE_PTR = 94,  // [94, 95] uint64: the step's TreeBuf (tree.cuh)
   SR_SS = 96,        // [96, 108): the spec sampler's step words (spec_sample.cuh SsStepWord)
   SR_BK = 108,       // [108, 112): the step's inputs written by the launch (BookWord)
   SR_BT = 112,       // the attention layers' block table (manager block ids, host-copied: the one-group synthetic step)
@@ -44,10 +48,11 @@ enum StepRecWord : int {
 // apply of the prior launched step (BK_PREV), and the flag value OP_PREV stores to that step's host ring slot (BK_SEQ)
 enum BookWord : int { BK_REQ = 0, BK_ON = 1, BK_PREV = 2, BK_SEQ = 3 };
 // BK_PREV's fields: bit 0 PREV_OUT (its outputs into the host ring), bit 1 PREV_POST (V2's post_update), bits 2-3 its
-// ring slot, bits 4-7 its rows T, bits 8-31 its request's row
+// ring slot, bits 4-11 its rows T (up to the widest verify step), bits 12-31 its request's row
 constexpr uint32_t PREV_OUT = 1u, PREV_POST = 2u;
-constexpr uint32_t PREV_SLOT_SHIFT = 2, PREV_SLOT_MASK = 3u, PREV_T_SHIFT = 4, PREV_T_MASK = 15u, PREV_REQ_SHIFT = 8;
+constexpr uint32_t PREV_SLOT_SHIFT = 2, PREV_SLOT_MASK = 3u, PREV_T_SHIFT = 4, PREV_T_MASK = 255u, PREV_REQ_SHIFT = 12;
 constexpr int REC_FLAG_TOKEN_ON_DEVICE = 1, REC_FLAG_POS_ON_DEVICE = 2;  // SR_FLAGS bits
+constexpr int TREE_GREEDY = 1;  // SR_TREE_FLAGS bits
 
 // The record's header (words < SR_BT) is a launch argument, copied by mk_main into each CTA's rec_sh before any read:
 // no host-to-device copy (a copy-engine hop between the prior kernel and the launch) precedes the step. The words from
@@ -106,7 +111,8 @@ struct BookDesc {
 static_assert(sizeof(BookDesc) == 256, "BookDesc layout");
 
 // OP_BOOK (the prologue warps of SM 0, nth threads, first; T: the step's rows): what V2's prepare_inputs and
-// gather_block_tables write for one request past its prompt (ids: its last sampled token, then its drafts; positions,
+// gather_block_tables write for one request past its prompt (ids: its last sampled token, then its drafts or a tree
+// step's nodes 1..T-1 (positions stay the token indices nc + t: the draft's context positions); positions,
 // seq_len, no padding, its block-table rows into row 0 of the inputs'); not inlined, so its code stays out of mk_main
 __device__ __noinline__ void book_inputs(const BookDesc& d, uint32_t T, int pt, int nth, int bar) {
   const int32_t* rec = reinterpret_cast<const int32_t*>(d.rec);
@@ -127,9 +133,11 @@ __device__ __noinline__ void book_inputs(const BookDesc& d, uint32_t T, int pt, 
   if (pt == last_row) reinterpret_cast<int32_t*>(d.input_ids)[0] = (int32_t)(ns > 0 ? ring_token : last_token);
   if (pt == 0) {
     reinterpret_cast<int32_t*>(d.seq_lens)[0] = nc + (int32_t)T;
-  } else if (pt < (int)T) {
+  } else if (pt < (int)T) {  // the drafts; a tree step's nodes (tree.cuh: the previous launch's draft phase built it)
     const int64_t* drafts = reinterpret_cast<const int64_t*>(d.draft_tokens) + (int64_t)req * d.draft_stride;
-    reinterpret_cast<int32_t*>(d.input_ids)[pt] = (int32_t)drafts[pt - 1];
+    const TreeBuf* tree = reinterpret_cast<const TreeBuf*>(rec_u64(SR_TREE_PTR));
+    reinterpret_cast<int32_t*>(d.input_ids)[pt] =
+        rec_i32(rec, SR_TREE) ? __ldcg(&tree->node[pt].token) : (int32_t)drafts[pt - 1];
   }
   if (pt < (int)T) {
     reinterpret_cast<int64_t*>(d.positions)[pt] = (int64_t)nc + pt;

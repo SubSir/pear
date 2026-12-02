@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -57,6 +58,7 @@ class BlackwellDeployGpuBackend(DeployGpuBackend):
 class BlackwellNvfp4DeployGpuBackend(Nvfp4CheckpointMixin, BlackwellDeployGpuBackend):
     """The megakernel of ModelOpt's NVFP4 / FP8 export (blackwell/nvfp4/)."""
 
+    DRAFT_TOKENS = 15 if os.environ.get("PEAR_DRAFT_B16") == "1" else 7
     draft_extension = BlackwellNvfp4DraftExtension
     decode_launch = Nvfp4DecodeLaunch
     proposal_launch = Nvfp4ProposalLaunch

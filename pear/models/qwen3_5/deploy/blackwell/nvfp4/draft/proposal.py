@@ -4,6 +4,7 @@ import torch
 
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.quant import Fp4Weight
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.schedule import (
+    DRAFT_B16,
     NB,
     NO_CTR,
     QB,
@@ -19,7 +20,7 @@ from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.weights import DraftWeight
 HID, INTER, NQH, NKVH, HDIM = 5120, 17408, 32, 8, 128  # the DFlash 2 head's sizes (csrc dk_layout.cuh)
 NSTEP, TOPK, RANK = QB - 1, 16, 256  # drafts per proposal at most, candidates per position, the selector's rank
 ATT_ROWS = (NQH // NKVH) * QB  # query rows per KV head (4 heads x the block's tokens)
-ATT_MAXK, ATT_MAX_SPLITS = 112, 32  # an attention item's keys and a head's splits at most (dk_attention.cuh)
+ATT_MAXK, ATT_MAX_SPLITS = 128, 32  # an attention item's keys and a head's splits at most (dk_attention.cuh)
 LOG2E = 1.4426950408889634  # (the attention's softmax in base 2)
 TOPK_THREADS, TOPK_VEC = 1024, 8  # FlashInfer's radix top-k: CTA threads, bf16 values per 16-byte load
 TOPK_FIXED_WORDS = 256 + 256 + 5  # its histogram, suffix sums and scalars (uint32)
@@ -67,8 +68,10 @@ class DraftProposal:
         self.num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.n_layers = len(weights.layers)
         # (the attention: one item per SM, a KV head's keys split over n_splits)
-        self.n_splits = self.num_sms // NKVH
         window_left = window - 1
+        # ponytail: an SM count below 8 * ceil(window / ATT_MAXK) (B300: 148) wraps the extra items onto the first SMs,
+        # behind another head's item (a head's items wait only on each other); give an SM two items' smem if it matters
+        self.n_splits = max(self.num_sms // NKVH, math.ceil((window_left + QB) / ATT_MAXK))
         assert self.n_splits <= ATT_MAX_SPLITS and math.ceil((window_left + QB) / self.n_splits) <= ATT_MAXK
 
         self.fp4_weights = weights.quantized()  # the projections in NVFP4
@@ -113,29 +116,51 @@ class DraftProposal:
         self.ssq = buffer(1 + 2 * num_layers, 2, QB, dtype=torch.int64)
         # the kernel projections' outputs [parity 2][side 2][tap 2][group 320][token] (the GEMV's rows): the fp32 sums
         # (csrc E_COEF), each launch's in its parity's half
-        self.c_attn = [buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32) for _ in range(num_layers)]
-        self.c_mlp = [buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32) for _ in range(num_layers)]
-        self.queries = [buffer(QB, NQH, HDIM) for _ in range(num_layers)]
+        # Pool sequential draft layer scratch across layers to keep transient activations L2-resident (~160 MB -> 26 MB)
+        c_a = buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32)
+        c_m = buffer(2, 2, 2, self.CONV_GROUPS, QB, dtype=torch.float32)
+        self.c_attn = [c_a] * num_layers
+        self.c_mlp = [c_m] * num_layers
+        q_s = buffer(QB, NQH, HDIM)
+        self.queries = [q_s] * num_layers
         # qkv's sums [parity 2][slot][tile 48][column NB][row 128] (fp32, csrc E_QKV): the attention items sum the slots
-        self.qkv_sum = [
-            buffer(2, QKV_SLOTS, (NQH + 2 * NKVH), NB, HDIM, dtype=torch.float32) for _ in range(num_layers)
-        ]
+        if num_layers % 2 == 1:
+            qs_s = buffer(2, QKV_SLOTS, (NQH + 2 * NKVH), NB, HDIM, dtype=torch.float32)
+            self.qkv_sum = [qs_s] * num_layers
+        else:
+            self.qkv_sum = [
+                buffer(2, QKV_SLOTS, (NQH + 2 * NKVH), NB, HDIM, dtype=torch.float32) for _ in range(num_layers)
+            ]
         # the block's k | v rows (the cache's row layout)
-        self.kvq = [buffer(QB, NKVH, 2, HDIM) for _ in range(num_layers)]
+        kvq_s = buffer(QB, NKVH, 2, HDIM)
+        self.kvq = [kvq_s] * num_layers
         self.head_ctr = [buffer(NKVH, dtype=torch.int32) for _ in range(num_layers)]
-        self.part_o = [buffer(self.n_splits, NKVH, ATT_ROWS, HDIM, dtype=torch.float32) for _ in range(num_layers)]
-        self.part_ml = [buffer(self.n_splits, NKVH, ATT_ROWS, 2, dtype=torch.float32) for _ in range(num_layers)]
-        self.attn_out = [buffer(QB, NQH, HDIM) for _ in range(num_layers)]
-        self.x2 = [buffer(QB, HID, dtype=torch.float32) for _ in range(num_layers)]
-        self.x3 = [buffer(QB, HID, dtype=torch.float32) for _ in range(num_layers)]
-        self.act = [buffer(QB, INTER) for _ in range(num_layers)]
+        po_s = buffer(self.n_splits, NKVH, ATT_ROWS, HDIM, dtype=torch.float32)
+        pml_s = buffer(self.n_splits, NKVH, ATT_ROWS, 2, dtype=torch.float32)
+        self.part_o = [po_s] * num_layers
+        self.part_ml = [pml_s] * num_layers
+        ao_s = buffer(QB, NQH, HDIM)
+        self.attn_out = [ao_s] * num_layers
+        x2_s = buffer(QB, HID, dtype=torch.float32)
+        x3_s = buffer(QB, HID, dtype=torch.float32)
+        self.x2 = [x2_s] * num_layers
+        self.x3 = [x3_s] * num_layers
+        act_s = buffer(QB, INTER)
+        self.act = [act_s] * num_layers
         # the kernel projections' normed rows (bf16(RMSNorm(x)), the convs' inputs): the two-phase GEMVs' first phases
-        self.xn_a = [buffer(QB, HID) for _ in range(num_layers)]
-        self.xn_m = [buffer(QB, HID) for _ in range(num_layers)]
+        # kept distinct between attn and mlp (only 160 KB each) while pooled across sequential layers
+        xn_a_s = buffer(QB, HID)
+        xn_m_s = buffer(QB, HID)
+        self.xn_a = [xn_a_s] * num_layers
+        self.xn_m = [xn_m_s] * num_layers
         self.hsel = buffer(NSTEP, RANK)
         lm_k = 2 * self.weights.lm_weight.shape[1]
         self.fp4_image = buffer(DraftSchedule.fp4_image_bytes(lm_k), dtype=torch.uint8)  # the LM head's NVFP4 B operand
-        self.topk_part = buffer(self.num_sms, NSTEP, TOPK, dtype=torch.int64)
+        self.topk_part = (
+            buffer(NSTEP, self.num_sms, TOPK, dtype=torch.int64)
+            if DRAFT_B16
+            else buffer(self.num_sms, NSTEP, TOPK, dtype=torch.int64)
+        )
         self.candidates = buffer(NSTEP, TOPK, dtype=torch.int64)
         self.unary_scores = buffer(NSTEP, TOPK, dtype=torch.float32)
         self.scores = buffer(NSTEP, TOPK, TOPK, dtype=torch.float32)

@@ -60,7 +60,11 @@ struct ChunkOut {
     const float osc = sfq != 0.f ? rcp_approx_ftz(sfq * f.inv_gs) : 0.f;
     q[0] = q[1] = 0u;
 #pragma unroll
-    for (int e = 0; e < BLK_K; e += 2) q[e / 8] |= f32x2_to_e2m1x2(v[e] * osc, v[e + 1] * osc) << (4 * (e % 8));
+    for (int e = 0; e < BLK_K; e += 2) {
+      float a0 = v[e], a1 = v[e + 1];
+      dk_mul2(a0, a1, osc, osc);
+      q[e / 8] |= f32x2_to_e2m1x2(a0, a1) << (4 * (e % 8));
+    }
     q[2] = *reinterpret_cast<const uint8_t*>(&s8);
   }
 };
@@ -89,7 +93,12 @@ __device__ __forceinline__ void norm16(const RowIn& in, bool emb, float r, float
   bf16x8(in.w[0], wv);
   bf16x8(in.w[1], wv + 8);
 #pragma unroll
-  for (int e = 0; e < BLK_K; e++) v[e] = bf16_round(__fmul_rn(__fmul_rn(xv[e], r), wv[e]));
+  for (int e = 0; e < BLK_K; e += 2) {
+    float a0 = xv[e], a1 = xv[e + 1];
+    dk_mul2(a0, a1, r, r);
+    dk_mul2(a0, a1, wv[e], wv[e + 1]);
+    v[e] = bf16_round(a0), v[e + 1] = bf16_round(a1);
+  }
 }
 // the 1 / rms of token t of an op's normed input (the embedding rows' for layer 0)
 __device__ __forceinline__ float row_rstd(bool emb, const WorkerConst& wc, int t) { return emb ? wc.rstd_emb[t] : wc.rstd[t]; }
@@ -111,7 +120,7 @@ __device__ __forceinline__ void load_x16(const GemvDesc& d, const DkArgs& a, con
 template <int SRC>
 __device__ __forceinline__ int row_token(const DkArgs& a, int t) {
   if constexpr (SRC == B_FINAL) return t + 1 < QB ? t + 1 : -1;
-  if constexpr (SRC == B_AUX) return (uint32_t)t < a.step.n_ctx ? t : -1;
+  if constexpr (SRC == B_AUX) return (uint32_t)t < a.step.n_ctx ? (a.step.path ? __ldcg(a.step.path + t) : t) : -1;
   return t;
 }
 
@@ -137,7 +146,9 @@ __device__ __forceinline__ void stage_row(const GemvDesc& d, const DkArgs& a, co
   } else if constexpr (SRC == B_COPY) {
     cp_async16(row + 16 * lane, reinterpret_cast<const __nv_bfloat16*>(d.b[BT_X]) + (size_t)tok * d.K + k);
   } else {
+#ifndef MK_DRAFT_B16
     cp_async16(row + IN_X + 16 * lane, reinterpret_cast<const __nv_bfloat16*>(d.b[BT_NORM_W]) + k);
+#endif
     if (tok >= 0) {
       if (d.xemb) {
         cp_async16(row + 16 * lane, a.tab.embed + (size_t)wc.ids[tok] * HID + k);
@@ -151,14 +162,21 @@ __device__ __forceinline__ void stage_row(const GemvDesc& d, const DkArgs& a, co
 }
 // block b's inputs from a staged row
 template <int SRC>
-__device__ __forceinline__ RowIn staged_row(const uint8_t* row, uint32_t b, bool emb) {
+__device__ __forceinline__ RowIn staged_row(const GemvDesc& d, uint32_t kc, const uint8_t* row, uint32_t b, bool emb) {
   RowIn in{{ZERO4, ZERO4, ZERO4, ZERO4}, {ZERO4, ZERO4}};
   const uint8_t* x = row + (SRC == B_AUX || SRC == B_COPY || emb ? 32 : 64) * b;
   in.u[0] = lds128(x), in.u[1] = lds128(x + 16);
   if constexpr (!(SRC == B_AUX || SRC == B_COPY)) {
     if (!emb) in.u[2] = lds128(x + 32), in.u[3] = lds128(x + 48);
+#ifdef MK_DRAFT_B16
+    // Broadcast-read norm_w directly via __ldg (L1-resident, eliminates 16x redundant cp.async per chunk in B_NORM/B_FINAL)
+    const uint4* wp = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(d.b[BT_NORM_W]) +
+                                                     kc * CHUNK_K + BLK_K * b);
+    in.w[0] = __ldg(wp), in.w[1] = __ldg(wp + 1);
+#else
     const uint8_t* w = row + IN_X + 32 * b;
     in.w[0] = lds128(w), in.w[1] = lds128(w + 16);
+#endif
   }
   return in;
 }
@@ -242,12 +260,10 @@ __device__ __forceinline__ void store_base(const __nv_bfloat16* base, uint32_t k
 // Inductor's conv of the normed input (side 0): y = fma(c0, xn[t], (c1 * xn[t - 1]) * (t & 7 >= 1)),
 // c_tap = base[0][tap] + coef[t][0][tap][g] in fp32, rounded to bf16; xn[t], xn[t - 1] read back from the staging (the
 // block is the query block: row 0's previous value is the zero pad, so the mask's product is c1 * 0 already)
-__device__ __forceinline__ void conv_values(const ConvIn& in, const uint8_t* stg, int t, uint32_t b, float (&v)[BLK_K]) {
-  static_assert(QB == 8, "the conv's block is the query block");
-  float b0[BLK_K], b1[BLK_K], n[BLK_K], p[BLK_K];
-  const uint32_t* w = in.base;
-  bf16x8(make_uint4(w[0], w[1], w[2], w[3]), b0), bf16x8(make_uint4(w[4], w[5], w[6], w[7]), b0 + 8);
-  bf16x8(make_uint4(w[8], w[9], w[10], w[11]), b1), bf16x8(make_uint4(w[12], w[13], w[14], w[15]), b1 + 8);
+__device__ __forceinline__ void conv_values_with_base(const float (&b0)[BLK_K], const float (&b1)[BLK_K], uint32_t c_packed,
+                                                      const uint8_t* stg, int t, uint32_t b, float (&v)[BLK_K]) {
+  static_assert(QB == 8 || QB == 16, "the conv's block is the query block");
+  float n[BLK_K], p[BLK_K];
   const uint8_t* row = stg + t * STG_ROW + 32 * b;
   bf16x8(lds128(row), n), bf16x8(lds128(row + 16), n + 8);
   if (t > 0) {
@@ -257,9 +273,23 @@ __device__ __forceinline__ void conv_values(const ConvIn& in, const uint8_t* stg
 #pragma unroll
     for (int e = 0; e < BLK_K; e++) p[e] = 0.f;
   }
-  const float d0 = bf16lo(in.c), d1 = bf16hi(in.c);
+  const float d0 = bf16lo(c_packed), d1 = bf16hi(c_packed);
 #pragma unroll
-  for (int e = 0; e < BLK_K; e++) v[e] = bf16_round(__fmaf_rn(__fadd_rn(b0[e], d0), n[e], __fmul_rn(__fadd_rn(b1[e], d1), p[e])));
+  for (int e = 0; e < BLK_K; e += 2) {
+    float c0a = b0[e], c0b = b0[e + 1], c1a = b1[e], c1b = b1[e + 1];
+    dk_add2(c0a, c0b, d0, d0);
+    dk_add2(c1a, c1b, d1, d1);
+    dk_mul2(c1a, c1b, p[e], p[e + 1]);
+    dk_fma2(c1a, c1b, c0a, c0b, n[e], n[e + 1]);
+    v[e] = bf16_round(c1a), v[e + 1] = bf16_round(c1b);
+  }
+}
+__device__ __forceinline__ void conv_values(const ConvIn& in, const uint8_t* stg, int t, uint32_t b, float (&v)[BLK_K]) {
+  float b0[BLK_K], b1[BLK_K];
+  const uint32_t* w = in.base;
+  bf16x8(make_uint4(w[0], w[1], w[2], w[3]), b0), bf16x8(make_uint4(w[4], w[5], w[6], w[7]), b0 + 8);
+  bf16x8(make_uint4(w[8], w[9], w[10], w[11]), b1), bf16x8(make_uint4(w[12], w[13], w[14], w[15]), b1 + 8);
+  conv_values_with_base(b0, b1, in.c, stg, t, b, v);
 }
 
 // The LM head's B operand: the final norm of the mask positions (rows 0..6 = tokens 1..7, row 7 zero) quantized as
@@ -289,7 +319,11 @@ __device__ __forceinline__ void quant_block(const GemvDesc& d, const DkArgs& a, 
     const float sfq = float(q);
     const float osc = sfq != 0.f ? rcp_approx_ftz(sfq * rcp_approx_ftz(gs)) : 0.f;
 #pragma unroll
-    for (int j = 0; j < FP4_BLK; j += 2) code[j / 8] |= f32x2_to_e2m1x2(v[j] * osc, v[j + 1] * osc) << (8 * ((j / 2) % 4));
+    for (int j = 0; j < FP4_BLK; j += 2) {
+      float a0 = v[j], a1 = v[j + 1];
+      dk_mul2(a0, a1, osc, osc);
+      code[j / 8] |= f32x2_to_e2m1x2(a0, a1) << (8 * ((j / 2) % 4));
+    }
     sfb = *reinterpret_cast<const uint8_t*>(&q);
   }
   const uint32_t byte = k0 / 2, chunk = byte / CHUNK;  // the block's first byte in the row's packed codes, its chunk

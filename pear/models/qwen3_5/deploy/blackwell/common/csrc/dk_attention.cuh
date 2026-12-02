@@ -6,11 +6,15 @@
 
 namespace dk {
 
-constexpr int ATT_ROWS = GQA * QB;               // 32 query rows per KV head: row = g * QB + t
+constexpr int ATT_ROWS = GQA * QB;               // query rows per KV head: row = g * QB + t (32 for b8, 64 for b16)
 constexpr int ATT_KC = 16;                       // keys per chunk (two mma n-tiles)
+#ifdef MK_DRAFT_B16
+constexpr int ATT_KG = 1;                        // 4 m-tiles x 1 key group x 2 dim halves = 8 worker warps
+#else
 constexpr int ATT_KG = 2;                        // key groups: warp w the chunks c % 2 == (w / 2) % 2
+#endif
 constexpr int ATT_DH = 2;                        // dim halves: warp w the output dims of half w / 4
-constexpr int ATT_MAXK = 112;                    // keys per item at most (the window and the block over the splits)
+constexpr int ATT_MAXK = 128;                    // keys per item at most (the window and the block over the splits)
 constexpr int ATT_MAX_SPLITS = 32;               // items per KV head at most
 constexpr int ATT_KROW = 2 * HDIM * 2;           // a key's K | V bytes in smem (16-byte pieces swizzled by the key)
 constexpr int ATT_QROW = HDIM * 2;               // a query row's bytes in smem (swizzled likewise)
@@ -74,15 +78,24 @@ __device__ __forceinline__ uint32_t att_piece(uint32_t j, uint32_t p, uint32_t r
 // at row g QB + t), then 16 k and 16 v rows (the block's tokens, then the committed ones). The query rows into qs, this
 // item's keys among the step's ([k0, k1)) into kv, the committed ones also into the draft KV cache.
 constexpr int ATT_IN_DIMS = HDIM / 2 / 4;  // dims per thread in each half
-static_assert((ATT_ROWS + 2 * NB) * 4 == NWT, "four threads per row");
-static_assert(QKV_SLOTS == 2, "attn_inputs: two slots of the qkv sums");
+constexpr int ATT_IN_ROWS_PER_PASS = NWT / 4;  // 64 rows per pass (four threads per row)
+constexpr int ATT_IN_PASSES = (ATT_ROWS + 2 * NB) / ATT_IN_ROWS_PER_PASS;
+static_assert((ATT_ROWS + 2 * NB) * 4 == ATT_IN_PASSES * NWT, "four threads per row");
 __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState& s, const AttnKeys& ks, uint32_t h,
                             uint32_t sp, uint32_t k0, uint32_t k1, uint8_t* kv, uint8_t* qs, int pt, uint32_t epoch) {
   // four threads per row, each the 16 dims of a quarter of the first half and their rope partners
-  const int r = pt >> 2, qd = pt & 3, d0 = qd * ATT_IN_DIMS;
+  const int qd = pt & 3, d0 = qd * ATT_IN_DIMS;
   constexpr int ROW_Q = 0;  // the row's kind: q
   constexpr int ROW_K = 1;  // k
   constexpr int ROW_V = 2;  // v
+  const size_t plane = (size_t)g.mtiles * NB * TILE_M;  // (a slot's: the qkv op's sums, qkv_part)
+#pragma unroll 1
+  for (int pass = 0; pass < ATT_IN_PASSES; pass++) {
+#ifdef MK_DRAFT_B16
+  // pass 1 covers all K and V rows; any split whose key range ends <= ks.old_end uses none of them
+  if (pass == 1 && k1 <= ks.old_end) continue;
+#endif
+  const int r = pass * ATT_IN_ROWS_PER_PASS + (pt >> 2);
   const int kind = r < ATT_ROWS ? ROW_Q : (r < ATT_ROWS + NB ? ROW_K : ROW_V);
   const int t = kind == ROW_Q ? r % QB : (r - ATT_ROWS) % NB;
   const uint32_t tile = kind == ROW_Q ? GQA * h + r / QB : (kind == ROW_K ? NQH + h : NQH + NKVH + h);
@@ -95,19 +108,28 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
   const uint32_t j = is_ctx_row ? (uint32_t)(pos - ks.lo) : ks.nc + (uint32_t)t;
   // (every row computed: the norm's shuffles take each warp)
   const bool is_item_key = kind != ROW_Q && has_token && j >= k0 && j < k1;
-  const size_t plane = (size_t)g.mtiles * NB * TILE_M;  // (a slot's: the qkv op's sums, qkv_part)
-  const float* src = reinterpret_cast<const float*>(g.sums) + (epoch & 1) * QKV_SLOTS * plane +
+#ifdef MK_DRAFT_B16
+  // r is uniform across the 4 lanes (pt & ~3) sharing each row; skip unused K/V rows in pass 1 safely
+  if (pass == 1 && !is_item_key) continue;
+#endif
+  const float* src = reinterpret_cast<const float*>(g.sums) + ((epoch + g.layer) & 1u) * QKV_SLOTS * plane +
                      ((size_t)tile * NB + (size_t)t) * TILE_M;
-  // the two slots' sums, rounded to bf16 as the GEMM's output
+  // the QKV_SLOTS slots' sums, rounded to bf16 as the GEMM's output
   float x[2][ATT_IN_DIMS];
 #pragma unroll
   for (int half = 0; half < 2; half++) {
 #pragma unroll
     for (int i = 0; i < ATT_IN_DIMS; i += 4) {
-      const float4 f = __ldcg(reinterpret_cast<const float4*>(src + half * ROPE_HALF + d0 + i));
-      const float4 f1 = __ldcg(reinterpret_cast<const float4*>(src + plane + half * ROPE_HALF + d0 + i));
-      x[half][i] = bf16_round(f.x + f1.x), x[half][i + 1] = bf16_round(f.y + f1.y);
-      x[half][i + 2] = bf16_round(f.z + f1.z), x[half][i + 3] = bf16_round(f.w + f1.w);
+      const float4 f0 = __ldcg(reinterpret_cast<const float4*>(src + half * ROPE_HALF + d0 + i));
+      float a0 = f0.x, a1 = f0.y, a2 = f0.z, a3 = f0.w;
+#pragma unroll
+      for (uint32_t sl = 1; sl < QKV_SLOTS; sl++) {
+        const float4 fs = __ldcg(reinterpret_cast<const float4*>(src + sl * plane + half * ROPE_HALF + d0 + i));
+        dk_add2(a0, a1, fs.x, fs.y);
+        dk_add2(a2, a3, fs.z, fs.w);
+      }
+      x[half][i] = bf16_round(a0), x[half][i + 1] = bf16_round(a1);
+      x[half][i + 2] = bf16_round(a2), x[half][i + 3] = bf16_round(a3);
     }
   }
   // q / k: RMSNorm over the head dim (the squares per thread, then over the four) and neox rope in fp32, one rounding
@@ -117,9 +139,15 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
     for (int half = 0; half < 2; half++)
 #pragma unroll
       for (int i = 0; i < ATT_IN_DIMS; i++) ss += x[half][i] * x[half][i];
+#ifdef MK_DRAFT_B16
+    const uint32_t m4 = 0xfu << ((pt & 31) & ~3);
+    ss += __shfl_xor_sync(m4, ss, 1);
+    ss += __shfl_xor_sync(m4, ss, 2);
+#else
     ss += __shfl_xor_sync(0xffffffffu, ss, 1);
     ss += __shfl_xor_sync(0xffffffffu, ss, 2);
-    const float rstd = rsqrt_tri(div_full(ss, (float)HDIM) + NORM_EPS);
+#endif
+    const float rstd = rsqrt_tri(ss * (1.0f / (float)HDIM) + NORM_EPS);
     const __nv_bfloat16* wn = reinterpret_cast<const __nv_bfloat16*>(kind == ROW_Q ? g.q_norm : g.k_norm);
     const __nv_bfloat16* cs = a.tab.cos_sin + (size_t)pos * HDIM;
     float wv[2][ATT_IN_DIMS], cv[ATT_IN_DIMS], sv[ATT_IN_DIMS];
@@ -132,11 +160,13 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
     }
 #pragma unroll
     for (int i = 0; i < ATT_IN_DIMS; i++) {
-      const float xn_lo = __fmul_rn(__fmul_rn(x[0][i], rstd), wv[0][i]),
-                  xn_hi = __fmul_rn(__fmul_rn(x[1][i], rstd), wv[1][i]);
-      // Inductor: fma(xn, cos, -(partner * sin)) for the first half, fma(xn, cos, partner * sin) for the second
-      x[0][i] = __fmaf_rn(xn_lo, cv[i], -__fmul_rn(xn_hi, sv[i]));
-      x[1][i] = __fmaf_rn(xn_hi, cv[i], __fmul_rn(xn_lo, sv[i]));
+      float xn_lo = x[0][i], xn_hi = x[1][i];
+      dk_mul2(xn_lo, xn_hi, rstd, rstd);
+      dk_mul2(xn_lo, xn_hi, wv[0][i], wv[1][i]);
+      float r0 = xn_hi, r1 = xn_lo;
+      dk_mul2(r0, r1, -sv[i], sv[i]);
+      dk_fma2(r0, r1, xn_lo, xn_hi, cv[i], cv[i]);
+      x[0][i] = r0, x[1][i] = r1;
     }
   }
   uint4 o[2][ATT_IN_DIMS / 8];
@@ -169,7 +199,8 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
       }
     }
   }
-  if (sp == 0 && !is_ctx_row) {  // the block's q and k | v rows
+#ifndef MK_DRAFT_B16
+  if (sp == 0 && !is_ctx_row) {  // the block's q and k | v rows (debug buffers; unused by draft/verify)
     uint4* dst = kind == ROW_Q
         ? reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(g.q) + ((size_t)t * NQH + tile) * HDIM)
         : reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(g.kvq) + ((size_t)t * NKVH + h) * (2 * HDIM)) + vp;
@@ -178,13 +209,16 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
 #pragma unroll
       for (int i = 0; i < ATT_IN_DIMS / 8; i++) dst[half * 8 + p0 + i] = o[half][i];
   }
+#endif
+  }  // end pass loop
 }
 
 // the head's merge, distributed over its items once all are stored: item sp merges rows [32 sp / n, 32 (sp + 1) / n),
 // out = sum_s O_s 2^(m_s - M) / sum_s l_s 2^(m_s - M); 4 lanes per 4 dims of a row, each a quarter of the splits
 // (unrolled: every load of a pass, m, l and O, in flight at once), combined by shuffles
-__device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int pt) {
-  constexpr int UNITS = HDIM / 4, LANES = 4, PER = ATT_MAX_SPLITS / LANES;
+template <int PER>
+__device__ __forceinline__ void attn_merge_rows_impl(const AttnDesc& g, uint32_t h, uint32_t sp, int pt) {
+  constexpr int UNITS = HDIM / 4, LANES = 4;
   const uint32_t r0 = ATT_ROWS * sp / g.n_splits, r1 = ATT_ROWS * (sp + 1) / g.n_splits;
   const int n_units = (int)(r1 - r0) * UNITS, j = pt % LANES;
   const size_t ml_stride = (size_t)NKVH * ATT_ROWS * 2, o_stride = (size_t)NKVH * ATT_ROWS * HDIM;
@@ -201,8 +235,8 @@ __device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int 
     for (int i = 0; i < PER; i++) {
       const uint32_t s = j + i * LANES;
       const bool has_split = has_unit && s < g.n_splits;
-      m[i] = has_split ? __ldcg(pm + s * ml_stride) : -INFINITY;
-      l[i] = has_split ? __ldcg(pm + s * ml_stride + 1) : 0.f;
+      const float2 ml2 = has_split ? __ldcg(reinterpret_cast<const float2*>(pm + s * ml_stride)) : make_float2(-INFINITY, 0.f);
+      m[i] = ml2.x, l[i] = ml2.y;
       v[i] = has_split ? __ldcg(reinterpret_cast<const float4*>(po + s * o_stride)) : make_float4(0.f, 0.f, 0.f, 0.f);
     }
     float mx = m[0];
@@ -219,7 +253,8 @@ __device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int 
       if (!has_unit || s >= g.n_splits) continue;
       const float w = ex2_approx(m[i] - ms);  // (0 at m = -inf: ex2.approx.ftz(-inf) = +0, no select against zero)
       lsum = fmaf(l[i], w, lsum);
-      acc.x = fmaf(v[i].x, w, acc.x), acc.y = fmaf(v[i].y, w, acc.y), acc.z = fmaf(v[i].z, w, acc.z), acc.w = fmaf(v[i].w, w, acc.w);
+      dk_fma2(acc.x, acc.y, v[i].x, v[i].y, w, w);
+      dk_fma2(acc.z, acc.w, v[i].z, v[i].w, w, w);
     }
 #pragma unroll
     for (int o = 1; o < LANES; o <<= 1) {
@@ -231,8 +266,18 @@ __device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int 
     const float inv = lsum > 0.f ? 1.0f / lsum : 0.f;
     const int gq = r / QB, t = r % QB;
     __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(g.out) + ((size_t)t * NQH + GQA * h + gq) * HDIM + d4;
-    *reinterpret_cast<uint2*>(out) = make_uint2(pack_bf16x2(acc.x * inv, acc.y * inv), pack_bf16x2(acc.z * inv, acc.w * inv));
+    dk_mul2(acc.x, acc.y, inv, inv);
+    dk_mul2(acc.z, acc.w, inv, inv);
+    *reinterpret_cast<uint2*>(out) = make_uint2(pack_bf16x2(acc.x, acc.y), pack_bf16x2(acc.z, acc.w));
   }
+}
+__device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int pt) {
+#ifdef MK_DRAFT_B16
+  if (g.n_splits <= 20) attn_merge_rows_impl<5>(g, h, sp, pt);
+  else attn_merge_rows_impl<ATT_MAX_SPLITS / 4>(g, h, sp, pt);
+#else
+  attn_merge_rows_impl<ATT_MAX_SPLITS / 4>(g, h, sp, pt);
+#endif
 }
 
 // OP_ATTN: item = h * n_splits + s. Every key of the item into the B buffer once the MMA is done with it (cc), the old
@@ -250,12 +295,36 @@ __device__ void attn_item(const Instr& in, const AttnDesc& g_ref, const DkArgs& 
   const StepState s = step_state(a);
   const AttnKeys ks = attn_keys(a, s);
   const uint32_t h = in.r0 / g.n_splits, sp = in.r0 % g.n_splits;
+#ifdef MK_DRAFT_B16
+  // Balance the straggler last split (which runs attn_inputs pass 1 + KV cache writes + tail masking): give splits
+  // 0..n_splits-2 the old cache keys [0, old_end) and split n_splits-1 only the new keys [old_end, nk) whenever both
+  // fit ATT_MAXK. Eliminates ~4 us/layer wait_head stall across all other 17 splits!
+  uint32_t k0, k1;
+  if (g.n_splits > 1 && ks.old_end >= (g.n_splits - 1) && ks.old_end <= (g.n_splits - 1) * (uint32_t)ATT_MAXK &&
+      (ks.nk - ks.old_end) <= (uint32_t)ATT_MAXK) {
+    if (sp + 1 < g.n_splits) {
+      k0 = (uint32_t)((uint64_t)ks.old_end * sp / (g.n_splits - 1));
+      k1 = (uint32_t)((uint64_t)ks.old_end * (sp + 1) / (g.n_splits - 1));
+    } else {
+      k0 = ks.old_end;
+      k1 = ks.nk;
+    }
+  } else {
+    k0 = (uint32_t)((uint64_t)ks.nk * sp / g.n_splits);
+    k1 = (uint32_t)((uint64_t)ks.nk * (sp + 1) / g.n_splits);
+  }
+#else
   const uint32_t k0 = (uint32_t)((uint64_t)ks.nk * sp / g.n_splits), k1 = (uint32_t)((uint64_t)ks.nk * (sp + 1) / g.n_splits);
+#endif
   const uint32_t nk = k1 - k0, nk_pad = (nk + ATT_KC - 1) / ATT_KC * ATT_KC;
   uint8_t* kv = sm.bbuf;
   uint8_t* qs = sm.bbuf + ATT_Q_OFF;
   const int w = pt >> 5, lane = pt & 31;
+#ifdef MK_DRAFT_B16
+  const int mt = w & 3, kg = 0, dh = w >> 2;
+#else
   const int mt = w & 1, kg = (w >> 1) & 1, dh = w >> 2;
+#endif
   // the rows of the keys written before this step (block-table lookups in parallel): before the dependency
   const uint32_t n_old = ks.old_end > k0 ? min(nk, ks.old_end - k0) : 0u;
   for (uint32_t j = k0 + pt; j < k0 + n_old; j += NWT) {
@@ -304,18 +373,30 @@ __device__ void attn_item(const Instr& in, const AttnDesc& g_ref, const DkArgs& 
       mma16816(sc[1], a0, a1, a2, a3, b2, b3);
     }
     float cmax_lo = -INFINITY, cmax_hi = -INFINITY;
+#ifdef MK_DRAFT_B16
+    const bool all_valid = (k0 + j0 >= (uint32_t)QB) && (k0 + j0 + ATT_KC <= ks.nc) && (j0 + ATT_KC <= nk);
+    if (all_valid) {
 #pragma unroll
-    for (int nt = 0; nt < ATT_KC / 8; nt++) {
+      for (int nt = 0; nt < ATT_KC / 8; nt++) {
+        cmax_lo = fmaxf(cmax_lo, fmaxf(sc[nt][0], sc[nt][1]));
+        cmax_hi = fmaxf(cmax_hi, fmaxf(sc[nt][2], sc[nt][3]));
+      }
+    } else
+#endif
+    {
 #pragma unroll
-      for (int e = 0; e < 2; e++) {
-        const uint32_t j = j0 + nt * 8 + (lane % 4) * 2 + e;  // the key (item index)
-        const uint32_t kj = k0 + j;
-        const int64_t pos = kj < ks.nc ? ks.lo + kj : ks.L + 1 + (kj - ks.nc);
-        const bool in_item = j < nk;
-        if (!in_item || pos < win_lo) sc[nt][e] = -INFINITY;
-        if (!in_item || pos < win_hi) sc[nt][2 + e] = -INFINITY;
-        cmax_lo = fmaxf(cmax_lo, sc[nt][e]);
-        cmax_hi = fmaxf(cmax_hi, sc[nt][2 + e]);
+      for (int nt = 0; nt < ATT_KC / 8; nt++) {
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+          const uint32_t j = j0 + nt * 8 + (lane % 4) * 2 + e;  // the key (item index)
+          const uint32_t kj = k0 + j;
+          const int64_t pos = kj < ks.nc ? ks.lo + kj : ks.L + 1 + (kj - ks.nc);
+          const bool in_item = j < nk;
+          if (!in_item || pos < win_lo) sc[nt][e] = -INFINITY;
+          if (!in_item || pos < win_hi) sc[nt][2 + e] = -INFINITY;
+          cmax_lo = fmaxf(cmax_lo, sc[nt][e]);
+          cmax_hi = fmaxf(cmax_hi, sc[nt][2 + e]);
+        }
       }
     }
 #pragma unroll
@@ -331,8 +412,8 @@ __device__ void attn_item(const Instr& in, const AttnDesc& g_ref, const DkArgs& 
     l_lo *= al_lo, l_hi *= al_hi;
 #pragma unroll
     for (int i = 0; i < ATT_NT; i++) {
-      o[i][0] *= al_lo, o[i][1] *= al_lo;
-      o[i][2] *= al_hi, o[i][3] *= al_hi;
+      dk_mul2(o[i][0], o[i][1], al_lo, al_lo);
+      dk_mul2(o[i][2], o[i][3], al_hi, al_hi);
     }
     // P = exp2(s * sl2 - m * sl2): row sums from fp32 P, the PV product from bf16 P
     uint32_t pa[ATT_KC / 8][2];
@@ -383,8 +464,12 @@ __device__ void attn_item(const Instr& in, const AttnDesc& g_ref, const DkArgs& 
 #pragma unroll
       for (int i = 0; i < ATT_NT; i++) {
         const float4 v = reinterpret_cast<const float4*>(slot)[i];
-        o[i][0] = fmaf(o[i][0], a_lo, v.x * b_lo), o[i][1] = fmaf(o[i][1], a_lo, v.y * b_lo);
-        o[i][2] = fmaf(o[i][2], a_hi, v.z * b_hi), o[i][3] = fmaf(o[i][3], a_hi, v.w * b_hi);
+        float t0 = v.x, t1 = v.y, t2 = v.z, t3 = v.w;
+        dk_mul2(t0, t1, b_lo, b_lo);
+        dk_mul2(t2, t3, b_hi, b_hi);
+        dk_fma2(t0, t1, o[i][0], o[i][1], a_lo, a_lo);
+        dk_fma2(t2, t3, o[i][2], o[i][3], a_hi, a_hi);
+        o[i][0] = t0, o[i][1] = t1, o[i][2] = t2, o[i][3] = t3;
       }
       l_lo = fmaf(l_lo, a_lo, ml.z * b_lo), l_hi = fmaf(l_hi, a_hi, ml.w * b_hi);
       m_lo = mx_lo, m_hi = mx_hi;

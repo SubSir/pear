@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -19,9 +20,12 @@ from vllm.v1.worker.gpu.spec_decode import rejection_sampler as vllm_rejection
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from pear.models.qwen3_5.deploy.blackwell.nvfp4.draft.speculator import ProposalLaunch
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import BlackwellNvfp4Extension
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import NT, SS_HOST
-from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import DecodeStep, ModelView
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import (
+    BlackwellNvfp4Extension,
+    BlackwellNvfp4T16Extension,
+)
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.schedule import ATT_PAGE, NT, SS_HOST
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.step import TREE_FRAME, TREE_N, DecodeStep, ModelView
 from pear.utils.logging_utils import get_logger
 
 if TYPE_CHECKING:  # annotations only
@@ -29,6 +33,8 @@ if TYPE_CHECKING:  # annotations only
     from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
+TREE_PAGE_SAFE = os.environ.get("PEAR_TREE_PAGE_SAFE") == "1"  # debug: no tree step across attention pages (launch)
+TREE_CHECK = os.environ.get("PEAR_TREE_CHECK") == "1"  # debug: every tree step checked on the host (check_tree_step)
 launch_log = get_logger(__name__ + ".launches", default_level="INFO")  # one line per launch and fallback, routed apart
 
 MROPE_SECTIONS = 3  # the (t, h, w) positions of a token
@@ -108,9 +114,11 @@ class SpecSampler:
 
     MIN_ROWS = 2  # a verify step: the token and at least one draft
 
-    def is_applicable(self, runner: GPUModelRunner, input_batch: InputBatch, logits: torch.Tensor) -> bool:
-        """Whether the launch samples this step: one request, the standard rule, temperature 1, no logits processing but
-        top-p, no log-probs."""
+    def is_applicable(
+        self, runner: GPUModelRunner, input_batch: InputBatch, logits: torch.Tensor, is_tree: bool = False
+    ) -> bool:
+        """Whether the launch samples this step: one request, the standard rule, temperature 1 (a tree step: or 0), no
+        logits processing but top-p, no log-probs."""
         rejection_sampler, speculator = runner.rejection_sampler, runner.speculator
         if (
             rejection_sampler is None
@@ -120,11 +128,12 @@ class SpecSampler:
             return False
         if rejection_sampler.use_block_verification or speculator is None:
             return False
-        if not self.MIN_ROWS <= logits.shape[0] == input_batch.num_draft_tokens + 1 <= NT:
+        if not self.MIN_ROWS <= logits.shape[0] == input_batch.num_draft_tokens + 1 <= TREE_FRAME:
             return False
 
         sampler, req_idx = rejection_sampler.sampler, int(input_batch.idx_mapping_np[0])
-        if sampler.sampling_states.temperature.np[req_idx] != 1.0 or not self.is_only_top_p(sampler, req_idx):
+        temperature = sampler.sampling_states.temperature.np[req_idx]
+        if not (temperature == 1.0 or (is_tree and temperature == 0.0)) or not self.is_only_top_p(sampler, req_idx):
             return False
         if sampler.compute_nans:
             return False
@@ -168,6 +177,7 @@ class SpecSampler:
             input_ids=input_batch.input_ids.data_ptr(),
             positions=input_batch.positions.data_ptr(),
             top_p=float(states.top_p.np[req_idx]),
+            temperature=float(states.temperature.np[req_idx]),
         )
 
     @staticmethod
@@ -246,6 +256,7 @@ class DecodeLaunch:
     # the launch's outputs stand in for V2's per-step copies: the ring slot of the last spec launch, the request row
     # whose copies a vLLM step must sync first, and whether sample_tokens is the launch's own
     ring_slot: int | None = None
+    ring_is_tree: bool = False  # the last spec launch was a tree step: its ring slot holds the accepted path
     stale_row: tuple[int, int] | None = None
     is_own_sample: bool = False
     # the last own-sample launch, whose post_update and host outputs the next launch's OP_PREV applies (a vLLM step or
@@ -274,13 +285,16 @@ class DecodeLaunch:
                 raise RuntimeError(f"the decode megakernel cannot run this engine: {reason}")
 
             proposal = ProposalLaunch.ensure(runner)
-            # the kernel is built for verify steps of NT rows: NT - 1 drafts
-            if proposal is None or proposal.nstep + 1 != NT:
+            # vLLM's verify steps: TREE_FRAME rows (TREE_FRAME - 1 drafts; a tree step's nodes the kernel's own rows)
+            if proposal is None or proposal.nstep + 1 != TREE_FRAME or NT < TREE_FRAME:
                 raise RuntimeError(
-                    f"the decode megakernel runs the verify steps of a DFlash 2 draft of {NT - 1} tokens"
+                    f"the decode megakernel runs the verify steps of a DFlash 2 draft of {TREE_FRAME - 1} tokens"
                 )
             BlackwellNvfp4Extension.load()
+            if TREE_N == NT or TREE_FRAME == NT:
+                BlackwellNvfp4T16Extension.load()
             cls.step = DecodeStep(view, runner.device, proposal)
+            ProposalLaunch.tree = cls.step.tree if TREE_N else None
             cls.topk = TopKLogProbs(runner.device)
             cls.spec_sampler = SpecSampler()
 
@@ -387,7 +401,7 @@ class DecodeLaunch:
             return None, "block copies, structured output or a KV connector"
 
         ((req_id, n),) = scheduler_output.num_scheduled_tokens.items()
-        if n != 1 + len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())) or n > NT:
+        if n != 1 + len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())) or n > TREE_FRAME:
             return (
                 None,
                 f"{n} tokens scheduled ({len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))} drafts)",
@@ -443,9 +457,25 @@ class DecodeLaunch:
         else:
             committed_ptr = None if num_accepted is None else num_accepted.data_ptr() + INT32_BYTES * req_idx
         logits = cls.step.logits[:T]
+        # a tree step (tree/TREE_IFACE.md): its nodes the launch's rows, sampled and drafted in the launch, on the tree
+        # the last proposal (the kernel's) built; else a chain step on the drafts
+        is_tree = bool(TREE_N) and is_booked and ProposalLaunch.has_tree
+        is_tree = is_tree and ProposalLaunch.eligible_in_step(runner, input_batch)
+        # a tree step writes no mamba block-boundary state: a chain step when a block's last token may be committed (the
+        # host's pos an upper bound of the device's by up to TREE_FRAME - 1: block ends in [pos - 7, pos + 8))
+        block, lo = cls.step.block_size, pos - (TREE_FRAME - 1)
+        is_tree = is_tree and block - lo % block > 2 * TREE_FRAME - 1
+        # (debug, PEAR_TREE_PAGE_SAFE=1: a chain step when [P, P + N) may cross a 64-token attention page, which only
+        # changes the splits' rounding order: greedy tree verify matches the chain up to bf16 ties either way)
+        if TREE_PAGE_SAFE:
+            is_tree = is_tree and ATT_PAGE - lo % ATT_PAGE > TREE_N + TREE_FRAME - 2
         spec_inputs = None  # without the spec sampler, vLLM's sampler or rejection sampler runs on the launch's logits
-        if cls.spec_sampler.is_applicable(runner, input_batch, logits):
+        if cls.spec_sampler.is_applicable(runner, input_batch, logits, is_tree):
             spec_inputs = cls.spec_sampler.inputs(runner, input_batch)
+        is_tree = is_tree and spec_inputs is not None
+        prev_path_ptr = None  # (OP_GDNT's replay of the previous block: along its accepted path)
+        if cls.ring_slot is not None and cls.ring_is_tree:
+            prev_path_ptr = cls.step.ss_ring["path"][cls.ring_slot].data_ptr()
 
         # the proposal in the launch, on the spec sampler's tokens (else after the step, its own launch or vLLM's)
         draft_args = None
@@ -453,13 +483,16 @@ class DecodeLaunch:
             step = cls.step
 
             def draft_args(slot: int) -> int:
-                return ProposalLaunch.hosted_args(runner, input_batch, step.aux, step.ss_ring, slot, step.tensors)
+                return ProposalLaunch.hosted_args(
+                    runner, input_batch, step.aux, step.ss_ring, slot, step.tensors, is_tree
+                )
 
+        tree_in = cls.step.tree.clone() if is_tree and TREE_CHECK else None  # (the tree this launch verifies)
         launch_outputs = cls.step.launch(
             token_ptr=runner.input_buffers.input_ids.data_ptr(),
             pos=pos,
             mpos=[pos + delta] * MROPE_SECTIONS,
-            n_tok=T,
+            n_tok=TREE_N if is_tree else T,
             req_idx=req_idx,
             gdnt_first=parity is None,
             gdnt_parity=cls.gdnt_parities[req_id],
@@ -468,14 +501,19 @@ class DecodeLaunch:
             book_req=req_idx if is_booked else None,
             prev_launch=prev_launch,
             draft_args=draft_args,
+            tree_n=TREE_N if is_tree else 0,
+            tree_greedy=is_tree and spec_inputs["temperature"] == 0.0,
+            prev_path_ptr=prev_path_ptr,
         )
         ProposalLaunch.is_fused = draft_args is not None
+        if is_tree and TREE_CHECK and spec_inputs["temperature"] == 0.0:
+            cls.check_tree_step(runner, slot, tree_in, req_idx)
         cls.launches += 1
         launch_log.info(
-            "decode megakernel launch %d: request %s, T %d, position %d, sampler %s, draft %s",
+            "decode megakernel launch %d: request %s, T %s, position %d, sampler %s, draft %s",
             cls.launches,
             req_id,
-            T,
+            f"{TREE_N} (tree)" if is_tree else T,
             pos,
             "in launch" if spec_inputs is not None else "vLLM's",
             "in launch" if draft_args else "vLLM's",
@@ -489,6 +527,7 @@ class DecodeLaunch:
         # a spec launch whose inputs OP_BOOK writes skips V2's draft copies and committed count in sample_tokens: the
         # next launch reads them from the speculator's output and this ring slot
         cls.ring_slot = slot if spec_inputs is not None else None
+        cls.ring_is_tree = is_tree
         cls.is_own_sample = spec_inputs is not None and is_booked
         cls.stale_row = (req_idx, slot) if cls.is_own_sample else None
         runner.execute_model_state = ExecuteModelState(
@@ -501,6 +540,43 @@ class DecodeLaunch:
             ec_connector_output=None,
             routed_experts=None,
         )
+
+    @classmethod
+    def check_tree_step(cls, runner: GPUModelRunner, slot: int, tree_in: torch.Tensor, req_idx: int) -> None:
+        """Debug (PEAR_TREE_CHECK=1, synchronizing): a T = 0 tree step's inputs and outputs against the host's greedy
+        walk over its logits rows: the node tokens fed, the accepted path, the sampled tokens (tree_in: the TreeBuf
+        before the launch, whose draft phase rebuilds it)."""
+        torch.cuda.synchronize()
+        step, n = cls.step, TREE_N
+        tree = tree_in.cpu().numpy()
+        nodes = tree[16 : 16 + 12 * n].reshape(n, 12)
+        tokens = nodes[:, :4].copy().view(np.int32)[:, 0]
+        parents = nodes[:, 4].astype(np.int8)
+        fed = runner.input_buffers.input_ids[:n].cpu().numpy()
+        argmax = step.logits[:n].float().argmax(-1).cpu().numpy()
+        path, u = [0], 0
+        while True:
+            hit = [i for i in range(1, n) if parents[i] == u and tokens[i] == argmax[u]]
+            if not hit:
+                break
+            u = hit[0]
+            path.append(u)
+        want = [int(tokens[i]) for i in path[1:]] + [int(argmax[u])]
+        ns = int(step.ss_ring["num_sampled"][slot])
+        got = step.ss_ring["sampled"][slot, :ns].tolist()
+        got_path = step.ss_ring["path"][slot, :ns].tolist()
+        bad = []
+        if (fed[1:] != tokens[1:]).any():
+            bad.append(f"fed {fed.tolist()} vs tree tokens {tokens.tolist()}")
+        if got != want or got_path != path:
+            bad.append(f"sampled {got} path {got_path}, host walk {want} path {path}")
+        if bad:
+            launch_log.warning("tree check, launch %d: %s (parents %s)", cls.launches, "; ".join(bad), parents.tolist())
+        # each emitted token's top-1 - top-2 logit margin, by its position (the root at P: the first emitted at P + 1)
+        top2 = step.logits[:n].float().topk(2, dim=-1).values.cpu().numpy()
+        margins = [round(float(top2[r, 0] - top2[r, 1]), 3) for r in path]
+        P = int(step.num_computed[req_idx])
+        launch_log.info("tree margins: P %d tokens %s margins %s", P, want, margins)
 
     @classmethod
     def retire_pending(cls, runner: GPUModelRunner, scheduler_output: SchedulerOutput) -> None:

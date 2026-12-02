@@ -48,7 +48,7 @@ SR_BK = 108  # the step's inputs written by the launch (step.cuh BookWord)
 # BookWord: the request's row, whether OP_BOOK writes the step's inputs, the previous launched step, its host flag value
 BK_REQ, BK_ON, BK_PREV, BK_SEQ = 0, 1, 2, 3
 PREV_OUT, PREV_POST = 1, 2  # BK_PREV's bits: the previous launched step's outputs into the host ring, its post_update
-PREV_SLOT_SHIFT, PREV_T_SHIFT, PREV_REQ_SHIFT = 2, 4, 8  # BK_PREV's fields: its ring slot, rows, request row
+PREV_SLOT_SHIFT, PREV_T_SHIFT, PREV_REQ_SHIFT = 2, 4, 12  # BK_PREV's fields: its ring slot, rows, request row
 MAX_ATT_GROUPS = (SR_SS - SR_ATT_BT) // 2
 # SsStepWord: the inputs' device addresses (uint64), the output ring slot, the request's top_p (fp32 bits; 0: the launch
 # leaves the sampling to vLLM)

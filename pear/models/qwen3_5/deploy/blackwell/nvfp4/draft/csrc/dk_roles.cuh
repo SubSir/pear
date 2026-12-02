@@ -13,11 +13,23 @@ static_assert(sizeof(GemvDesc) == sizeof(AttnDesc), "descriptors share a table")
 static_assert(SEL_SS_OFF + sizeof(SelectSmem) <= BBUF_BYTES && SEL_SS_OFF % 128 == 0, "the selector's scratch in the B buffer");
 static_assert(fp4_image_bytes(HID) <= SEL_SS_OFF, "the LM head's operand below the selector's dry run");
 // the selector's lists, then its rows, from the ring's start (the B buffer follows the ring in every host)
+#ifdef MK_DRAFT_B16
+static_assert(SEL_MAX_PARTS * SEL_LIST_BATCH * TOPK * 8 <= NSTAGE * STAGE_STRIDE + SEL_SS_OFF &&
+              SEL_ROW_BATCH * TOPK * SEL_ROW * 2 + SEL_ROW_BATCH * SEL_ROW <= NSTAGE * STAGE_STRIDE + SEL_SS_OFF,
+              "the selector's batched lists and rows");
+#else
 static_assert(SEL_MAX_PARTS * NSTEP * TOPK * 8 <= NSTAGE * STAGE_STRIDE + SEL_SS_OFF &&
               SEL_ROWS * SEL_ROW * 2 + NSTEP * SEL_ROW <= NSTAGE * STAGE_STRIDE + SEL_SS_OFF, "the selector's lists, its rows");
+#endif
 static_assert(fp4_image_bytes(HID) <= BBUF_BYTES, "the LM head's NVFP4 B operand and its scales");
+#ifdef MK_DRAFT_B16
+static_assert(NSTEP * TOPK * 4 * (1 + WG_WARPS) + (NSTEP + 2) * WG_WARPS * 4 <= XCHG_FLOATS * 4 &&
+                  2 * TILE_M * 16 <= XCHG_FLOATS * 4,
+              "32-bit LM head lists and 2-slot E_SILU in the exchange buffer");
+#else
 static_assert(NSTEP * TOPK * 8 * (1 + WG_WARPS) + NSTEP * WG_WARPS * 4 <= XCHG_FLOATS * 4,
               "the LM head's running lists in the exchange buffer");
+#endif
 
 // the role's timestamps of instruction ii (null when off or past MAX_INSTR)
 // (null by a mask: no select against zero; a null tstamp gives an address the mask clears)
@@ -72,9 +84,10 @@ __device__ void op_prep(const Instr& in, const DkArgs& a, WorkerConst& wc, float
   const StepState s = step_state(a);
   if (pt < QB) wc.ids[pt] = query_id(a, s, pt);
   named_sync(BAR_WRK, NWT);
-  // one warp per token: the fp32 sum of the bf16 row's squares, 1 / rms as the compiled norm computes it
+  // one warp per token (for b16: tokens 1..QB-1 are all mask_token, compute anchor + mask once and broadcast)
   const int w = pt >> 5, lane = pt & 31;
-  if (w < QB) {
+#ifdef MK_DRAFT_B16
+  if (w < 2) {
     const uint4* row = reinterpret_cast<const uint4*>(a.tab.embed + (size_t)wc.ids[w] * HID);
     float ss = 0.f;
     for (int i = lane; i < HID / 8; i += 32) {
@@ -90,6 +103,26 @@ __device__ void op_prep(const Instr& in, const DkArgs& a, WorkerConst& wc, float
     if (lane == 0) wc.rstd_emb[w] = rsqrt_tri(div_full(ss, (float)HID) + NORM_EPS);
   }
   named_sync(BAR_WRK, NWT);
+  if (pt >= 2 && pt < QB) wc.rstd_emb[pt] = wc.rstd_emb[1];
+  named_sync(BAR_WRK, NWT);
+#else
+  for (int t = w; t < QB; t += NWRK) {
+    const uint4* row = reinterpret_cast<const uint4*>(a.tab.embed + (size_t)wc.ids[t] * HID);
+    float ss = 0.f;
+    for (int i = lane; i < HID / 8; i += 32) {
+      const uint4 u = __ldg(row + i);
+      const uint32_t uu[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        ss = fmaf(bf16lo(uu[j]), bf16lo(uu[j]), ss);
+        ss = fmaf(bf16hi(uu[j]), bf16hi(uu[j]), ss);
+      }
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) wc.rstd_emb[t] = rsqrt_tri(div_full(ss, (float)HID) + NORM_EPS);
+  }
+  named_sync(BAR_WRK, NWT);
+#endif
 }
 
 // the B rows' 1 / rms for this op (from the producing ops' sums of squares, parity of this launch: fixed point)
@@ -134,38 +167,47 @@ __device__ __forceinline__ void rows_done(const GemvDesc& d, const Smem& sm, uin
 template <int SRC>
 __device__ __forceinline__ void copy_prep(const Instr& in, const GemvDesc& d, const DkArgs& a, const Smem& sm,
                                           WorkerConst& wc, int pt, uint32_t epoch) {
+  constexpr int RPW = QB / NWRK;
   const int wid = pt >> 5, lane = pt & 31;
   const uint32_t h = lane >> 4, b = lane & (HALF - 1), nch = b_slots(in);
   const ChunkSeq cs(in, nch);
   if constexpr (SRC == B_QKV) {
-    const uint32_t ctx_col = sm.tmem + T_CTX + (wid / WG_WARPS) * (CTX_STEPS * CTX_WORDS);  // (the warp's half)
+    const uint32_t ctx_col = sm.tmem + T_CTX + (wid / WG_WARPS) * (CTX_STEPS * RPW * CTX_WORDS);  // (the warp's half)
     if (d.layer == 0) {  // computed (hidden_norm of the fc output, quantized) and cached in TMEM
-      RowIn c = load_ctx(d, a, cs.at(h), wid, b);
       named_sync(BAR_WRK, NWT);
       op_rstd(d, wc, pt, epoch);
       named_sync(BAR_WRK, NWT);
       const Fp4Q f(d.gs);
-      const bool has_ctx = (uint32_t)wid < a.step.n_ctx;
-      const float r_ctx = wc.rstd[QB + wid];
+#pragma unroll
+      for (int rp = 0; rp < RPW; rp++) {
+        const int t = wid + rp * NWRK;
+        const bool has_ctx = (uint32_t)t < a.step.n_ctx;
+        const float r_ctx = wc.rstd[QB + t];
+        RowIn c = load_ctx(d, a, cs.at(h), t, b);
 #pragma unroll 1
-      for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
-        const uint32_t i = i0 + h;
-        const RowIn cn = load_ctx(d, a, cs.at(i + CPS), wid, b);
-        float v[BLK_K];
-        ctx_values(c, has_ctx, r_ctx, v);
-        uint32_t w3[3];
-        ChunkOut::quant16(v, f, w3);
-        tc_st4_u32(ctx_col + (i0 / CPS) * CTX_WORDS, w3[0], w3[1], w3[2], 0u);
-        if (i < nch) ChunkOut(d, sm, i).store(QB + wid, b, w3);
-        c = cn;
+        for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
+          const uint32_t i = i0 + h;
+          const RowIn cn = load_ctx(d, a, cs.at(i + CPS), t, b);
+          float v[BLK_K];
+          ctx_values(c, has_ctx, r_ctx, v);
+          uint32_t w3[3];
+          ChunkOut::quant16(v, f, w3);
+          tc_st4_u32(ctx_col + ((i0 / CPS) * RPW + rp) * CTX_WORDS, w3[0], w3[1], w3[2], 0u);
+          if (i < nch) ChunkOut(d, sm, i).store(QB + t, b, w3);
+          c = cn;
+        }
       }
     } else {  // copied from the TMEM cache
 #pragma unroll 1
       for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
         const uint32_t i = i0 + h;
-        uint32_t cq[CTX_WORDS];
-        tc_ld4_u32(ctx_col + (i0 / CPS) * CTX_WORDS, cq);
-        if (i < nch) ChunkOut(d, sm, i).store(QB + wid, b, {cq[0], cq[1], cq[2]});
+#pragma unroll
+        for (int rp = 0; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          uint32_t cq[CTX_WORDS];
+          tc_ld4_u32(ctx_col + ((i0 / CPS) * RPW + rp) * CTX_WORDS, cq);
+          if (i < nch) ChunkOut(d, sm, i).store(QB + t, b, {cq[0], cq[1], cq[2]});
+        }
       }
     }
   }
@@ -177,6 +219,7 @@ __device__ __forceinline__ void copy_prep(const Instr& in, const GemvDesc& d, co
 template <int SRC>
 __device__ __forceinline__ void prep_operand(const Instr& in, const GemvDesc& d_smem, const DkArgs& a, const Smem& sm,
                                              WorkerConst& wc, int pt, uint32_t epoch, uint16_t& aux_seen) {
+  constexpr int RPW = QB / NWRK;
   const GemvDesc dr = d_smem;  // (registers: the shared copy's fields would be reloaded after every memory clobber)
   const GemvDesc& d = dr;
   const int wid = pt >> 5, lane = pt & 31;
@@ -190,43 +233,48 @@ __device__ __forceinline__ void prep_operand(const Instr& in, const GemvDesc& d_
   if (in.flags & F_XN) return copy_prep<SRC>(in, d, a, sm, wc, pt, epoch);
   // B_QKV's context rows: computed by layer 0 (and cached in TMEM, CTX_WORDS columns per step), copied by the others
   const bool is_ctx_new = SRC == B_QKV && d.layer == 0;
-  RowIn q = load_prep(d, a, wc, cs.at(h), wid, b), c = q;
-  if (is_ctx_new) c = load_ctx(d, a, cs.at(h), wid, b);
   named_sync(BAR_WRK, NWT);
   op_rstd(d, wc, pt, epoch);
   named_sync(BAR_WRK, NWT);
   const Fp4Q f(d.gs);
-  const bool emb = d.xemb, has_ctx = (uint32_t)wid < a.step.n_ctx;
-  const float r = row_rstd(emb, wc, wid), r_ctx = wc.rstd[QB + wid];
-  const uint32_t ctx_col = sm.tmem + T_CTX + (wid / WG_WARPS) * (CTX_STEPS * CTX_WORDS);  // (this warp's half)
+  const bool emb = d.xemb;
+  const uint32_t ctx_col = sm.tmem + T_CTX + (wid / WG_WARPS) * (CTX_STEPS * RPW * CTX_WORDS);  // (this warp's half)
+#pragma unroll
+  for (int rp = 0; rp < RPW; rp++) {
+    const int t = wid + rp * NWRK;
+    const bool has_ctx = (uint32_t)t < a.step.n_ctx;
+    const float r = row_rstd(emb, wc, t), r_ctx = wc.rstd[QB + t];
+    RowIn q = load_prep(d, a, wc, cs.at(h), t, b), c = q;
+    if (is_ctx_new) c = load_ctx(d, a, cs.at(h), t, b);
 #pragma unroll 1
-  for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
-    const uint32_t i = i0 + h;
-    const RowIn qn = load_prep(d, a, wc, cs.at(i + CPS), wid, b);
-    RowIn cn = qn;
-    if (is_ctx_new) cn = load_ctx(d, a, cs.at(i + CPS), wid, b);
-    float v[BLK_K];
-    norm16(q, emb, r, v);
-    if (i < nch) {
-      uint8_t* stg = sm.bbuf + d.stg_off + (i * QB + wid) * STG_ROW + 32 * b;
-      sts128(stg, pack_bf16x8(v)), sts128(stg + 16, pack_bf16x8(v + 8));
-    }
-    if constexpr (SRC == B_QKV) {
-      uint32_t cq[CTX_WORDS] = {0u, 0u, 0u, 0u};
-      const uint32_t col = ctx_col + (i0 / CPS) * CTX_WORDS;
-      if (is_ctx_new) {
-        ctx_values(c, has_ctx, r_ctx, v);
-        uint32_t w3[3];
-        ChunkOut::quant16(v, f, w3);
-        cq[0] = w3[0], cq[1] = w3[1], cq[2] = w3[2];
-        tc_st4_u32(col, cq[0], cq[1], cq[2], 0u);
-      } else {
-        tc_ld4_u32(col, cq);
+    for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
+      const uint32_t i = i0 + h;
+      const RowIn qn = load_prep(d, a, wc, cs.at(i + CPS), t, b);
+      RowIn cn = qn;
+      if (is_ctx_new) cn = load_ctx(d, a, cs.at(i + CPS), t, b);
+      float v[BLK_K];
+      norm16(q, emb, r, v);
+      if (i < nch) {
+        uint8_t* stg = sm.bbuf + d.stg_off + (i * QB + t) * STG_ROW + 32 * b;
+        sts128(stg, pack_bf16x8(v)), sts128(stg + 16, pack_bf16x8(v + 8));
       }
-      if (i < nch) ChunkOut(d, sm, i).store(QB + wid, b, {cq[0], cq[1], cq[2]});
+      if constexpr (SRC == B_QKV) {
+        uint32_t cq[CTX_WORDS] = {0u, 0u, 0u, 0u};
+        const uint32_t col = ctx_col + ((i0 / CPS) * RPW + rp) * CTX_WORDS;
+        if (is_ctx_new) {
+          ctx_values(c, has_ctx, r_ctx, v);
+          uint32_t w3[3];
+          ChunkOut::quant16(v, f, w3);
+          cq[0] = w3[0], cq[1] = w3[1], cq[2] = w3[2];
+          tc_st4_u32(col, cq[0], cq[1], cq[2], 0u);
+        } else {
+          tc_ld4_u32(col, cq);
+        }
+        if (i < nch) ChunkOut(d, sm, i).store(QB + t, b, {cq[0], cq[1], cq[2]});
+      }
+      q = qn;
+      c = cn;
     }
-    q = qn;
-    c = cn;
   }
 }
 // the second phase once the op's coefficients exist: the chunks' coefficients staged at once, then the conv over the
@@ -234,6 +282,7 @@ __device__ __forceinline__ void prep_operand(const Instr& in, const GemvDesc& d_
 // so far), handed back to warpgroup 0 once read
 __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& d_smem, const Smem& sm, int pt, uint32_t conv_n,
                                                uint32_t epoch, const Trace& tr) {
+  constexpr int RPW = QB / NWRK;
   const GemvDesc dr = d_smem;  // (registers: the shared copy's fields would be reloaded after every memory clobber)
   const GemvDesc& d = dr;
   const int wid = pt >> 5, lane = pt & 31;
@@ -241,17 +290,23 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
   const ChunkSeq cs(in, nch);
   const float* coef = reinterpret_cast<const float*>(d.b[BT_COEF]) + (epoch & 1) * COEF_HALF;  // (the launch's sums)
   uint8_t* coefs = sm.bbuf + ist_off(d);
-  // the chunks' coefficients rounded to bf16 into the staging (16-byte piece q is half a group's record: a tap's 8
-  // tokens, 32 bytes of sums; PT_PIECES pieces per thread, their loads in flight together, ahead of the rows' copies)
+  // the chunks' coefficients rounded to bf16 into the staging (16-byte piece q holds 8 tokens of a tap's record)
+  constexpr uint32_t TAP_PIECES = QB / 8;
   constexpr uint32_t PIECES = CONV_REC / 16;
+#ifdef MK_DRAFT_B16
+  constexpr int PT_PIECES = 3;  // 3 * 256 = 768 >= 640 (gate_up 10 ck): single L2 round-trip for all coefs!
+#else
   constexpr int PT_PIECES = 2;  // a thread's pieces per round
+#endif
   const uint32_t npc = nch * PIECES;
   float4 c[PT_PIECES][2];
   auto load = [&](uint32_t q0) {
 #pragma unroll
     for (int u = 0; u < PT_PIECES; u++) {
-      const uint32_t q = q0 + u * NWT, j = q % PIECES, g = cs.at(q / PIECES) * HALF + j / 2;
-      const float4* src = reinterpret_cast<const float4*>(coef + coef_row(0, j & 1, g) * QB);
+      const uint32_t q = q0 + u * NWT, j = q % PIECES;
+      const uint32_t g = cs.at(q / PIECES) * HALF + j / (2 * TAP_PIECES);
+      const uint32_t tap = (j / TAP_PIECES) & 1u, tok0 = (j % TAP_PIECES) * 8u;
+      const float4* src = reinterpret_cast<const float4*>(coef + coef_row(0, tap, g) * QB + tok0);
       if (q < npc) c[u][0] = __ldcg(src), c[u][1] = __ldcg(src + 1);
     }
   };
@@ -265,20 +320,56 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
     }
   };
   load(pt);
-  if (in.flags & F_XN) {  // the projection's normed rows (its counter, the dependency, covers them): this warp's row
+#ifdef MK_DRAFT_B16
+  // Double-buffered 4-chunk (2 * CPS = 32 KB) staging for F_XN: enables qkv PIECES (b_ck=7, QKV_SLOTS=2) and
+  // gate_up BANDS(2) (b_ck=10, slots=1) inside BBUF_BYTES=86016 alongside NSTAGE=6 ring stages.
+  const __nv_bfloat16* xn = reinterpret_cast<const __nv_bfloat16*>(d.b[BT_X]);
+  auto issue_xn = [&](uint32_t c0) {
+    const uint32_t buf = (c0 / CPS) & 1u;
+#pragma unroll
+    for (uint32_t k = 0; k < CPS; k++) {
+      const uint32_t i = c0 + k;
+      if (i < nch) {
+#pragma unroll
+        for (int rp = 0; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          cp_async16(sm.bbuf + d.stg_off + ((buf * CPS + k) * QB + t) * STG_ROW + 16 * lane,
+                     xn + (size_t)t * HID + cs.at(i) * CHUNK_K + 8 * lane);
+        }
+      }
+    }
+    cp_async_commit();
+  };
+  if (in.flags & F_XN) {
+    issue_xn(0);
+    if (CPS < nch) issue_xn(CPS);
+  }
+#else
+  if (in.flags & F_XN) {  // the projection's normed rows (its counter, the dependency, covers them): this warp's rows
     const __nv_bfloat16* xn = reinterpret_cast<const __nv_bfloat16*>(d.b[BT_X]);
 #pragma unroll 1
     for (uint32_t i = 0; i < nch; i++)
-      cp_async16(sm.bbuf + d.stg_off + (i * QB + wid) * STG_ROW + 16 * lane,
-                 xn + (size_t)wid * HID + cs.at(i) * CHUNK_K + 8 * lane);
+#pragma unroll
+      for (int rp = 0; rp < RPW; rp++) {
+        const int t = wid + rp * NWRK;
+        cp_async16(sm.bbuf + d.stg_off + (i * QB + t) * STG_ROW + 16 * lane,
+                   xn + (size_t)t * HID + cs.at(i) * CHUNK_K + 8 * lane);
+      }
     cp_async_commit();
   }
+#endif
   store(pt);
-  // (more than 16 chunks only)
   for (uint32_t q0 = pt + PT_PIECES * NWT; q0 < npc; q0 += PT_PIECES * NWT) load(q0), store(q0);
   const uint32_t r = conv_n & 1;
   if (pt == 0) mbar_wait(&sm.base_full[r], (conv_n >> 1) & 1);
+#ifdef MK_DRAFT_B16
+  if (in.flags & F_XN) {
+    if (CPS < nch) cp_async_wait<1>();
+    else cp_async_wait<0>();
+  }
+#else
   cp_async_wait<0>();
+#endif
   named_sync(BAR_WRK, NWT);
   tc_fence_after();
   const uint32_t tbase = sm.tmem + T_BASE + r * BASE_REGION, last_step = (nch - 1) / CPS;  // (the last step's taps)
@@ -286,13 +377,58 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
   ConvIn conv_in = load_conv(coefs + min(h, nch - 1) * CONV_REC, tbase, wid, b);
 #pragma unroll 1
   for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
+#ifdef MK_DRAFT_B16
+    if (i0 > 0 && (in.flags & F_XN)) {
+      cp_async_wait<0>();
+      named_sync(BAR_WRK, NWT);
+      // All warps finished reading buffer ((i0/CPS - 1) & 1) in previous iter and finished copying current buffer:
+      // issue next prefetch into the freed previous buffer right now (1 barrier per step instead of 2!).
+      if (i0 + CPS < nch) issue_xn(i0 + CPS);
+    }
+#endif
     const uint32_t i = i0 + h;
     const ConvIn next_conv_in = load_conv(coefs + min(i + CPS, nch - 1) * CONV_REC,
                                           tbase + min((i0 + CPS) / CPS, last_step) * BASE_WORDS, wid, b);
     if (i < nch) {
+#ifdef MK_DRAFT_B16
+      const uint32_t stg_idx = (in.flags & F_XN) ? (((i0 / CPS) & 1u) * CPS + h) : i;
+      const uint8_t* stg_i = sm.bbuf + d.stg_off + stg_idx * (QB * STG_ROW);
+#else
+      const uint8_t* stg_i = sm.bbuf + d.stg_off + i * (QB * STG_ROW);
+#endif
       float v[BLK_K];
-      conv_values(conv_in, sm.bbuf + d.stg_off + i * (QB * STG_ROW), wid, b, v);
+#ifdef MK_DRAFT_B16
+      float b0[BLK_K], b1[BLK_K];
+      const uint32_t* bw = conv_in.base;
+      bf16x8(make_uint4(bw[0], bw[1], bw[2], bw[3]), b0), bf16x8(make_uint4(bw[4], bw[5], bw[6], bw[7]), b0 + 8);
+      bf16x8(make_uint4(bw[8], bw[9], bw[10], bw[11]), b1), bf16x8(make_uint4(bw[12], bw[13], bw[14], bw[15]), b1 + 8);
+      conv_values_with_base(b0, b1, conv_in.c, stg_i, wid, b, v);
       ChunkOut(d, sm, i).put(wid, b, v, f);
+      if constexpr (RPW > 1) {
+        const uint8_t* rec = coefs + i * CONV_REC + b * (2 * QB * 2);
+#pragma unroll
+        for (int rp = 1; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          const uint32_t c_packed = lds16(rec + 2 * t) | (lds16(rec + 2 * (QB + t)) << 16);
+          conv_values_with_base(b0, b1, c_packed, stg_i, t, b, v);
+          ChunkOut(d, sm, i).put(t, b, v, f);
+        }
+      }
+#else
+      conv_values(conv_in, stg_i, wid, b, v);
+      ChunkOut(d, sm, i).put(wid, b, v, f);
+      if constexpr (RPW > 1) {
+        const uint8_t* rec = coefs + i * CONV_REC + b * (2 * QB * 2);
+#pragma unroll
+        for (int rp = 1; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          ConvIn ci = conv_in;
+          ci.c = lds16(rec + 2 * t) | (lds16(rec + 2 * (QB + t)) << 16);
+          conv_values(ci, stg_i, t, b, v);
+          ChunkOut(d, sm, i).put(t, b, v, f);
+        }
+      }
+#endif
     }
     rows_done(d, sm, i0, nch, lane);
     conv_in = next_conv_in;
@@ -314,6 +450,7 @@ constexpr int TS_WRK_PREP = 6;    // the next GEMV's first phase done
 template <int SRC>
 __device__ __forceinline__ void build_operand(const Instr& in, const GemvDesc& d_smem, const DkArgs& a, const Smem& sm,
                                               WorkerConst& wc, int pt, uint32_t epoch, const Trace& tr) {
+  constexpr int RPW = QB / NWRK;
   // the descriptor in registers (the fields used): through the shared copy, every field would be reloaded after each
   // copy's or store's memory clobber; the chunks by one rotation instead of a division each
   const GemvDesc dr = d_smem;
@@ -322,19 +459,86 @@ __device__ __forceinline__ void build_operand(const Instr& in, const GemvDesc& d
   const int wid = pt >> 5, lane = pt & 31;
   const uint32_t h = lane >> 4, b = lane & (HALF - 1);
   const uint32_t nch = min((uint32_t)in.kbw, in.r1 - in.r0), nb = ist_n(d);
-  uint8_t* stage = sm.bbuf + ist_off(d) + wid * in_row<SRC>();  // this warp's row of the batch's first chunk
-  constexpr uint32_t CH = QB * in_row<SRC>();                    // a chunk's rows
+  uint8_t* stage_base = sm.bbuf + ist_off(d);
+  constexpr uint32_t CH = QB * in_row<SRC>();  // a chunk's rows
+#ifdef MK_DRAFT_B16
+  // Overlapped per-chunk cp_async ring for B_COPY (down: nb=4, nch=23; o: nb=6, nch=6): eliminates 8 serial batch
+  // waits on down and cuts startup latency on o without adding code bloat/stack pressure to B_AUX / B_NORM / B_FINAL.
+  if constexpr (SRC == B_COPY) {
+    if (nb >= 3) {
+      const uint32_t ring_n = min(nb, 4u);
+      const uint32_t pre = min(ring_n, nch);
+#pragma unroll 1
+      for (uint32_t i = 0; i < pre; i++) {
+#pragma unroll
+        for (int rp = 0; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          stage_row<SRC>(d, a, wc, cs.at(i), t, lane, stage_base + i * CH + t * in_row<SRC>());
+        }
+        cp_async_commit();
+      }
+      if (pt == 0) tr.stamp(TS_WRK_COPIES);
+      const Fp4Q f(d.gs);
+      uint32_t issued = pre;
+#pragma unroll 1
+      for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
+        if (pt == 0 && (i0 == 0 || i0 + CPS >= nch)) tr.stamp(i0 == 0 ? TS_WRK_HEAD : TS_WRK_TAIL);
+        const uint32_t done_after = min(i0 + CPS, nch);
+        const uint32_t rem = issued - done_after;
+        if (rem >= 2) cp_async_wait<2>();
+        else if (rem == 1) cp_async_wait<1>();
+        else cp_async_wait<0>();
+        __syncwarp();
+        const uint32_t i = i0 + h;
+        if (i < nch) {
+          const uint32_t slot = ring_n == 4u ? (i & 3u) : (i % 3u);
+#pragma unroll
+          for (int rp = 0; rp < RPW; rp++) {
+            const int t = wid + rp * NWRK;
+            float v[BLK_K];
+            row_values<SRC>(a, staged_row<SRC>(d, cs.at(i), stage_base + slot * CH + t * in_row<SRC>(), b, false), t, false, 0.f, v);
+            ChunkOut(d, sm, i).put(t, b, v, f);
+          }
+        }
+        rows_done(d, sm, i0, nch, lane);
+        if (issued < nch) {
+          __syncwarp();
+          const uint32_t to_issue = min(nch - issued, done_after - i0);
+          for (uint32_t u = 0; u < to_issue; u++) {
+            const uint32_t ci = issued++;
+            const uint32_t slot = ring_n == 4u ? (ci & 3u) : (ci % 3u);
+#pragma unroll
+            for (int rp = 0; rp < RPW; rp++) {
+              const int t = wid + rp * NWRK;
+              stage_row<SRC>(d, a, wc, cs.at(ci), t, lane, stage_base + slot * CH + t * in_row<SRC>());
+            }
+            cp_async_commit();
+          }
+        }
+      }
+      return;
+    }
+  }
+#endif
 #pragma unroll 1
   for (uint32_t i = 0; i < min(nb, nch); i++)
-    stage_row<SRC>(d, a, wc, cs.at(i), wid, lane, stage + i * CH);
+#pragma unroll
+    for (int rp = 0; rp < RPW; rp++) {
+      const int t = wid + rp * NWRK;
+      stage_row<SRC>(d, a, wc, cs.at(i), t, lane, stage_base + i * CH + t * in_row<SRC>());
+    }
   cp_async_commit();
   op_rstd(d, wc, pt, epoch);
   named_sync(BAR_WRK, NWT);
   if (pt == 0) tr.stamp(TS_WRK_COPIES);
   const Fp4Q f(d.gs);
   const bool emb = d.xemb;
-  const int tok = row_token<SRC>(a, wid);
-  const float r = (SRC == B_NORM || SRC == B_FINAL) && tok >= 0 ? row_rstd(emb, wc, tok) : 0.f;
+  float r_arr[RPW];
+#pragma unroll
+  for (int rp = 0; rp < RPW; rp++) {
+    const int tok = row_token<SRC>(a, wid + rp * NWRK);
+    r_arr[rp] = (SRC == B_NORM || SRC == B_FINAL) && tok >= 0 ? row_rstd(emb, wc, tok) : 0.f;
+  }
   __nv_bfloat16* xn_out =
       SRC == B_NORM && (in.flags & F_XN) ? reinterpret_cast<__nv_bfloat16*>(d.b[BT_XN_OUT]) : nullptr;
 #pragma unroll 1
@@ -343,7 +547,11 @@ __device__ __forceinline__ void build_operand(const Instr& in, const GemvDesc& d
     if (b0) {  // (the warp's own rows: it has read the previous batch)
 #pragma unroll 1
       for (uint32_t i = b0; i < b1; i++)
-        stage_row<SRC>(d, a, wc, cs.at(i), wid, lane, stage + (i - b0) * CH);
+#pragma unroll
+        for (int rp = 0; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          stage_row<SRC>(d, a, wc, cs.at(i), t, lane, stage_base + (i - b0) * CH + t * in_row<SRC>());
+        }
       cp_async_commit();
     }
     cp_async_wait<0>();
@@ -353,12 +561,16 @@ __device__ __forceinline__ void build_operand(const Instr& in, const GemvDesc& d
       if (pt == 0 && (i0 == 0 || i0 + CPS >= nch)) tr.stamp(i0 == 0 ? TS_WRK_HEAD : TS_WRK_TAIL);
       const uint32_t i = i0 + h;
       if (i < b1) {
-        float v[BLK_K];
-        row_values<SRC>(a, staged_row<SRC>(stage + (i - b0) * CH, b, emb), wid, emb, r, v);
-        ChunkOut(d, sm, i).put(wid, b, v, f);
-        if (SRC == B_NORM && xn_out) {  // (the next two-phase GEMV's first phase copies these)
-          uint4* o = reinterpret_cast<uint4*>(xn_out + (size_t)wid * HID + cs.at(i) * CHUNK_K + BLK_K * b);
-          __stcg(o, pack_bf16x8(v)), __stcg(o + 1, pack_bf16x8(v + 8));
+#pragma unroll
+        for (int rp = 0; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          float v[BLK_K];
+          row_values<SRC>(a, staged_row<SRC>(d, cs.at(i), stage_base + (i - b0) * CH + t * in_row<SRC>(), b, emb), t, emb, r_arr[rp], v);
+          ChunkOut(d, sm, i).put(t, b, v, f);
+          if (SRC == B_NORM && xn_out) {  // (the next two-phase GEMV's first phase copies these)
+            uint4* o = reinterpret_cast<uint4*>(xn_out + (size_t)t * HID + cs.at(i) * CHUNK_K + BLK_K * b);
+            __stcg(o, pack_bf16x8(v)), __stcg(o + 1, pack_bf16x8(v + 8));
+          }
         }
       }
       rows_done(d, sm, i0, b1, lane);
@@ -435,6 +647,25 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
   const GemvDesc dr = d_smem;  // (registers: the shared copy's fields would be reloaded after every memory clobber)
   const GemvDesc& d = dr;
   const int lane = ept & 31;
+#ifdef MK_DRAFT_B16
+  // E_LOGITS: 32-bit order-preserving local keys in shared run32[NSTEP][TOPK] + cand32[NSTEP][WG_WARPS][TOPK] +
+  // ncand + 2-slot wh (5072 B total, 2x smaller & 2x fewer shuffles than 64-bit); converted to exact 64-bit keys once
+  // at the end of lm_head.
+  uint32_t* run32 = reinterpret_cast<uint32_t*>(sm.xchg);
+  uint32_t* cand32 = run32 + NSTEP * TOPK;
+  uint32_t* ncand = cand32 + NSTEP * WG_WARPS * TOPK;
+  uint32_t c0_id = 0u, c1_id = 0u, d0 = 0u;
+  if (d.epi == E_LOGITS) {
+    const uint32_t chunk = a.tab.topk_chunk;
+    const uint32_t id_min = (in.r0 / in.kbw) * TILE_M;
+    const uint32_t c0 = id_min / chunk;
+    c0_id = c0 * chunk;
+    c1_id = c0_id + chunk;
+    d0 = (id_min - c0_id) >> 10;
+    for (int i = ept; i < NSTEP * TOPK; i += NEPI) run32[i] = 0u;
+    named_sync(BAR_EPI, NEPI);
+  }
+#else
   // E_LOGITS: the SM's running top-16 lists in the exchange buffer, then its candidate lists of the tile's warps
   uint64_t* run = reinterpret_cast<uint64_t*>(sm.xchg);
   uint64_t* cand = run + NSTEP * TOPK;
@@ -443,6 +674,7 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     for (int i = ept; i < NSTEP * TOPK; i += NEPI) run[i] = KEY_NONE;
     named_sync(BAR_EPI, NEPI);
   }
+#endif
   if (d.epi == E_RESID) {  // the finisher's inputs are loaded ahead: the op's dependencies first
     if (ept == 0) {
       if (in.dep != NO_CTR) wait_counter(a.counters + in.dep, ctr_target(a, in.dep, epoch));
@@ -456,7 +688,9 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     const uint32_t n = ord.seg(k, in.kbw), mt = ord.at(k) / in.kbw;
     const bool is_last_seg = k + n == ord.len() && ept == 0;  // profiling: the last segment's points
     if (ept == 0) tr.at(k);
+#ifndef MK_DRAFT_B16
     const FinIn fin_in = load_fin(d, mt, ept, sm, a, epoch);
+#endif
     const PartSlot ps = part_slot(d, in, mt);
     mbar_wait(&sm.dfull[seg.slot], seg.phase);
     if (is_last_seg) tr.stamp(TS_EPI_ACC);
@@ -468,22 +702,35 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     if (lane == 0) mbar_arrive(&sm.dempty[seg.slot]);
     if (d.kind == KIND_NVFP4 && d.epi != E_LOGITS) {  // (the LM head's logits apply alpha to the tile's sums)
 #pragma unroll
-      for (int i = 0; i < N; i++) v[i] *= d.alpha;
+      for (int i = 0; i < N; i += 2) dk_mul2(v[i], v[i + 1], d.alpha, d.alpha);
     }
-    // (no reduction round for qkv: the attention items sum its slots)
-    const bool is_qkv_part = N == NB && d.epi == E_QKV;
+    // (no reduction round for qkv: the attention items sum its slots; if constexpr avoids instantiating reduce_part<NB>)
     if constexpr (N == NB) {
-      if (is_qkv_part) qkv_part(d, mt, ept, v, epoch, in.r0 <= mt * in.kbw, ps.slot);
-    }
-    const bool is_finisher = !is_qkv_part && reduce_part<N>(d, ps, mt, ept, v, sm);
-    if (is_last_seg) tr.stamp(is_finisher || is_qkv_part ? TS_EPI_SUMS : TS_EPI_PART);
-    if (is_finisher) {
-      if constexpr (N == QB) {
+#ifdef MK_DRAFT_B16
+      qkv_part(d, mt, ept, v, epoch, in.r0 <= mt * in.kbw, ps.slot, (uint32_t)QB + a.step.n_ctx);
+#else
+      qkv_part(d, mt, ept, v, epoch, in.r0 <= mt * in.kbw, ps.slot);
+#endif
+      if (is_last_seg) tr.stamp(TS_EPI_SUMS);
+    } else {
+      const bool is_finisher = reduce_part<N>(d, ps, mt, ept, v, sm);
+      if (is_last_seg) tr.stamp(is_finisher ? TS_EPI_SUMS : TS_EPI_PART);
+      if (is_finisher) {
         switch (d.epi) {
           case E_FC: finish_fc<N>(d, mt, ept, v, sm, epoch); break;
-          case E_RESID: finish_resid(d, mt, ept, v, sm, fin_in, epoch); break;
-          case E_SILU: finish_silu(d, mt, ept, v, sm); break;
+          case E_RESID: {
+#ifdef MK_DRAFT_B16
+            const FinIn fin_in = load_fin(d, mt, ept, sm, a, epoch);
+#endif
+            finish_resid(d, mt, ept, v, sm, fin_in, epoch);
+            break;
+          }
+          case E_SILU: finish_silu(d, mt, ept, v, sm, nseg); break;
+#ifdef MK_DRAFT_B16
+          case E_LOGITS: finish_logits_b16(d, mt, ept, v, run32, cand32, ncand, c0_id, c1_id, d0, a.tab.nstep, nseg); break;
+#else
           case E_LOGITS: finish_logits(d, mt, ept, v, sm, run, cand, ncand, a.tab.topk_chunk, a.tab.nstep); break;
+#endif
           case E_COEF: finish_coef(d, mt, ept, v, epoch); break;
           default: finish_bf16<N>(d, mt, ept, v); break;
         }
@@ -495,9 +742,28 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     nseg++;
   }
   if (ept == 0) tr.put(TS_EPI_NSEG, nseg);
-  if (d.epi == E_LOGITS) {  // this SM's lists: part [instruction][NSTEP][TOPK]
+  if (d.epi == E_LOGITS) {  // this SM's lists: [NSTEP][n_part][TOPK] for b16, [n_part][NSTEP][TOPK] for b8
+#ifdef MK_DRAFT_B16
+    const uint32_t chunk = a.tab.topk_chunk;
+    for (int i = ept; i < NSTEP * TOPK; i += NEPI) {
+      const uint32_t k32 = run32[i];
+      uint64_t k64 = KEY_NONE;
+      if (k32 != 0u) {
+        const uint32_t bo = k32 >> 16;
+        const uint32_t lrank = 0xFFFFu ^ (k32 & 0xFFFFu);
+        const uint32_t c_rel = lrank >> 13;
+        const uint32_t l_mod = (lrank >> 3) & 1023u;
+        const uint32_t d_rel = lrank & 7u;
+        const uint32_t id = (c_rel ? c1_id : c0_id) + (((c_rel ? 0u : d0) + d_rel) << 10) + l_mod;
+        k64 = ((uint64_t)bo << 32) | ~tie_rank(id, chunk);
+      }
+      const int s = i / TOPK, k = i % TOPK;
+      __stcg(reinterpret_cast<uint64_t*>(d.e[ET_PARTS]) + ((size_t)s * TOPK + k) * gridDim.x + in.tile, k64);
+    }
+#else
     uint64_t* part = reinterpret_cast<uint64_t*>(d.e[ET_PARTS]) + (size_t)in.tile * NSTEP * TOPK;
     for (int i = ept; i < NSTEP * TOPK; i += NEPI) __stcg(part + i, run[i]);
+#endif
   }
 }
 
@@ -515,6 +781,10 @@ struct DraftShared {
   AttnSmem att;
   uint64_t bbar[BBUF_CHUNKS];  // a B chunk built (every worker warp's rows)
   uint64_t base_bar[BASE_BARS];
+#ifdef MK_DRAFT_RING7
+  uint64_t ring_full[NSTAGE];
+  uint64_t ring_empty[NSTAGE];
+#endif
   uint32_t eflag;
   volatile uint32_t prod_n, wrk_gemv;
   __device__ __forceinline__ void bind(Smem& sm) {
@@ -539,6 +809,12 @@ struct DraftShared {
       mbar_init(&base_bar[b], WG_WARPS);
       mbar_init(&base_bar[N_BASE + b], NWRK);
     }
+#ifdef MK_DRAFT_RING7
+    for (int j = t; j < NSTAGE; j += nt) {
+      mbar_init(&ring_full[j], 1);
+      mbar_init(&ring_empty[j], 1);
+    }
+#endif
     if (t == 0) wrk_gemv = 0, prod_n = 0;
   }
 };
