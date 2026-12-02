@@ -5,6 +5,8 @@ from enum import IntEnum
 
 import torch
 
+from pear.models.qwen3_5.deploy.blackwell.nvfp4.extension import B_NT as BUILD_B_NT
+
 # the packed layouts of csrc/: Instr (step.cuh) and the 256-byte descriptors OpDesc (megakernel.cu), AttnDesc
 # (attention.cuh)
 INSTR = struct.Struct("<4H6I")
@@ -40,7 +42,7 @@ TILE_ROWS = 128  # weight rows per M tile (MMA M); a paired tile holds 64 gate a
 STG_BYTES = 40960  # the kernel's prologue staging buffer (bytes)
 K_NORM = 5120  # the hidden size: the RMSNorm prologues' length (megakernel.cu K_NORM)
 NVFP4_BLOCK = 16  # values per NVFP4 scale
-B_NT = 16  # the GEMV width: B rows, the MMAs' N (common.cuh B_NT)
+B_NT = BUILD_B_NT  # the GEMV width: B rows, the MMAs' N (common.cuh B_NT; 8 for the b8 draft's chain, else 16)
 SS_CHUNK_ELEMS = LP_CHUNK_ELEMS * (2 if B_NT >= 16 else 1)  # megakernel.cu SS_CHUNK_VECS: the spec sampler's chunk
 NT = B_NT  # token rows of every activation (megakernel.cu NT): the step's T <= NT tokens, then unused rows
 SB = 8  # the per-token code's sub-block rows (megakernel.cu SB)
