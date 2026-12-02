@@ -22,8 +22,14 @@ static_assert(SEL_MAX_PARTS * NSTEP * TOPK * 8 <= NSTAGE * STAGE_STRIDE + SEL_SS
               SEL_ROWS * SEL_ROW * 2 + NSTEP * SEL_ROW <= NSTAGE * STAGE_STRIDE + SEL_SS_OFF, "the selector's lists, its rows");
 #endif
 static_assert(fp4_image_bytes(HID) <= BBUF_BYTES, "the LM head's NVFP4 B operand and its scales");
+#ifdef MK_DRAFT_B16
+static_assert(NSTEP * TOPK * 4 * (1 + WG_WARPS) + (NSTEP + 2) * WG_WARPS * 4 <= XCHG_FLOATS * 4 &&
+                  2 * TILE_M * 16 <= XCHG_FLOATS * 4,
+              "32-bit LM head lists and 2-slot E_SILU in the exchange buffer");
+#else
 static_assert(NSTEP * TOPK * 8 * (1 + WG_WARPS) + NSTEP * WG_WARPS * 4 <= XCHG_FLOATS * 4,
               "the LM head's running lists in the exchange buffer");
+#endif
 
 // the role's timestamps of instruction ii (null when off or past MAX_INSTR)
 // (null by a mask: no select against zero; a null tstamp gives an address the mask clears)
@@ -287,7 +293,11 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
   // the chunks' coefficients rounded to bf16 into the staging (16-byte piece q holds 8 tokens of a tap's record)
   constexpr uint32_t TAP_PIECES = QB / 8;
   constexpr uint32_t PIECES = CONV_REC / 16;
+#ifdef MK_DRAFT_B16
+  constexpr int PT_PIECES = 3;  // 3 * 256 = 768 >= 640 (gate_up 10 ck): single L2 round-trip for all coefs!
+#else
   constexpr int PT_PIECES = 2;  // a thread's pieces per round
+#endif
   const uint32_t npc = nch * PIECES;
   float4 c[PT_PIECES][2];
   auto load = [&](uint32_t q0) {
@@ -369,9 +379,11 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
   for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
 #ifdef MK_DRAFT_B16
     if (i0 > 0 && (in.flags & F_XN)) {
-      if (i0 + CPS < nch) cp_async_wait<1>();
-      else cp_async_wait<0>();
+      cp_async_wait<0>();
       named_sync(BAR_WRK, NWT);
+      // All warps finished reading buffer ((i0/CPS - 1) & 1) in previous iter and finished copying current buffer:
+      // issue next prefetch into the freed previous buffer right now (1 barrier per step instead of 2!).
+      if (i0 + CPS < nch) issue_xn(i0 + CPS);
     }
 #endif
     const uint32_t i = i0 + h;
@@ -385,6 +397,24 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
       const uint8_t* stg_i = sm.bbuf + d.stg_off + i * (QB * STG_ROW);
 #endif
       float v[BLK_K];
+#ifdef MK_DRAFT_B16
+      float b0[BLK_K], b1[BLK_K];
+      const uint32_t* bw = conv_in.base;
+      bf16x8(make_uint4(bw[0], bw[1], bw[2], bw[3]), b0), bf16x8(make_uint4(bw[4], bw[5], bw[6], bw[7]), b0 + 8);
+      bf16x8(make_uint4(bw[8], bw[9], bw[10], bw[11]), b1), bf16x8(make_uint4(bw[12], bw[13], bw[14], bw[15]), b1 + 8);
+      conv_values_with_base(b0, b1, conv_in.c, stg_i, wid, b, v);
+      ChunkOut(d, sm, i).put(wid, b, v, f);
+      if constexpr (RPW > 1) {
+        const uint8_t* rec = coefs + i * CONV_REC + b * (2 * QB * 2);
+#pragma unroll
+        for (int rp = 1; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          const uint32_t c_packed = lds16(rec + 2 * t) | (lds16(rec + 2 * (QB + t)) << 16);
+          conv_values_with_base(b0, b1, c_packed, stg_i, t, b, v);
+          ChunkOut(d, sm, i).put(t, b, v, f);
+        }
+      }
+#else
       conv_values(conv_in, stg_i, wid, b, v);
       ChunkOut(d, sm, i).put(wid, b, v, f);
       if constexpr (RPW > 1) {
@@ -398,14 +428,9 @@ __device__ __forceinline__ void finish_operand(const Instr& in, const GemvDesc& 
           ChunkOut(d, sm, i).put(t, b, v, f);
         }
       }
+#endif
     }
     rows_done(d, sm, i0, nch, lane);
-#ifdef MK_DRAFT_B16
-    if ((in.flags & F_XN) && i0 + 2 * CPS < nch) {
-      named_sync(BAR_WRK, NWT);
-      issue_xn(i0 + 2 * CPS);
-    }
-#endif
     conv_in = next_conv_in;
   }
   tc_fence_before();
@@ -436,6 +461,65 @@ __device__ __forceinline__ void build_operand(const Instr& in, const GemvDesc& d
   const uint32_t nch = min((uint32_t)in.kbw, in.r1 - in.r0), nb = ist_n(d);
   uint8_t* stage_base = sm.bbuf + ist_off(d);
   constexpr uint32_t CH = QB * in_row<SRC>();  // a chunk's rows
+#ifdef MK_DRAFT_B16
+  // Overlapped per-chunk cp_async ring for B_COPY (down: nb=4, nch=23; o: nb=6, nch=6): eliminates 8 serial batch
+  // waits on down and cuts startup latency on o without adding code bloat/stack pressure to B_AUX / B_NORM / B_FINAL.
+  if constexpr (SRC == B_COPY) {
+    if (nb >= 3) {
+      const uint32_t ring_n = min(nb, 4u);
+      const uint32_t pre = min(ring_n, nch);
+#pragma unroll 1
+      for (uint32_t i = 0; i < pre; i++) {
+#pragma unroll
+        for (int rp = 0; rp < RPW; rp++) {
+          const int t = wid + rp * NWRK;
+          stage_row<SRC>(d, a, wc, cs.at(i), t, lane, stage_base + i * CH + t * in_row<SRC>());
+        }
+        cp_async_commit();
+      }
+      if (pt == 0) tr.stamp(TS_WRK_COPIES);
+      const Fp4Q f(d.gs);
+      uint32_t issued = pre;
+#pragma unroll 1
+      for (uint32_t i0 = 0; i0 < nch; i0 += CPS) {
+        if (pt == 0 && (i0 == 0 || i0 + CPS >= nch)) tr.stamp(i0 == 0 ? TS_WRK_HEAD : TS_WRK_TAIL);
+        const uint32_t done_after = min(i0 + CPS, nch);
+        const uint32_t rem = issued - done_after;
+        if (rem >= 2) cp_async_wait<2>();
+        else if (rem == 1) cp_async_wait<1>();
+        else cp_async_wait<0>();
+        __syncwarp();
+        const uint32_t i = i0 + h;
+        if (i < nch) {
+          const uint32_t slot = ring_n == 4u ? (i & 3u) : (i % 3u);
+#pragma unroll
+          for (int rp = 0; rp < RPW; rp++) {
+            const int t = wid + rp * NWRK;
+            float v[BLK_K];
+            row_values<SRC>(a, staged_row<SRC>(d, cs.at(i), stage_base + slot * CH + t * in_row<SRC>(), b, false), t, false, 0.f, v);
+            ChunkOut(d, sm, i).put(t, b, v, f);
+          }
+        }
+        rows_done(d, sm, i0, nch, lane);
+        if (issued < nch) {
+          __syncwarp();
+          const uint32_t to_issue = min(nch - issued, done_after - i0);
+          for (uint32_t u = 0; u < to_issue; u++) {
+            const uint32_t ci = issued++;
+            const uint32_t slot = ring_n == 4u ? (ci & 3u) : (ci % 3u);
+#pragma unroll
+            for (int rp = 0; rp < RPW; rp++) {
+              const int t = wid + rp * NWRK;
+              stage_row<SRC>(d, a, wc, cs.at(ci), t, lane, stage_base + slot * CH + t * in_row<SRC>());
+            }
+            cp_async_commit();
+          }
+        }
+      }
+      return;
+    }
+  }
+#endif
 #pragma unroll 1
   for (uint32_t i = 0; i < min(nb, nch); i++)
 #pragma unroll
@@ -481,7 +565,7 @@ __device__ __forceinline__ void build_operand(const Instr& in, const GemvDesc& d
         for (int rp = 0; rp < RPW; rp++) {
           const int t = wid + rp * NWRK;
           float v[BLK_K];
-          row_values<SRC>(a, staged_row<SRC>(stage_base + (i - b0) * CH + t * in_row<SRC>(), b, emb), t, emb, r_arr[rp], v);
+          row_values<SRC>(a, staged_row<SRC>(d, cs.at(i), stage_base + (i - b0) * CH + t * in_row<SRC>(), b, emb), t, emb, r_arr[rp], v);
           ChunkOut(d, sm, i).put(t, b, v, f);
           if (SRC == B_NORM && xn_out) {  // (the next two-phase GEMV's first phase copies these)
             uint4* o = reinterpret_cast<uint4*>(xn_out + (size_t)t * HID + cs.at(i) * CHUNK_K + BLK_K * b);
@@ -563,6 +647,25 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
   const GemvDesc dr = d_smem;  // (registers: the shared copy's fields would be reloaded after every memory clobber)
   const GemvDesc& d = dr;
   const int lane = ept & 31;
+#ifdef MK_DRAFT_B16
+  // E_LOGITS: 32-bit order-preserving local keys in shared run32[NSTEP][TOPK] + cand32[NSTEP][WG_WARPS][TOPK] +
+  // ncand + 2-slot wh (5072 B total, 2x smaller & 2x fewer shuffles than 64-bit); converted to exact 64-bit keys once
+  // at the end of lm_head.
+  uint32_t* run32 = reinterpret_cast<uint32_t*>(sm.xchg);
+  uint32_t* cand32 = run32 + NSTEP * TOPK;
+  uint32_t* ncand = cand32 + NSTEP * WG_WARPS * TOPK;
+  uint32_t c0_id = 0u, c1_id = 0u, d0 = 0u;
+  if (d.epi == E_LOGITS) {
+    const uint32_t chunk = a.tab.topk_chunk;
+    const uint32_t id_min = (in.r0 / in.kbw) * TILE_M;
+    const uint32_t c0 = id_min / chunk;
+    c0_id = c0 * chunk;
+    c1_id = c0_id + chunk;
+    d0 = (id_min - c0_id) >> 10;
+    for (int i = ept; i < NSTEP * TOPK; i += NEPI) run32[i] = 0u;
+    named_sync(BAR_EPI, NEPI);
+  }
+#else
   // E_LOGITS: the SM's running top-16 lists in the exchange buffer, then its candidate lists of the tile's warps
   uint64_t* run = reinterpret_cast<uint64_t*>(sm.xchg);
   uint64_t* cand = run + NSTEP * TOPK;
@@ -571,6 +674,7 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     for (int i = ept; i < NSTEP * TOPK; i += NEPI) run[i] = KEY_NONE;
     named_sync(BAR_EPI, NEPI);
   }
+#endif
   if (d.epi == E_RESID) {  // the finisher's inputs are loaded ahead: the op's dependencies first
     if (ept == 0) {
       if (in.dep != NO_CTR) wait_counter(a.counters + in.dep, ctr_target(a, in.dep, epoch));
@@ -584,7 +688,9 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     const uint32_t n = ord.seg(k, in.kbw), mt = ord.at(k) / in.kbw;
     const bool is_last_seg = k + n == ord.len() && ept == 0;  // profiling: the last segment's points
     if (ept == 0) tr.at(k);
+#ifndef MK_DRAFT_B16
     const FinIn fin_in = load_fin(d, mt, ept, sm, a, epoch);
+#endif
     const PartSlot ps = part_slot(d, in, mt);
     mbar_wait(&sm.dfull[seg.slot], seg.phase);
     if (is_last_seg) tr.stamp(TS_EPI_ACC);
@@ -600,7 +706,11 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
     }
     // (no reduction round for qkv: the attention items sum its slots; if constexpr avoids instantiating reduce_part<NB>)
     if constexpr (N == NB) {
+#ifdef MK_DRAFT_B16
+      qkv_part(d, mt, ept, v, epoch, in.r0 <= mt * in.kbw, ps.slot, (uint32_t)QB + a.step.n_ctx);
+#else
       qkv_part(d, mt, ept, v, epoch, in.r0 <= mt * in.kbw, ps.slot);
+#endif
       if (is_last_seg) tr.stamp(TS_EPI_SUMS);
     } else {
       const bool is_finisher = reduce_part<N>(d, ps, mt, ept, v, sm);
@@ -608,9 +718,19 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
       if (is_finisher) {
         switch (d.epi) {
           case E_FC: finish_fc<N>(d, mt, ept, v, sm, epoch); break;
-          case E_RESID: finish_resid(d, mt, ept, v, sm, fin_in, epoch); break;
-          case E_SILU: finish_silu(d, mt, ept, v, sm); break;
-          case E_LOGITS: finish_logits(d, mt, ept, v, sm, run, cand, ncand, a.tab.topk_chunk, a.tab.nstep, nseg); break;
+          case E_RESID: {
+#ifdef MK_DRAFT_B16
+            const FinIn fin_in = load_fin(d, mt, ept, sm, a, epoch);
+#endif
+            finish_resid(d, mt, ept, v, sm, fin_in, epoch);
+            break;
+          }
+          case E_SILU: finish_silu(d, mt, ept, v, sm, nseg); break;
+#ifdef MK_DRAFT_B16
+          case E_LOGITS: finish_logits_b16(d, mt, ept, v, run32, cand32, ncand, c0_id, c1_id, d0, a.tab.nstep, nseg); break;
+#else
+          case E_LOGITS: finish_logits(d, mt, ept, v, sm, run, cand, ncand, a.tab.topk_chunk, a.tab.nstep); break;
+#endif
           case E_COEF: finish_coef(d, mt, ept, v, epoch); break;
           default: finish_bf16<N>(d, mt, ept, v); break;
         }
@@ -624,9 +744,21 @@ __device__ void epilogue_gemv(const Instr& in, const GemvDesc& d_smem, const DkA
   if (ept == 0) tr.put(TS_EPI_NSEG, nseg);
   if (d.epi == E_LOGITS) {  // this SM's lists: [NSTEP][n_part][TOPK] for b16, [n_part][NSTEP][TOPK] for b8
 #ifdef MK_DRAFT_B16
+    const uint32_t chunk = a.tab.topk_chunk;
     for (int i = ept; i < NSTEP * TOPK; i += NEPI) {
+      const uint32_t k32 = run32[i];
+      uint64_t k64 = KEY_NONE;
+      if (k32 != 0u) {
+        const uint32_t bo = k32 >> 16;
+        const uint32_t lrank = 0xFFFFu ^ (k32 & 0xFFFFu);
+        const uint32_t c_rel = lrank >> 13;
+        const uint32_t l_mod = (lrank >> 3) & 1023u;
+        const uint32_t d_rel = lrank & 7u;
+        const uint32_t id = (c_rel ? c1_id : c0_id) + (((c_rel ? 0u : d0) + d_rel) << 10) + l_mod;
+        k64 = ((uint64_t)bo << 32) | ~tie_rank(id, chunk);
+      }
       const int s = i / TOPK, k = i % TOPK;
-      __stcg(reinterpret_cast<uint64_t*>(d.e[ET_PARTS]) + ((size_t)s * gridDim.x + in.tile) * TOPK + k, run[i]);
+      __stcg(reinterpret_cast<uint64_t*>(d.e[ET_PARTS]) + ((size_t)s * TOPK + k) * gridDim.x + in.tile, k64);
     }
 #else
     uint64_t* part = reinterpret_cast<uint64_t*>(d.e[ET_PARTS]) + (size_t)in.tile * NSTEP * TOPK;

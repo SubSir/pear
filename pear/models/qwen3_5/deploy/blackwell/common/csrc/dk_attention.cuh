@@ -216,8 +216,9 @@ __device__ void attn_inputs(const AttnDesc& g, const DkArgs& a, const StepState&
 // the head's merge, distributed over its items once all are stored: item sp merges rows [32 sp / n, 32 (sp + 1) / n),
 // out = sum_s O_s 2^(m_s - M) / sum_s l_s 2^(m_s - M); 4 lanes per 4 dims of a row, each a quarter of the splits
 // (unrolled: every load of a pass, m, l and O, in flight at once), combined by shuffles
-__device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int pt) {
-  constexpr int UNITS = HDIM / 4, LANES = 4, PER = ATT_MAX_SPLITS / LANES;
+template <int PER>
+__device__ __forceinline__ void attn_merge_rows_impl(const AttnDesc& g, uint32_t h, uint32_t sp, int pt) {
+  constexpr int UNITS = HDIM / 4, LANES = 4;
   const uint32_t r0 = ATT_ROWS * sp / g.n_splits, r1 = ATT_ROWS * (sp + 1) / g.n_splits;
   const int n_units = (int)(r1 - r0) * UNITS, j = pt % LANES;
   const size_t ml_stride = (size_t)NKVH * ATT_ROWS * 2, o_stride = (size_t)NKVH * ATT_ROWS * HDIM;
@@ -270,6 +271,14 @@ __device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int 
     *reinterpret_cast<uint2*>(out) = make_uint2(pack_bf16x2(acc.x, acc.y), pack_bf16x2(acc.z, acc.w));
   }
 }
+__device__ void attn_merge_rows(const AttnDesc& g, uint32_t h, uint32_t sp, int pt) {
+#ifdef MK_DRAFT_B16
+  if (g.n_splits <= 20) attn_merge_rows_impl<5>(g, h, sp, pt);
+  else attn_merge_rows_impl<ATT_MAX_SPLITS / 4>(g, h, sp, pt);
+#else
+  attn_merge_rows_impl<ATT_MAX_SPLITS / 4>(g, h, sp, pt);
+#endif
+}
 
 // OP_ATTN: item = h * n_splits + s. Every key of the item into the B buffer once the MMA is done with it (cc), the old
 // ones before the qkv op's counter, then the query rows; warp w: m-tile w % 2, the 16-key chunks c % 2 == (w / 2) % 2,
@@ -286,7 +295,27 @@ __device__ void attn_item(const Instr& in, const AttnDesc& g_ref, const DkArgs& 
   const StepState s = step_state(a);
   const AttnKeys ks = attn_keys(a, s);
   const uint32_t h = in.r0 / g.n_splits, sp = in.r0 % g.n_splits;
+#ifdef MK_DRAFT_B16
+  // Balance the straggler last split (which runs attn_inputs pass 1 + KV cache writes + tail masking): give splits
+  // 0..n_splits-2 the old cache keys [0, old_end) and split n_splits-1 only the new keys [old_end, nk) whenever both
+  // fit ATT_MAXK. Eliminates ~4 us/layer wait_head stall across all other 17 splits!
+  uint32_t k0, k1;
+  if (g.n_splits > 1 && ks.old_end >= (g.n_splits - 1) && ks.old_end <= (g.n_splits - 1) * (uint32_t)ATT_MAXK &&
+      (ks.nk - ks.old_end) <= (uint32_t)ATT_MAXK) {
+    if (sp + 1 < g.n_splits) {
+      k0 = (uint32_t)((uint64_t)ks.old_end * sp / (g.n_splits - 1));
+      k1 = (uint32_t)((uint64_t)ks.old_end * (sp + 1) / (g.n_splits - 1));
+    } else {
+      k0 = ks.old_end;
+      k1 = ks.nk;
+    }
+  } else {
+    k0 = (uint32_t)((uint64_t)ks.nk * sp / g.n_splits);
+    k1 = (uint32_t)((uint64_t)ks.nk * (sp + 1) / g.n_splits);
+  }
+#else
   const uint32_t k0 = (uint32_t)((uint64_t)ks.nk * sp / g.n_splits), k1 = (uint32_t)((uint64_t)ks.nk * (sp + 1) / g.n_splits);
+#endif
   const uint32_t nk = k1 - k0, nk_pad = (nk + ATT_KC - 1) / ATT_KC * ATT_KC;
   uint8_t* kv = sm.bbuf;
   uint8_t* qs = sm.bbuf + ATT_Q_OFF;
@@ -344,18 +373,30 @@ __device__ void attn_item(const Instr& in, const AttnDesc& g_ref, const DkArgs& 
       mma16816(sc[1], a0, a1, a2, a3, b2, b3);
     }
     float cmax_lo = -INFINITY, cmax_hi = -INFINITY;
+#ifdef MK_DRAFT_B16
+    const bool all_valid = (k0 + j0 >= (uint32_t)QB) && (k0 + j0 + ATT_KC <= ks.nc) && (j0 + ATT_KC <= nk);
+    if (all_valid) {
 #pragma unroll
-    for (int nt = 0; nt < ATT_KC / 8; nt++) {
+      for (int nt = 0; nt < ATT_KC / 8; nt++) {
+        cmax_lo = fmaxf(cmax_lo, fmaxf(sc[nt][0], sc[nt][1]));
+        cmax_hi = fmaxf(cmax_hi, fmaxf(sc[nt][2], sc[nt][3]));
+      }
+    } else
+#endif
+    {
 #pragma unroll
-      for (int e = 0; e < 2; e++) {
-        const uint32_t j = j0 + nt * 8 + (lane % 4) * 2 + e;  // the key (item index)
-        const uint32_t kj = k0 + j;
-        const int64_t pos = kj < ks.nc ? ks.lo + kj : ks.L + 1 + (kj - ks.nc);
-        const bool in_item = j < nk;
-        if (!in_item || pos < win_lo) sc[nt][e] = -INFINITY;
-        if (!in_item || pos < win_hi) sc[nt][2 + e] = -INFINITY;
-        cmax_lo = fmaxf(cmax_lo, sc[nt][e]);
-        cmax_hi = fmaxf(cmax_hi, sc[nt][2 + e]);
+      for (int nt = 0; nt < ATT_KC / 8; nt++) {
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+          const uint32_t j = j0 + nt * 8 + (lane % 4) * 2 + e;  // the key (item index)
+          const uint32_t kj = k0 + j;
+          const int64_t pos = kj < ks.nc ? ks.lo + kj : ks.L + 1 + (kj - ks.nc);
+          const bool in_item = j < nk;
+          if (!in_item || pos < win_lo) sc[nt][e] = -INFINITY;
+          if (!in_item || pos < win_hi) sc[nt][2 + e] = -INFINITY;
+          cmax_lo = fmaxf(cmax_lo, sc[nt][e]);
+          cmax_hi = fmaxf(cmax_hi, sc[nt][2 + e]);
+        }
       }
     }
 #pragma unroll

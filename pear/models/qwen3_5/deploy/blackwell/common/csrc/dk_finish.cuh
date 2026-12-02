@@ -174,14 +174,15 @@ __device__ __forceinline__ void finish_fc(const GemvDesc& d, uint32_t mt, int ep
 // a part's sums added into its slot of e[0]'s launch parity (at most two parts a slot: one sum in either order), no
 // reduction round; the tile's first part zeroes the next launch's. The attention items sum the slots (attn_inputs).
 __device__ __forceinline__ void qkv_part(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[NB], uint32_t epoch,
-                                         bool is_first_part, uint32_t slot) {
+                                         bool is_first_part, uint32_t slot, uint32_t n_active = NB) {
   // e[0]: fp32 [2][QKV_SLOTS][mtiles][NB][TILE_M] (a column's 128 rows contiguous: a warp's adds coalesced)
   const size_t plane = (size_t)d.mtiles * NB * TILE_M, half = QKV_SLOTS * plane;
   float* rec = reinterpret_cast<float*>(d.e[0]) + (size_t)mt * NB * TILE_M + ept;
   const uint32_t par = (epoch + d.layer) & 1u;
   float* slot_sums = rec + par * half + slot * plane;
 #pragma unroll
-  for (int t = 0; t < NB; t++) red_add_f32(slot_sums + t * TILE_M, v[t]);
+  for (int t = 0; t < NB; t++)
+    if ((uint32_t)t < n_active) red_add_f32(slot_sums + t * TILE_M, v[t]);
   if (is_first_part) {
     float* next_sums = rec + (par ^ 1u) * half;
 #pragma unroll
@@ -259,8 +260,41 @@ __device__ __forceinline__ void finish_resid(const GemvDesc& d, uint32_t mt, int
 // ---- E_SILU: a paired tile's rows 0..63 are gate rows, 64..127 the up rows of the same outputs j = mt * 64 + r:
 // a = bf16((g / (exp(-g) + 1)) * u) of g = bf16(gate sums), u = bf16(up sums) (Inductor's kernel), out e[0]
 // (bf16 [QB][INTER]).
-__device__ __forceinline__ void finish_silu(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB], const Smem& sm) {
+__device__ __forceinline__ void finish_silu(const GemvDesc& d, uint32_t mt, int ept, const float (&v)[QB], const Smem& sm,
+                                            uint32_t nseg = 0) {
   constexpr int HALF = TILE_M / 2;
+#ifdef MK_DRAFT_B16
+  // Split QB=16 across all 128 threads: warps 0-1 compute t=0..7, warps 2-3 compute t=8..15 (2x SFU silu throughput),
+  // exchanging packed bf16x8 (uint4, 16 B/thread) in 2 alternating xchg slots (1 barrier per tile instead of 2).
+  uint4* x4 = reinterpret_cast<uint4*>(sm.xchg) + (nseg & 1u) * TILE_M;
+  if (ept < HALF) x4[ept] = pack_bf16x8(&v[8]);
+  else x4[ept] = pack_bf16x8(&v[0]);
+  named_sync(BAR_EPI, NEPI);
+  __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(d.e[0]);
+  const uint32_t r = (uint32_t)ept & (HALF - 1u);
+  const uint32_t j = mt * HALF + r;
+  if (ept < HALF) {
+    float u[8];
+    bf16x8(x4[HALF + r], u);
+#pragma unroll
+    for (int t = 0; t < 8; t += 2) {
+      float g0 = silu_f32(bf16_round(v[t])), g1 = silu_f32(bf16_round(v[t + 1]));
+      dk_mul2(g0, g1, u[t], u[t + 1]);
+      out[(size_t)t * INTER + j] = __float2bfloat16(g0);
+      out[(size_t)(t + 1) * INTER + j] = __float2bfloat16(g1);
+    }
+  } else {
+    float g_in[8];
+    bf16x8(x4[r], g_in);
+#pragma unroll
+    for (int t = 0; t < 8; t += 2) {
+      float g0 = silu_f32(g_in[t]), g1 = silu_f32(g_in[t + 1]);
+      dk_mul2(g0, g1, bf16_round(v[8 + t]), bf16_round(v[8 + t + 1]));
+      out[(size_t)(8 + t) * INTER + j] = __float2bfloat16(g0);
+      out[(size_t)(8 + t + 1) * INTER + j] = __float2bfloat16(g1);
+    }
+  }
+#else
   if (ept >= HALF) {
 #pragma unroll
     for (int t = 0; t < QB; t++) sm.xchg[(ept - HALF) * QB + t] = bf16_round(v[t]);
@@ -278,6 +312,7 @@ __device__ __forceinline__ void finish_silu(const GemvDesc& d, uint32_t mt, int 
     }
   }
   named_sync(BAR_EPI, NEPI);
+#endif
 }
 
 }  // namespace dk

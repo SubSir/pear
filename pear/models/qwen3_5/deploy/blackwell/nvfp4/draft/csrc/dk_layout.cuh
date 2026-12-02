@@ -107,7 +107,7 @@ static_assert(STAGE_BYTES % 1024 == 0, "SW128 stages");
 // the B buffer: a GEMV's B operand for the SM's K band, built once per op: per chunk a tile of codes [n rows][128 B]
 // (SW128) and the rows' scales [n rows][SF_CHUNK]; between GEMVs the workers' scratch (attention, selector)
 #ifdef MK_DRAFT_B16
-constexpr int BBUF_BYTES = 86016;  // 84 KB: fits qkv PIECES (4-chunk stg) + gate_up BANDS(2) + NSTAGE=6 in host/draft
+constexpr int BBUF_BYTES = 93184;  // 91 KB: down gets ist_n=4 (2*CPS double-buffered ring), fits NSTAGE=6 in host/draft
 #elif defined(DK_BBUF_EXTRA)
 constexpr int BBUF_BYTES = 73728 + DK_BBUF_EXTRA;
 #else
@@ -118,7 +118,7 @@ constexpr uint32_t PACE_NS = 64;                         // the producer's poll 
 constexpr uint32_t SMEM_ALIGN = 1024;  // the dynamic shared memory's base (SW128 tiles)
 constexpr int SMEM_BYTES = NSTAGE * STAGE_STRIDE + BBUF_BYTES + SMEM_ALIGN;  // (+ SMEM_ALIGN: the base's alignment)
 #ifdef MK_DRAFT_B16
-constexpr int XCHG_FLOATS = 2560;                        // 10 KB: fits E_LOGITS (9840 B) and E_SILU (4096 B), saves 6 KB SMEM
+constexpr int XCHG_FLOATS = 1280;                        // 5 KB: fits 32-bit E_LOGITS (5072 B) and 2-slot E_SILU (4096 B)
 #else
 constexpr int XCHG_FLOATS = TILE_M * NB;                 // the epilogue's exchange buffer
 #endif
